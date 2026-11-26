@@ -774,23 +774,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: true });
         return;
       }
-      if (message?.type === "page-context") {
-        // Read the pinned tab once, at send time, so the Host can hand the agent
-        // the page it is looking at before it interprets the request.
-        const tabId = message.tabId;
-        if (!isTabId(tabId)) throw new Error("Select a target tab before sending.");
-        const state = await getTargetStatus();
-        if (state.targetState !== "ready" || state.tab?.id !== tabId) {
-          throw new Error("The selected tab is no longer the pinned target.");
-        }
-        const page = await runInPage(tabId, pageRead, { maxChars: 4000 });
-        sendResponse({ ok: true, tabId, page: {
-          url: String(page?.url ?? ""),
-          title: String(page?.title ?? ""),
-          text: String(page?.text ?? ""),
-        } });
-        return;
-      }
       sendResponse({ ok: false, error: "unknown message" });
     } catch (error) {
       sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) });

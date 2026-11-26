@@ -57,8 +57,8 @@ Chrome marks the chosen tab with a blue **DSH** group. Then just ask: *"summaris
   selected tab ◄── extension service worker ◄── browser_* tools ────┘
 ```
 
-1. **Send time.** The panel asks its service worker for the pinned page (`chrome.scripting`, in the extension's isolated world) and posts it with the message.
-2. **Host side.** [index.js](<index.js>) validates that payload, clamps the text to 4,000 characters, escapes it, and stores it on the turn — never in the transcript.
+1. **Send time.** [index.js](<index.js>) reads the pinned tab over the bridge (`read`, the same tab binding the tools use) immediately before admission, so the injected block and every later tool call resolve to one tab. A snapshot posted by an older panel is accepted only as a fallback.
+2. **Host side.** The Host clamps that text to 4,000 characters, escapes it, and stores it on the turn — never in the transcript.
 3. **Prompt time.** Two `systemPrompt` sections are registered for panel turns: the [capability guidance](<index.js>) (order 110) and the page block (order 111). DSH assembles both when the turn starts, so the model sees the page before it interprets the request.
 4. **Tool time.** `browser_*` commands travel back through the bridge to the worker, which acts on the selected tab and returns the resulting page in the same round trip.
 
@@ -74,7 +74,14 @@ clair de lune (orchestra)  98,201 views
 
 - Written every message, so switching tabs or letting the page change shows up in the next turn; dropped when the turn ends.
 - A page cannot close the block early (`</page_context>` is neutralised), and `url` / `title` attributes are escaped.
-- If the read fails — closed tab, disconnected bridge — the message still goes out and the agent falls back to `browser_read`.
+- If the read fails — closed tab, disconnected bridge, a protected page — the turn still starts, but the block says `unavailable="true"` with the browser error, and the agent is told to report it instead of guessing or quietly picking another route.
+- To see the exact block a send would inject, call the trace route (same token as the panel):
+
+  ```powershell
+  $b = Get-Content "$env:USERPROFILE\.dsh\browser-bridge.json" -Raw | ConvertFrom-Json
+  $t = (Get-Content "$env:USERPROFILE\.dsh\browser-bridge-token" -Raw).Trim()
+  Invoke-RestMethod "$($b.origin)/api/dsh/browser-control/context" -Headers @{ 'x-dsh-token' = $t } | Select-Object -ExpandProperty block
+  ```
 
 ## Tools available to the agent
 

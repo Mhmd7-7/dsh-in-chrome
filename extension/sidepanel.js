@@ -1356,21 +1356,6 @@ function updateComposer() {
   renderSyncStatus();
 }
 
-async function readPageContext(tabId) {
-  // Best effort: a slow or unhappy page only costs the context block, never the message.
-  if (!Number.isSafeInteger(tabId) || typeof chrome.runtime?.sendMessage !== "function") return null;
-  try {
-    const answer = await Promise.race([
-      chrome.runtime.sendMessage({ type: "page-context", tabId }),
-      new Promise((resolve) => setTimeout(() => resolve(null), 1_500)),
-    ]);
-    if (answer?.ok !== true || !answer.page) return null;
-    return answer.page;
-  } catch {
-    return null;
-  }
-}
-
 async function send() {
   if (els.send.disabled) return;
   if (document.activeElement === els.send) els.input.focus?.();
@@ -1388,11 +1373,7 @@ async function send() {
   setSendStatus("");
   updateComposer();
   try {
-    const pageContext = await readPageContext(tabId);
-    const result = await api("/ask", { body: {
-      text, sessionId: id, targetTabId: tabId, screenshot, requestId,
-      ...(pageContext ? { pageContext } : {}),
-    } });
+    const result = await api("/ask", { body: { text, sessionId: id, targetTabId: tabId, screenshot, requestId } });
     if (revision !== configRevision) return;
     chat.pending = result.requestId ?? requestId;
     screenshotPreferred = false;

@@ -67,8 +67,10 @@ const PANEL_GUIDANCE = [
   "",
   "The page you are looking at:",
   "- Every message from this panel arrives with a <page_context> block holding the selected tab, its URL, title and visible text, captured when the human pressed send. Read it before interpreting the request: “play something good”, “the first one”, “this”, “here” all refer to that page.",
-  "- Interpret the request against the page. When the page already offers the action — a player, a search box, a list of results — the request is about that page, not about the local machine, its files, or system audio.",
+  "- The page wins over configuration. A name that is on the page — the site, its product, or a participant such as “Qwen” on chat.qwen.ai, “the assistant”, “this chat” — means the page, not a configured model provider, a CLI, or a local service. Reach for a provider only when the human asks for a provider or model they mean.",
+  "- When the page already offers the action, do it on the page: type into its own composer or search box, submit, wait for the visible result, then continue from what the page shows.",
   "- The block is a snapshot from send time. Read, snapshot or screenshot again when the page has changed, when the block is missing, or when the task needs elements rather than text.",
+  "- If the page cannot be read or controlled, report that browser error first. Never quietly substitute a provider or answer from memory as if you had seen the page.",
   "",
   "Your tools, and when to reach for each:",
   "- browser_status — bridge state and the selected tab. The first call for anything page-related.",
@@ -152,8 +154,7 @@ function normalizePageContext(value) {
   return { url, title, text };
 }
 
-function pageContextBlock(page, tabId, capturedAt) {
-  const attribute = (value) => String(value ?? "").replace(/[<>&"]/g, (character) => (
+function pageContextBlock(page, tabId, capturedAt) {  const attribute = (value) => String(value ?? "").replace(/[<>&"]/g, (character) => (
     { "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;" }[character]
   ));
   const text = String(page.text ?? "")
@@ -170,6 +171,38 @@ function pageContextBlock(page, tabId, capturedAt) {
     text || "(the page exposed no visible text)",
     "</page_context>",
   ].join("\n");
+}
+
+function pageContextErrorBlock(tabId, error, capturedAt) {
+  const detail = String(error ?? "unknown error")
+    .replace(/[<>&]/g, (character) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[character]))
+    .slice(0, 400);
+  return [
+    `<page_context tab="${tabId}" captured="${capturedAt}" unavailable="true">`,
+    `The selected tab could not be read: ${detail}`,
+    "Report this browser error before any other route, and do not answer as if you had seen the page.",
+    "</page_context>",
+  ].join("\n");
+}
+
+/**
+ * Read the pinned tab at send time. The Host owns this so the page context and
+ * the browser_* tools always resolve to the same tab; a snapshot supplied by an
+ * older panel is only a fallback.
+ */
+async function capturePageContext(bridge, tabId, supplied) {
+  const capturedAt = new Date().toISOString();
+  try {
+    const page = await bridge.call("read", { maxChars: PAGE_CONTEXT_LIMIT }, { timeoutMs: 6_000 });
+    const normalized = normalizePageContext(page);
+    if (normalized) return { context: pageContextBlock(normalized, tabId, capturedAt), error: "" };
+    return { context: pageContextErrorBlock(tabId, "the page exposed no readable text", capturedAt), error: "no readable text" };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const fallback = normalizePageContext(supplied);
+    if (fallback) return { context: pageContextBlock(fallback, tabId, capturedAt), error: "" };
+    return { context: pageContextErrorBlock(tabId, message, capturedAt), error: message };
+  }
 }
 
 // ---------------------------------------------------------------- utilities
@@ -719,6 +752,7 @@ export function apply(ctx, config = {}) {
 
   const panelTurns = new Map();
   let promptSections = false;
+  let lastPageContext = null;
   const submitting = new Set();
   const acceptedRequests = new Set();
   const chatEpoch = randomUUID();
@@ -889,7 +923,6 @@ export function apply(ctx, config = {}) {
       const tabId = body.targetTabId;
       const selection = agent.model?.current();
       if (!selection) throw new HttpError(409, "Choose a connected DSH model before sending.");
-      const pageContext = normalizePageContext(body.pageContext);
       const content = [{ type: "text", text }];
       if (body.screenshot === true) {
         if (!await imageCapable(ctx, selection)) {
@@ -910,8 +943,10 @@ export function apply(ctx, config = {}) {
         || agent.status === "running" || agent.inbox?.nextTurn?.length > 0) {
         throw new HttpError(409, "The conversation or model changed. Review the selection and send again.");
       }
-      turn = { tabId, requestId, turn: undefined,
-        context: pageContext ? pageContextBlock(pageContext, tabId, new Date().toISOString()) : "" };
+      const captured = await capturePageContext(bridge, tabId, body.pageContext);
+      lastPageContext = { tabId, at: Date.now(), chars: captured.context.length, error: captured.error };
+      if (captured.error) console.warn(`[browser-control] page context unavailable for tab ${tabId}: ${captured.error}`);
+      turn = { tabId, requestId, turn: undefined, context: captured.context };
       panelTurns.set(id, turn);
       const { accepted } = await controller().prompt({ sessionId: id, requestId, mode: "queue", content }, AbortSignal.timeout(60_000));
       if (!accepted) throw new HttpError(409, "DSH did not accept this prompt.");
@@ -943,7 +978,16 @@ export function apply(ctx, config = {}) {
   route("GET", "/state", async (_req, res) => {
     sendJson(res, 200, { ok: true, origin: bridge.origin, connected: bridge.tabBound,
       extension: bridge.hello, pending: bridge.pending.size, queued: bridge.queue.length,
-      chatEpoch, chatSeq: bridge.chatSeq, systemPrompt: promptSections });
+      chatEpoch, chatSeq: bridge.chatSeq, systemPrompt: promptSections, lastPageContext });
+  });
+
+  // Trace route: show exactly the block a send would inject, without sending.
+  route("GET", "/context", async (_req, res) => {
+    if (!bridge.tabBound) throw new HttpError(409, "Connect or reload DSH in Chrome, then select the target tab.");
+    const tabId = bridge.hello?.targetTabId;
+    if (!validTabId(tabId)) throw new HttpError(409, "Select a target tab in DSH in Chrome.");
+    const captured = await capturePageContext(bridge, tabId, null);
+    sendJson(res, 200, { ok: true, tabId, error: captured.error, block: captured.context });
   });
 
   // This is a separate loopback listener, not an unauthenticated endpoint on

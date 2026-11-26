@@ -137,7 +137,7 @@ function mockWorker() {
 
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
-function mockPanel({ rich = false, storage = {}, manualDeadlines = false, page = null, pageError = '' } = {}) {
+function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {}) {
   const elements = new Map();
   let activeElement = null;
   function element(tag = 'div') {
@@ -185,11 +185,7 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false, page =
     setInterval() { assert.fail('Unit tests drive side panel refresh deterministically'); },
     chrome: { tabs: {}, storage: { onChanged: event(), local: {
       get: async () => plain(storage), set: async (patch) => Object.assign(storage, plain(patch)),
-    } },
-    ...(page || pageError ? { runtime: { sendMessage: async (message) => {
-      assert.equal(message?.type, 'page-context', 'the panel asks the worker for the pinned page');
-      return pageError ? { ok: false, error: pageError } : { ok: true, page };
-    } } } : {}) },
+    } } },
     URL,
     document: {
       get activeElement() { return activeElement; },
@@ -459,33 +455,6 @@ test('capture is discarded after target activation churn, navigation, or repin',
   await assert.rejects(executeCommand('screenshot', {}), /changed during capture/);
   setCaptureHook(() => setTarget(21));
   await assert.rejects(executeCommand('screenshot', {}), /pinned target changed/);
-});
-
-test('the panel sends the page it is looking at with the message', async () => {
-  const page = { url: 'https://www.youtube.com/watch?v=demo', title: 'YouTube', text: 'clair de lune · 98,201 views' };
-  const { requests, run } = mockPanel({ page });
-  await run('refreshBridge()');
-  await new Promise(setImmediate);
-  run('selectSession("session-a"); renderCatalog();');
-  await new Promise(setImmediate);
-  run('target.tab.active = true; els.input.value = "play something good"; updateComposer();');
-  await run('send()');
-  const request = requests.find((entry) => entry.route === 'ask');
-  assert.deepEqual(request.body.pageContext, page, 'the agent is handed the page before it interprets the request');
-});
-
-test('a page that cannot be read still sends the message without context', async () => {
-  const { elements, requests, run } = mockPanel({ pageError: 'The selected tab is no longer the pinned target.' });
-  await run('refreshBridge()');
-  await new Promise(setImmediate);
-  run('selectSession("session-a"); renderCatalog();');
-  await new Promise(setImmediate);
-  run('target.tab.active = true; els.input.value = "Summarize this"; updateComposer();');
-  await run('send()');
-  const request = requests.find((entry) => entry.route === 'ask');
-  assert.ok(request, 'the message is still sent when the page read fails');
-  assert.equal(request.body.pageContext, undefined);
-  assert.equal(elements.get('sendStatus').textContent, '');
 });
 
 test('side panel uses the existing session model endpoint and sends only target + vision intent', async () => {
