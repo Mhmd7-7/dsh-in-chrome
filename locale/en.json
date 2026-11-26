@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH in Chrome",
+    "description": "Use a DeepSeek Harness conversation beside a selected Chrome tab. Read page text, attach viewport screenshots for vision models, and ask DSH to interact with the page."
+  }
+}

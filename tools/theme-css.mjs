@@ -1,0 +1,121 @@
+// Builds extension/theme-black-blue.css: the complete token layer of the
+// dsh-theme-black-blue client plugin, resolved against the DSH token sheet.
+//
+//   node tools/theme-css.mjs [--plugin <dir>] [--palette <file>] [--out <file>]
+//
+// Defaults point at this machine's install. Re-run after the theme plugin or
+// the DSH token sheet changes so the panel never drifts from the GUI.
+import { readFile, writeFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const root = resolve(here, '..');
+
+function arg(name, fallback) {
+  const index = process.argv.indexOf(`--${name}`);
+  return index === -1 ? fallback : process.argv[index + 1];
+}
+
+const pluginDir = resolve(arg('plugin', '<DSH_HOME>/plugins/dsh-theme-black-blue'));
+const palettePath = resolve(arg('palette', '<DSH_HOME>/plugins/_theme-workshop/palette.json'));
+const outPath = resolve(arg('out', resolve(root, 'extension/theme-black-blue.css')));
+
+/** Pull the literal TOKENS map out of the plugin's client bundle. */
+function extractTokens(source) {
+  const start = source.indexOf('const TOKENS = ');
+  if (start === -1) throw new Error('TOKENS table not found in client.js');
+  const open = source.indexOf('{', start);
+  const close = source.indexOf('\n};', open);
+  if (open === -1 || close === -1) throw new Error('TOKENS table is not a plain object literal');
+  return JSON.parse(source.slice(open, close + 2));
+}
+
+const plugin = extractTokens(await readFile(resolve(pluginDir, 'lib/client.js'), 'utf8'));
+const palette = JSON.parse(await readFile(palettePath, 'utf8'));
+
+const label = (key) => key.replace(/^--/, '');
+
+function build(mode) {
+  const base = palette[mode] ?? {};
+  const keys = new Set([...Object.keys(base), ...Object.keys(plugin)]);
+  const rows = new Map();
+  for (const key of keys) {
+    const value = plugin[key]?.[mode] ?? base[key];
+    if (typeof value === 'string' && value.trim()) rows.set(key, value.trim());
+  }
+  // Statics first (the ladder), then aliases, then component-specific tokens.
+  const group = (key) =>
+    key.startsWith('--dsw-static-') ? 0
+      : key.startsWith('--dsw-alias-') ? 1
+        : key.startsWith('--dsw-specific-') ? 2
+          : key.startsWith('--shiki-') ? 4 : 3;
+  return [...rows.entries()].sort((a, b) => group(a[0]) - group(b[0]) || a[0].localeCompare(b[0]));
+}
+
+function block(mode, indent) {
+  const pad = ' '.repeat(indent);
+  const groups = new Map([
+    [0, 'Gradient ladder — stop 00 is a surface, stop 1000 is ink'],
+    [1, 'Alias layer'],
+    [2, 'Component tokens'],
+    [3, 'Elevation and masks'],
+    [4, 'Code syntax (shiki)'],
+  ]);
+  let out = '';
+  let current = -1;
+  for (const [key, value] of build(mode)) {
+    const group = key.startsWith('--dsw-static-') ? 0
+      : key.startsWith('--dsw-alias-') ? 1
+        : key.startsWith('--dsw-specific-') ? 2
+          : key.startsWith('--shiki-') ? 4 : 3;
+    if (group !== current) {
+      if (current !== -1) out += '\n';
+      out += `${pad}/* ${groups.get(group)} */\n`;
+      current = group;
+    }
+    out += `${pad}${key}: ${value};\n`;
+  }
+  return out;
+}
+
+const header = `/* dsh-theme-black-blue — complete token layer, generated file.
+ *
+ * Source: ${pluginDir.replace(/\\/g, '/')}/lib/client.js
+ *         ${palettePath.replace(/\\/g, '/')}
+ * Regenerate: node tools/theme-css.mjs
+ *
+ * Do not hand-edit. Light lives on :root, dark overrides it for both the
+ * system preference and an explicit data-theme, so the panel keeps following
+ * DSH's Appearance setting exactly like the plugin's overrideTokens() layer.
+ */\n`;
+
+const css = `${header}
+:root {
+  color-scheme: light;
+${block('light', 2)}}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+${block('dark', 4)}  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+${block('dark', 2)}}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+`;
+
+await writeFile(outPath, css, 'utf8');
+console.log(`wrote ${outPath} (${css.split('\n').length} lines, ${build('light').length} light / ${build('dark').length} dark tokens)`);
+
+// Print the values the panel is about to map onto, for a quick sanity check.
+const light = new Map(build('light'));
+const dark = new Map(build('dark'));
+for (const key of ['--dsw-alias-bg-base', '--dsw-specific-sidebar-fill', '--dsw-alias-bg-layer-2', '--dsw-specific-login-input', '--dsw-alias-label-primary', '--dsw-alias-label-secondary', '--dsw-alias-label-tertiary', '--dsw-alias-button-primary-fill', '--dsw-alias-label-primary-foreground', '--dsw-alias-link', '--shiki-token-keyword']) {
+  console.log(`${label(key).padEnd(48)} light=${light.get(key) ?? '-'}  dark=${dark.get(key) ?? '-'}`);
+}

@@ -1,0 +1,1082 @@
+import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+import { test } from 'node:test';
+
+const worker = await readFile(new URL('../extension/background.js', import.meta.url), 'utf8');
+const panel = await readFile(new URL('../extension/sidepanel.js', import.meta.url), 'utf8');
+const html = await readFile(new URL('../extension/sidepanel.html', import.meta.url), 'utf8');
+const manifest = JSON.parse(await readFile(new URL('../extension/manifest.json', import.meta.url), 'utf8'));
+
+function event() {
+  const listeners = new Set();
+  return {
+    addListener: (listener) => listeners.add(listener),
+    removeListener: (listener) => listeners.delete(listener),
+    emit: (...args) => [...listeners].map((listener) => listener(...args)),
+  };
+}
+
+function mockWorker() {
+  const entries = new Map([
+    [11, { id: 11, windowId: 3, active: true, index: 0, title: 'Selected', url: 'https://example.test/', status: 'complete' }],
+    [12, { id: 12, windowId: 3, active: false, index: 1, title: 'Not selected', url: 'https://other.test/', status: 'complete' }],
+    [21, { id: 21, windowId: 8, active: true, index: 0, title: 'Another window', url: 'https://another.test/', status: 'complete' }],
+  ]);
+  const session = {};
+  const groups = new Map();
+  let nextGroupId = 100;
+  const sidePanels = { behavior: null, global: null, tabs: new Map(), opens: [] };
+  const called = { captures: [], scripts: [], tabWrites: [], grouped: [], ungrouped: [] };
+  const viewport = [640, 480, 0, 0, 2, 640, 480, 0, 0, 1];
+  const captureHeader = Buffer.from('89504e470d0a1a0a0000000d4948445200000500000003c0', 'hex');
+  let onCapture = () => {};
+  let onGet = () => {};
+  let documentId = 'document-a';
+  const chrome = {
+    tabs: {
+      onActivated: event(), onRemoved: event(), onDetached: event(), onUpdated: event(), onReplaced: event(),
+      async query(query) {
+        return [...entries.values()].filter((tab) => (query.active === undefined || query.active === tab.active) &&
+          (query.windowId === undefined || query.windowId === tab.windowId) &&
+          (query.groupId === undefined || query.groupId === tab.groupId)).map((tab) => ({ ...tab }));
+      },
+      async group({ tabIds, createProperties: { windowId } }) {
+        const tab = entries.get(tabIds);
+        assert.equal(tab.windowId, windowId);
+        const id = nextGroupId++;
+        groups.set(id, { id, windowId, title: '', color: 'grey', collapsed: false });
+        tab.groupId = id;
+        called.grouped.push({ tabId: tabIds, groupId: id, windowId });
+        return id;
+      },
+      async ungroup(id) {
+        const tab = entries.get(id);
+        const groupId = tab.groupId;
+        tab.groupId = -1;
+        if (![...entries.values()].some((other) => other.groupId === groupId)) groups.delete(groupId);
+        called.ungrouped.push(id);
+      },
+      async get(id) {
+        await onGet(id);
+        if (!entries.has(id)) throw new Error('No tab with that ID');
+        return { ...entries.get(id) };
+      },
+      async update(id, update) {
+        called.tabWrites.push({ id, update });
+        Object.assign(entries.get(id), update);
+        return { ...entries.get(id) };
+      },
+      async remove(id) { called.tabWrites.push({ id, closed: true }); entries.delete(id); },
+      async captureVisibleTab(windowId, options) {
+        called.captures.push({ windowId, options });
+        await onCapture();
+        return `data:image/png;base64,${captureHeader.toString('base64')}`;
+      },
+    },
+    tabGroups: {
+      async get(id) {
+        if (!groups.has(id)) throw new Error('No group with that ID');
+        return { ...groups.get(id) };
+      },
+      async update(id, patch) { return { ...Object.assign(groups.get(id), patch) }; },
+    },
+    windows: { onRemoved: event(), getAll: async () => [{ id: 3 }, { id: 8 }], update: async () => {} },
+    scripting: {
+      async executeScript({ target, func, args }) {
+        called.scripts.push({ target, name: func.name, args });
+        if (target.documentIds && target.documentIds[0] !== documentId) throw new Error('Document gone');
+        return [{ documentId, result: func.name === 'pageViewport' ? [...viewport] : { target: 'mock element' } }];
+      },
+    },
+    storage: {
+      session: { get: async (key) => ({ [key]: session[key] }), set: async (value) => Object.assign(session, value) },
+      local: { get: async () => ({}) },
+    },
+    runtime: {
+      id: 'extension-id', onInstalled: event(), onStartup: event(), onMessage: event(),
+      getURL: (file) => `chrome-extension://extension-id/${file}`, getManifest: () => manifest,
+    },
+    action: { onClicked: event() },
+    sidePanel: {
+      async setPanelBehavior(behavior) { sidePanels.behavior = { ...behavior }; },
+      async setOptions(options) {
+        if (options.tabId === undefined) sidePanels.global = { ...options };
+        else sidePanels.tabs.set(options.tabId, { ...options });
+      },
+      async open(options) { sidePanels.opens.push({ ...options }); },
+    },
+    alarms: { onAlarm: event() },
+  };
+  const code = `${worker}\n;globalThis.commands = { executeCommand, setTarget, pageClick, pageSnapshot };`;
+  const globals = {
+    chrome, crypto: webcrypto, atob, URL, AbortController,
+    setTimeout: (callback, ms) => setTimeout(callback, ms === 600 ? 0 : ms), clearTimeout,
+    fetch: async () => assert.fail('An unpaired worker must not probe or contact any bridge'),
+  };
+  vm.runInNewContext(code, globals, { filename: 'background.js' });
+  function activate(id) {
+    const tab = entries.get(id);
+    for (const other of entries.values()) if (other.windowId === tab.windowId) other.active = other.id === id;
+    chrome.tabs.onActivated.emit({ tabId: id, windowId: tab.windowId });
+  }
+  function runtime(message, sender = { id: chrome.runtime.id, url: chrome.runtime.getURL('sidepanel.html') }) {
+    return new Promise((resolve) => {
+      const [listening] = chrome.runtime.onMessage.emit(message, sender, resolve);
+      if (listening === false) resolve(null);
+    });
+  }
+  return {
+    ...globals.commands, globals, chrome, called, entries, groups, sidePanels, viewport, activate, runtime,
+    setCaptureHook: (fn) => { onCapture = fn; },
+    setGetHook: (fn) => { onGet = fn; },
+    setDocument: (id) => { documentId = id; },
+  };
+}
+
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
+function mockPanel({ rich = false, storage = {}, manualDeadlines = false, page = null, pageError = '' } = {}) {
+  const elements = new Map();
+  let activeElement = null;
+  function element(tag = 'div') {
+    const attributes = {};
+    const events = new Map();
+    return {
+      tag, value: '', title: '', children: [], disabled: false, hidden: false, checked: false,
+      textContent: '', attributes,
+      focus() { activeElement = this; },
+      setAttribute(name, value) { attributes[name] = value; },
+      addEventListener(name, listener) { events.set(name, listener); },
+      trigger(name, payload) { return events.get(name)?.(payload); },
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.children = children; },
+    };
+  }
+  const requests = [];
+  let state = { ok: true, connected: true, extension: { protocol: 2 }, chatEpoch: 'host-a', chatSeq: 9 };
+  let stateError = '';
+  let sessionBusy = false;
+  let rows = [];
+  const modelCatalog = [
+    {
+      provider: 'existing', providerLabel: 'DSH provider', model: 'image', label: 'Vision model', vision: true,
+      reasoning: { defaultEffort: 'medium', efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }] },
+    },
+    { provider: 'existing', providerLabel: 'DSH provider', model: 'text', label: 'Text model', vision: false },
+  ];
+  let selection = { provider: 'existing', model: 'image' };
+  let cancelAccepted = true;
+  let askError = '';
+  const added = [];
+  const stalledRoutes = new Set();
+  const deadlines = [];
+  const signals = manualDeadlines ? {
+    any: (signals) => AbortSignal.any(signals),
+    timeout(ms) {
+      const controller = new AbortController();
+      deadlines.push({ ms, expire: () => controller.abort(new DOMException('Request timed out', 'TimeoutError')) });
+      return controller.signal;
+    },
+  } : AbortSignal;
+  const globals = {
+    crypto: webcrypto, AbortController, AbortSignal: signals, setTimeout, clearTimeout,
+    setInterval() { assert.fail('Unit tests drive side panel refresh deterministically'); },
+    chrome: { tabs: {}, storage: { onChanged: event(), local: {
+      get: async () => plain(storage), set: async (patch) => Object.assign(storage, plain(patch)),
+    } },
+    ...(page || pageError ? { runtime: { sendMessage: async (message) => {
+      assert.equal(message?.type, 'page-context', 'the panel asks the worker for the pinned page');
+      return pageError ? { ok: false, error: pageError } : { ok: true, page };
+    } } } : {}) },
+    URL,
+    document: {
+      get activeElement() { return activeElement; },
+      createElement: (tag) => element(tag),
+      ...(rich && {
+        createTextNode: (textContent) => ({ tag: '#text', textContent, children: [] }),
+        createElementNS: (_ns, tag) => element(tag),
+      }),
+      getElementById(id) {
+        if (!elements.has(id)) elements.set(id, element());
+        return elements.get(id);
+      },
+    },
+    async fetch(url, options) {
+      const parsed = new URL(url);
+      const route = parsed.pathname.split('/').at(-1);
+      const body = options.body && JSON.parse(options.body);
+      requests.push({ route, query: parsed.searchParams, body, headers: options.headers });
+      if (stalledRoutes.has(route)) {
+        assert.ok(options.signal, `${route} must have a signal`);
+        options.signal.throwIfAborted();
+        await new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true }));
+      }
+      let result;
+      switch (route) {
+        case 'state': result = stateError ? { ok: false, error: stateError } : state; break;
+        case 'sessions':
+          result = { ok: true, models: modelCatalog, sessions: [{ id: 'session-a', title: 'A', selection, busy: sessionBusy }, { id: 'session-b', title: 'B', selection }, ...added] };
+          break;
+        case 'new-session':
+          added.push({ id: 'session-new', title: 'New', selection });
+          result = { ok: true, sessionId: 'session-new' };
+          break;
+        case 'model':
+          selection = { provider: body.provider, model: body.model, ...(body.reasoningEffort ? { reasoningEffort: body.reasoningEffort } : {}) };
+          result = { ok: true, selection };
+          break;
+        case 'cancel':
+          result = { ok: true, accepted: cancelAccepted };
+          break;
+        case 'ask':
+          result = askError ? { ok: false, error: askError } : { ok: true, requestId: body.requestId, screenshot: body.screenshot };
+          break;
+        case 'chat': result = { ok: true, rows, chatEpoch: state.chatEpoch }; break;
+        default: assert.fail(`Unexpected route ${route}`);
+      }
+      return { ok: true, json: async () => result };
+    },
+  };
+  const source = panel.replace(/\bvoid start\(\);\s*$/, '');
+  const ctx = vm.createContext(globals);
+  vm.runInContext(source, ctx, { filename: 'sidepanel.js' });
+  const run = (code, options) => vm.runInContext(code, ctx, options);
+  run(`config = { paired: true, origin: 'http://127.0.0.1:45917', token: 'fixture-token' };`);
+  run('target = { targetState: "ready", targetTabId: 11, tab: { id: 11, active: true }, tabs: [] };');
+  elements.get('pairForm').hidden = elements.get('settingsBody').hidden = true;
+  elements.get('pairForm').contains = node => ['save', 'origin', 'token', 'toggleTokenVis', 'copyPairPath'].some(id => elements.get(id) === node);
+  return {
+    elements, requests, run, deadlines,
+    stall: (route) => stalledRoutes.add(route),
+    recover: (route) => stalledRoutes.delete(route),
+    setConnected: (value) => { state = { ...state, connected: value }; },
+    setStateError: (value) => { stateError = value; },
+    setSessionBusy: (value) => { sessionBusy = value; },
+    setRows: (value) => { rows = value; },
+    setAskError: (value) => { askError = value; },
+    setCancelAccepted: (value) => { cancelAccepted = value; },
+    restart: () => { state = { ...state, chatEpoch: 'host-b', chatSeq: 20 }; },
+  };
+}
+
+// These tests exercise the worker against a fake browser, not Chrome or DSH.
+test('extension display name is exactly DSH in Chrome', () => {
+  assert.equal(manifest.name, 'DSH in Chrome');
+  assert.equal(manifest.action.default_title, 'DSH in Chrome');
+  assert.match(html, /<title>DSH in Chrome<\/title>/);
+  assert.match(html, /<strong>DSH in Chrome<\/strong>/);
+});
+
+test('operator selects one exact tab; no implicit active-tab fallback or repin', async () => {
+  const { executeCommand, called, entries, activate, runtime, chrome } = mockWorker();
+  assert.equal((await executeCommand('status', {})).targetState, 'unselected');
+  await assert.rejects(executeCommand('click', { selector: 'button' }), /Select a target/);
+  assert.equal(await runtime({ type: 'target-set', tabId: 11 }, { id: chrome.runtime.id, url: 'https://untrusted.test/' }), null);
+  assert.equal((await runtime({ type: 'target-set', tabId: 11 })).ok, true);
+  activate(12);
+  assert.equal((await runtime({ type: 'target-list' })).tab.title, 'Selected');
+  assert.equal((await executeCommand('status', { tabId: 11 })).protocol, 2);
+  await executeCommand('snapshot', {});
+  const clickResult = await executeCommand('click', { selector: 'button' });
+  assert.ok(clickResult.page !== undefined, 'the click hands back its page read in the same command');
+  await executeCommand('type', { ref: 'r1-test', text: 'new' });
+  await executeCommand('scroll', { direction: 'down', amount: 300 });
+  // Snapshot once, then each action plus the settled read it returns in the
+  // same command (pageClick/pageType/pageScroll + pageSettledRead).
+  assert.deepEqual(called.scripts.map((entry) => entry.target.tabId), [11, 11, 11, 11, 11, 11, 11]);
+  await assert.rejects(executeCommand('snapshot', { tabId: 12 }), /not the pinned target/);
+  await assert.rejects(executeCommand('tabs', { action: 'close', tabId: 21 }), /not the pinned target/);
+  assert.equal(called.tabWrites.length, 0);
+  entries.delete(11);
+  chrome.tabs.onRemoved.emit(11, { windowId: 3 });
+  const status = await executeCommand('status', { tabId: 11 });
+  assert.equal(status.targetTabId, 11);
+  assert.equal(status.targetState, 'closed');
+  await assert.rejects(executeCommand('snapshot', {}), /closed/);
+  assert.equal(called.scripts.length, 7);
+});
+
+test('side panel stays bound to the selected target tab instead of following every tab', async () => {
+  const { chrome, sidePanels, activate, runtime } = mockWorker();
+  assert.equal(manifest.side_panel, undefined);
+  assert.deepEqual(sidePanels.behavior, { openPanelOnActionClick: false });
+  assert.deepEqual(sidePanels.global, { enabled: false });
+
+  // Clicking the toolbar icon enables and opens a tab-specific panel synchronously.
+  chrome.action.onClicked.emit({ id: 11, windowId: 3 });
+  assert.deepEqual(sidePanels.tabs.get(11), { tabId: 11, path: 'sidepanel.html', enabled: true });
+  assert.deepEqual(sidePanels.opens, [{ tabId: 11 }]);
+  assert.equal(sidePanels.tabs.has(12), false);
+
+  await runtime({ type: 'target-set', tabId: 11 });
+  assert.equal(sidePanels.tabs.get(11).enabled, true);
+
+  // Switching to tab 12 does not enable a panel on 12; tab 11 keeps its panel.
+  activate(12);
+  await new Promise(setImmediate);
+  assert.equal(sidePanels.tabs.get(11).enabled, true);
+  assert.equal(sidePanels.tabs.get(12)?.enabled ?? false, false);
+
+  // Opening the toolbar button on 12 temporarily enables 12; leaving 12 disables it again.
+  chrome.action.onClicked.emit({ id: 12, windowId: 3 });
+  await new Promise(setImmediate);
+  assert.equal(sidePanels.tabs.get(12).enabled, true);
+  assert.equal(sidePanels.tabs.get(11).enabled, true);
+  activate(11);
+  await new Promise(setImmediate);
+  assert.equal(sidePanels.tabs.get(12).enabled, false);
+  assert.equal(sidePanels.tabs.get(11).enabled, true);
+
+  // Retargeting to 21 enables 21; switching away from 11 disables 11.
+  await runtime({ type: 'target-set', tabId: 21 });
+  assert.equal(sidePanels.tabs.get(21).enabled, true);
+  activate(12);
+  await new Promise(setImmediate);
+  assert.equal(sidePanels.tabs.get(11).enabled, false);
+  assert.equal(sidePanels.tabs.get(21).enabled, true);
+});
+
+test('the native blue DSH group marks only each explicitly selected target', async () => {
+  const { called, entries, groups, activate, runtime, executeCommand } = mockWorker();
+  assert.ok(manifest.permissions.includes('tabGroups'));
+  assert.equal((await runtime({ type: 'target-set', tabId: 11 })).groupState, 'dsh');
+  const first = entries.get(11).groupId;
+  assert.equal(groups.get(first).title, 'DSH');
+  assert.equal(groups.get(first).color, 'blue');
+  activate(12);
+  assert.equal((await runtime({ type: 'target-list' })).targetTabId, 11);
+  assert.equal(called.grouped.length, 1);
+  assert.equal((await runtime({ type: 'target-set', tabId: 11 })).groupState, 'dsh');
+  assert.equal(called.grouped.length, 1);
+  assert.equal((await runtime({ type: 'target-set', tabId: 21 })).groupState, 'dsh');
+  assert.equal(called.grouped.at(-1).windowId, 8);
+  assert.deepEqual(called.ungrouped, [11]);
+  assert.equal(groups.has(first), false);
+  assert.equal(entries.get(11).groupId, -1);
+  await assert.rejects(executeCommand('snapshot', { tabId: 11 }), /not the pinned target/);
+});
+
+test('user-owned groups, browser pins, and split views are not modified', async () => {
+  const { called, entries, groups, runtime } = mockWorker();
+  groups.set(40, { id: 40, title: 'Claude', color: 'orange', windowId: 3 });
+  entries.get(11).groupId = 40;
+  assert.equal((await runtime({ type: 'target-set', tabId: 11 })).groupState, 'existing');
+  entries.get(12).pinned = true;
+  assert.equal((await runtime({ type: 'target-set', tabId: 12 })).groupState, 'pinned');
+  entries.get(21).splitViewId = 8;
+  assert.equal((await runtime({ type: 'target-set', tabId: 21 })).groupState, 'split');
+  assert.equal(groups.get(40).title, 'Claude');
+  assert.equal(entries.get(11).groupId, 40);
+  assert.equal(entries.get(12).pinned, true);
+  assert.equal(called.grouped.length + called.ungrouped.length, 0);
+});
+
+test('repinning leaves groups that were customized or have other tabs', async () => {
+  const { called, entries, groups, runtime, executeCommand } = mockWorker();
+  await runtime({ type: 'target-set', tabId: 11 });
+  const customized = entries.get(11).groupId;
+  groups.get(customized).title = 'My group';
+  await runtime({ type: 'target-set', tabId: 21 });
+  const sharedWithTab = entries.get(21).groupId;
+  entries.set(22, { ...entries.get(21), id: 22, active: false });
+  await assert.rejects(executeCommand('snapshot', { tabId: 22 }), /not the pinned target/);
+  await runtime({ type: 'target-set', tabId: 12 });
+  assert.deepEqual(called.ungrouped, []);
+  assert.equal(entries.get(11).groupId, customized);
+  assert.equal(entries.get(21).groupId, sharedWithTab);
+  assert.equal(entries.get(22).groupId, sharedWithTab);
+});
+
+test('manual ungrouping is respected until another explicit selection', async () => {
+  const { chrome, called, runtime } = mockWorker();
+  await runtime({ type: 'target-set', tabId: 11 });
+  await chrome.tabs.ungroup(11);
+  const target = await runtime({ type: 'target-list' });
+  assert.equal(target.targetState, 'ready');
+  assert.equal(target.targetTabId, 11);
+  assert.equal(target.groupState, '');
+  assert.equal(called.grouped.length, 1);
+});
+
+test('simultaneous panel choices leave only the latest untouched marker', async () => {
+  const { called, entries, groups, runtime } = mockWorker();
+  const results = await Promise.all([
+    runtime({ type: 'target-set', tabId: 11 }),
+    runtime({ type: 'target-set', tabId: 12 }),
+  ]);
+  assert.ok(results.every(({ ok }) => ok));
+  assert.equal((await runtime({ type: 'target-list' })).targetTabId, 12);
+  assert.deepEqual(called.ungrouped, [11]);
+  assert.deepEqual([...groups.keys()], [entries.get(12).groupId]);
+});
+
+test('Chrome grouping failure does not block or broaden the target pin', async () => {
+  const { chrome, entries, runtime, executeCommand } = mockWorker();
+  chrome.tabGroups.update = async () => { throw new Error('Chrome refused the group change'); };
+  const result = await runtime({ type: 'target-set', tabId: 11 });
+  assert.equal(result.ok, true);
+  assert.equal(result.groupState, 'unavailable');
+  assert.equal(entries.get(11).groupId, -1);
+  assert.equal((await runtime({ type: 'target-list' })).groupState, 'unavailable');
+  assert.equal((await executeCommand('status', {})).targetState, 'ready');
+  await assert.rejects(executeCommand('snapshot', { tabId: 12 }), /not the pinned target/);
+});
+
+test('fresh screenshots capture the active target window and normalize CSS viewport size', async () => {
+  const { executeCommand, setTarget, called, activate } = mockWorker();
+  await setTarget(11);
+  activate(12);
+  await assert.rejects(executeCommand('screenshot', {}), /must stay active/);
+  assert.equal(called.captures.length, 0);
+  await setTarget(21);
+  const a = await executeCommand('screenshot', { tabId: 21 });
+  const b = await executeCommand('screenshot', { tabId: 21 });
+  assert.equal(a.tab.id, 21);
+  assert.equal(a.width, 1280);
+  assert.equal(a.height, 960);
+  assert.deepEqual(plain(a.viewport), { width: 640, height: 480, devicePixelRatio: 2 });
+  assert.notEqual(a.captureId, b.captureId);
+  assert.deepEqual(plain(called.captures), [{ windowId: 8, options: { format: 'png' } }, { windowId: 8, options: { format: 'png' } }]);
+  await assert.rejects(executeCommand('click', { x: 10, y: 20, captureId: a.captureId }), /Take a fresh screenshot/);
+  await assert.rejects(executeCommand('click', { x: 640, y: 20, captureId: b.captureId }), /outside/);
+  await executeCommand('click', { x: 10, y: 20, captureId: b.captureId });
+  const click = called.scripts.findLast((entry) => entry.name === 'pageClick');
+  assert.deepEqual(plain(click.target), { tabId: 21, documentIds: ['document-a'] });
+  assert.equal(click.args[0].x, 10);
+  await assert.rejects(executeCommand('click', { x: 10, y: 20, captureId: b.captureId }), /Take a fresh screenshot/);
+});
+
+test('capture is discarded after target activation churn, navigation, or repin', async () => {
+  const { executeCommand, setTarget, activate, setCaptureHook, setDocument, viewport } = mockWorker();
+  await setTarget(11);
+  setCaptureHook(() => { activate(12); activate(11); });
+  await assert.rejects(executeCommand('screenshot', {}), /must stay active/);
+  setCaptureHook(() => { setDocument('document-b'); });
+  await assert.rejects(executeCommand('screenshot', {}), /changed during capture/);
+  setCaptureHook(() => { viewport[3] += 5; });
+  await assert.rejects(executeCommand('screenshot', {}), /changed during capture/);
+  setCaptureHook(() => setTarget(21));
+  await assert.rejects(executeCommand('screenshot', {}), /pinned target changed/);
+});
+
+test('the panel sends the page it is looking at with the message', async () => {
+  const page = { url: 'https://www.youtube.com/watch?v=demo', title: 'YouTube', text: 'clair de lune · 98,201 views' };
+  const { requests, run } = mockPanel({ page });
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run('selectSession("session-a"); renderCatalog();');
+  await new Promise(setImmediate);
+  run('target.tab.active = true; els.input.value = "play something good"; updateComposer();');
+  await run('send()');
+  const request = requests.find((entry) => entry.route === 'ask');
+  assert.deepEqual(request.body.pageContext, page, 'the agent is handed the page before it interprets the request');
+});
+
+test('a page that cannot be read still sends the message without context', async () => {
+  const { elements, requests, run } = mockPanel({ pageError: 'The selected tab is no longer the pinned target.' });
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run('selectSession("session-a"); renderCatalog();');
+  await new Promise(setImmediate);
+  run('target.tab.active = true; els.input.value = "Summarize this"; updateComposer();');
+  await run('send()');
+  const request = requests.find((entry) => entry.route === 'ask');
+  assert.ok(request, 'the message is still sent when the page read fails');
+  assert.equal(request.body.pageContext, undefined);
+  assert.equal(elements.get('sendStatus').textContent, '');
+});
+
+test('side panel uses the existing session model endpoint and sends only target + vision intent', async () => {
+  const { elements, requests, run, setRows } = mockPanel();
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run('selectSession("session-a"); renderCatalog();');
+  await new Promise(setImmediate);
+  assert.equal(elements.get('screenshot').checked, false);
+  assert.equal(elements.get('screenshot').disabled, false);
+  run('target.tab.active = false; els.input.value = "Read the selected page"; updateComposer();');
+  assert.equal(elements.get('send').disabled, false);
+  const screenshot = elements.get('screenshot');
+  screenshot.checked = true;
+  screenshot.trigger('change');
+  assert.equal(elements.get('send').disabled, true);
+  assert.match(elements.get('composerHint').textContent, /Activate the target tab/);
+  run('target.tab.active = true; updateComposer();');
+  await run('send()');
+  const request = requests.find((entry) => entry.route === 'ask');
+  assert.match(request.body.requestId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(request.body, { text: 'Read the selected page', sessionId: 'session-a', targetTabId: 11, screenshot: true, requestId: request.body.requestId });
+  assert.equal(request.headers['x-dsh-token'], 'fixture-token');
+  assert.equal(elements.get('send').disabled, true);
+  assert.equal(screenshot.checked, false, 'attachment opts in for one accepted message');
+  setRows([{ kind: 'assistant', seq: 10, requestId: request.body.requestId, text: 'The visible title is Selected.' },
+    { kind: 'done', seq: 11, requestId: request.body.requestId }]);
+  await new Promise(setImmediate);
+  await run('pollChat()');
+  assert.equal(elements.get('log').children.at(-1).textContent, 'The visible title is Selected.');
+  assert.equal(run('activeChat().pending'), null);
+  await run(`changeModel(modelKey({ provider: 'existing', model: 'text' }));`);
+  assert.deepEqual(requests.find((entry) => entry.route === 'model').body, { sessionId: 'session-a', provider: 'existing', model: 'text' });
+  assert.equal(elements.get('screenshot').disabled, true);
+  assert.equal(elements.get('screenshot').checked, false);
+  run('target.tab.active = false; els.input.value = "Read the text"; updateComposer();');
+  assert.equal(elements.get('send').disabled, false);
+  await run('send()');
+  assert.equal(requests.filter((entry) => entry.route === 'ask').at(-1).body.screenshot, false);
+  assert.ok(requests.filter((entry) => entry.route === 'chat').every((entry) => entry.query.get('sessionId') === 'session-a' && Number(entry.query.get('after')) >= 9));
+});
+
+test('setup shortcuts open only the relevant drawer and never select a tab or conversation', async () => {
+  const { elements, run, requests } = mockPanel();
+  const el = id => elements.get(id);
+  run(`config.paired = false; updateComposer();`);
+  assert.equal(el('setupAction').textContent, 'Connect to DSH');
+  el('setupAction').trigger('click');
+  assert.equal(el('pairForm').hidden, false);
+  assert.equal(el('settingsBody').hidden, true);
+  assert.equal(run('document.activeElement'), el('token'));
+  el('toggleSettings').trigger('click');
+  assert.equal(el('pairForm').hidden, true);
+  assert.equal(el('settingsBody').hidden, false);
+  assert.equal(el('toggleSettings').attributes['aria-expanded'], 'true');
+  el('settingsBody').trigger('keydown', { key: 'Escape', preventDefault() {} });
+  assert.equal(el('settingsBody').hidden, true);
+  assert.equal(run('document.activeElement'), el('toggleSettings'));
+
+  run(`config.paired = true;
+    globalThis.tab = { id: 11, title: 'Test page', active: true, url: 'https://example.test/a' };
+    target = { targetState: 'unselected', targetTabId: null, tab: null, tabs: [tab] }; renderTarget();`);
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  assert.equal(el('setupAction').textContent, 'Choose tab');
+  assert.equal(el('quickPrompts').hidden, true);
+  el('setupAction').trigger('click');
+  assert.equal(run('document.activeElement'), el('target'));
+  assert.equal(run('target.targetTabId'), null);
+  run(`target = { targetState: 'ready', targetTabId: 11, tab, tabs: [tab] }; renderTarget();`);
+  assert.equal(el('summaryTabHost').textContent, 'example.test');
+  assert.equal(el('summaryTabHost').hidden, false);
+  assert.equal(el('setupAction').textContent, 'Choose conversation');
+  el('setupAction').trigger('click');
+  assert.equal(run('document.activeElement'), el('session'));
+  assert.equal(run('sessionId'), '');
+  run(`selectSession('session-a');`);
+  assert.equal(el('composerSessionTitle').textContent, 'A');
+  assert.equal(el('setupAction').hidden, true);
+  assert.equal(el('quickPrompts').hidden, false);
+  assert.ok(requests.every(({ body }) => body === undefined));
+});
+
+test('pairing keeps recovery inline until the configured bridge is confirmed connected', async () => {
+  const { elements, run, setConnected, setStateError } = mockPanel();
+  setConnected(false);
+  run(`setPairOpen(true);
+    els.origin.value = 'http://127.0.0.1:45917'; els.token.value = 'a'.repeat(64);
+    setTokenVisible(true);
+    chrome.runtime = { sendMessage: async ({ type }) => ({ ok: type === 'pair' }) };`);
+  await run('savePair()');
+  await new Promise(setImmediate);
+  assert.equal(elements.get('pairForm').hidden, false);
+  assert.match(elements.get('pairMsg').textContent, /Settings saved.*Waiting/);
+  assert.equal(elements.get('token').value, '');
+  assert.equal(elements.get('token').type, 'password');
+
+  setStateError('Pairing was rejected. Check the local bridge URL and token.');
+  await run('refreshBridge()');
+  assert.equal(elements.get('statusText').textContent, 'Disconnected');
+  assert.match(elements.get('pairMsg').textContent, /Pairing was rejected/);
+  assert.equal(elements.get('pairForm').hidden, false);
+
+  setConnected(true);
+  setStateError('');
+  await run('refreshBridge()');
+  assert.equal(elements.get('statusText').textContent, 'Connected');
+  assert.equal(elements.get('pairForm').hidden, true);
+  assert.equal(elements.get('pairMsg').textContent, '');
+});
+
+test('drafts stay with their conversation and quick prompts never overwrite them', async () => {
+  const { elements, run, requests } = mockPanel();
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  const input = elements.get('input');
+  assert.equal(input.readOnly, true);
+  const chipClick = () => elements.get('quickPrompts').trigger('click', {
+    target: { closest: () => ({ getAttribute: () => 'Suggested prompt' }) },
+  });
+  chipClick();
+  assert.equal(input.value, '');
+  run('selectSession("session-a");');
+  input.value = '  مسودة خاصة A  ';
+  input.trigger('input');
+  chipClick();
+  assert.equal(input.value, '  مسودة خاصة A  ');
+  run('selectSession("session-b");');
+  assert.equal(input.value, '');
+  assert.equal(elements.get('composerSessionTitle').textContent, 'B');
+  chipClick();
+  assert.equal(input.value, 'Suggested prompt');
+  run('selectSession("session-a");');
+  assert.equal(input.value, '  مسودة خاصة A  ');
+  run('selectSession("session-b");');
+  assert.equal(input.value, 'Suggested prompt');
+  assert.ok(requests.every(({ route }) => route !== 'ask'));
+});
+
+test('composer explains the trimmed limit and leaves IME, modified and blocked Enter alone', async () => {
+  const { elements, run, requests, setAskError } = mockPanel();
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run('selectSession("session-a");');
+  const input = elements.get('input');
+  const triggerEnter = (overrides = {}) => {
+    let prevented = false;
+    input.trigger('keydown', { key: 'Enter', preventDefault() { prevented = true; }, ...overrides });
+    return prevented;
+  };
+  input.value = 'س'.repeat(16001);
+  input.trigger('input');
+  assert.match(elements.get('composerHint').textContent, /Shorten your message/);
+  assert.equal(input.attributes['aria-invalid'], 'true');
+  assert.equal(triggerEnter(), false);
+  input.value = '  ' + 'س'.repeat(16000) + '\n';
+  input.trigger('input');
+  assert.equal(input.attributes['aria-invalid'], 'false');
+  assert.equal(elements.get('charCount').textContent, `${(16000).toLocaleString()} / ${(16000).toLocaleString()}`);
+  assert.equal(elements.get('send').disabled, false);
+  input.trigger('compositionstart');
+  assert.equal(triggerEnter(), false);
+  await run('send()');
+  input.trigger('compositionend');
+  for (const overrides of [{ keyCode: 229 }, { isComposing: true }, { shiftKey: true }, { ctrlKey: true }, { altKey: true }, { metaKey: true }]) {
+    assert.equal(triggerEnter(overrides), false);
+  }
+  assert.ok(requests.every(({ route }) => route !== 'ask'));
+  setAskError('Try again later');
+  assert.equal(triggerEnter(), true);
+  await new Promise(setImmediate);
+  assert.equal(requests.find(({ route }) => route === 'ask').body.text.length, 16000);
+  assert.equal(input.value.length, 16003);
+  assert.match(elements.get('sendStatus').textContent, /Try again later/);
+});
+
+test('Pin active never falls back to another Chrome window', async () => {
+  const { run, elements } = mockPanel();
+  run(`
+    target.tabs = [{ id: 21, title: 'Other window', active: true, url: 'https://example.test/' }];
+    chrome.tabs.query = async () => [{ id: 33 }];
+    globalThis.pinMessages = [];
+    chrome.runtime = { sendMessage: async (message) => { pinMessages.push(message); throw new Error('Unexpected tab change'); } };
+  `);
+  await run('pinCurrentActiveTab()');
+  assert.deepEqual(plain(run('pinMessages')), []);
+  assert.match(elements.get('targetStatus').textContent, /this Chrome window/);
+});
+
+test('switching Chrome tabs keeps the pinned target visible and tolerates a delayed refresh', async () => {
+  const { run, elements } = mockPanel();
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run(`
+    selectSession('session-a');
+    globalThis.tabs = [
+      { id: 11, title: 'Qwen', active: true, url: 'https://chat.qwen.ai/c/1' },
+      { id: 12, title: 'Other', active: false, url: 'https://other.test/' },
+    ];
+    globalThis.selectedTab = 11;
+    globalThis.failList = false;
+    chrome.runtime = { sendMessage: async ({ type, tabId }) => {
+      if (type === 'target-set') {
+        selectedTab = tabId;
+        return { ok: true, targetTabId: selectedTab, targetState: 'ready', tab: tabs.find((tab) => tab.id === selectedTab), groupState: 'dsh' };
+      }
+      if (failList) throw new Error('Worker asleep');
+      return { ok: true, targetTabId: selectedTab, targetState: 'ready', tab: tabs.find((tab) => tab.id === selectedTab), groupState: 'dsh', tabs };
+    } };
+  `);
+  await run('refreshTarget()');
+  const input = elements.get('input');
+  input.value = 'Check pinned page';
+  input.trigger('input');
+  assert.equal(elements.get('summaryTabText').textContent, 'Qwen');
+  assert.equal(elements.get('summaryTabHost').textContent, 'chat.qwen.ai');
+  assert.equal(elements.get('summaryTargetState').hidden, false);
+  assert.equal(elements.get('summaryTargetState').textContent, 'Pinned');
+  assert.equal(elements.get('send').disabled, false);
+
+  // Switch active tab in Chrome; the target stays on Qwen in the background.
+  run('tabs[0].active = false; tabs[1].active = true;');
+  await run('refreshTarget()');
+  assert.equal(elements.get('summaryTabText').textContent, 'Qwen');
+  assert.equal(elements.get('summaryTabHost').textContent, 'chat.qwen.ai');
+  assert.equal(elements.get('summaryTargetState').textContent, 'Pinned · Background');
+  assert.equal(elements.get('target').value, '11');
+  assert.equal(elements.get('activate').hidden, false);
+  assert.equal(elements.get('send').disabled, false);
+
+  // Screenshot still requires activating the pinned tab explicitly.
+  const screenshot = elements.get('screenshot');
+  screenshot.checked = true;
+  screenshot.trigger('change');
+  assert.equal(elements.get('activateInline').hidden, false);
+  assert.equal(elements.get('send').disabled, true);
+
+  // A transient worker failure retains identity on screen while blocking Send until confirmed.
+  run('failList = true;');
+  await run('refreshTarget()');
+  assert.equal(elements.get('summaryTabText').textContent, 'Qwen');
+  assert.equal(elements.get('summaryTabHost').textContent, 'chat.qwen.ai');
+  assert.equal(elements.get('summaryTargetState').textContent, 'Checking target…');
+  assert.doesNotMatch(elements.get('summaryTabDot').className, /\bready\b/);
+  assert.match(elements.get('targetStatus').textContent, /Couldn’t confirm/);
+  assert.equal(elements.get('screenshot').checked, true);
+  assert.equal(elements.get('screenshot').disabled, true);
+  assert.equal(elements.get('activate').hidden, true);
+  assert.equal(elements.get('activateInline').hidden, true);
+  assert.equal(elements.get('send').disabled, true);
+
+  // Recovery restores readiness without losing the target or screenshot intent.
+  run('failList = false;');
+  await run('refreshTarget()');
+  assert.equal(elements.get('summaryTargetState').textContent, 'Pinned · Background');
+  assert.match(elements.get('summaryTabDot').className, /\bready\b/);
+  assert.equal(elements.get('screenshot').checked, true);
+  assert.equal(elements.get('screenshot').disabled, false);
+  screenshot.checked = false;
+  screenshot.trigger('change');
+  assert.equal(elements.get('send').disabled, false);
+
+  // An explicit retarget keeps the newly confirmed tab even if the follow-up list refresh fails.
+  run(`
+    failList = true;
+    tabs = [...tabs, { id: 13, title: 'Fresh tab', active: true, url: 'https://fresh.test/' }];
+  `);
+  await run('updateTarget("target-set", 13)');
+  assert.equal(elements.get('summaryTabText').textContent, 'Fresh tab');
+  assert.equal(elements.get('summaryTargetState').textContent, 'Checking target…');
+  assert.equal(elements.get('target').value, '13');
+  assert.match(elements.get('target').children.find((item) => item.value === '13').textContent, /^Fresh tab \[13\]$/);
+});
+
+test('changing the pinned tab reports failures and requires fresh image opt-in after success', async () => {
+  const { run, elements } = mockPanel();
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run(`
+    selectSession('session-a');
+    globalThis.tabs = [11, 12].map(id => ({ id, title: 'Test ' + id, active: id === 11, url: 'https://example.test/' }));
+    globalThis.selectedTab = 11;
+    globalThis.rejectPin = true;
+    chrome.runtime = { sendMessage: async ({ type, tabId }) => {
+      if (type === 'target-set') {
+        if (rejectPin) return { ok: false, error: 'Pin refused' };
+        selectedTab = tabId;
+      }
+      return { ok: true, targetTabId: selectedTab, targetState: 'ready', tab: tabs.find(tab => tab.id === selectedTab), tabs };
+    } };
+  `);
+  const screenshot = elements.get('screenshot');
+  screenshot.checked = true;
+  screenshot.trigger('change');
+  await run('updateTarget("target-set", 12)');
+  assert.match(elements.get('targetStatus').textContent, /Pin refused/);
+  assert.equal(elements.get('target').value, '11');
+  assert.equal(screenshot.checked, true);
+  run('rejectPin = false;');
+  await run('updateTarget("target-set", 12)');
+  assert.equal(elements.get('target').value, '12');
+  assert.equal(screenshot.checked, false);
+  screenshot.checked = true;
+  screenshot.trigger('change');
+  run('selectSession("session-b");');
+  assert.equal(screenshot.checked, false);
+});
+
+test('explicit new-session action selects exactly the newly returned DSH conversation', async () => {
+  const { elements, requests, run } = mockPanel();
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run('selectSession("session-a"); renderCatalog();');
+  await new Promise(setImmediate);
+  assert.equal(elements.get('newSession').disabled, false);
+  await run('createSession()');
+  await new Promise(setImmediate);
+  assert.equal(run('sessionId'), 'session-new');
+  assert.deepEqual(requests.find((entry) => entry.route === 'new-session').body, {});
+  assert.equal(elements.get('session').value, 'session-new');
+});
+
+test('snapshot names label-associated fields without exposing their values or mutating the page', () => {
+  const { globals, pageSnapshot } = mockWorker();
+  class Input {
+    constructor(attrs, labels, value) { Object.assign(this, { attrs, labels, value, tagName: 'INPUT', type: 'password' }); }
+    getAttribute(key) { return this.attrs[key] ?? null; }
+    getBoundingClientRect() { return { width: 80, height: 20 }; }
+  }
+  const candidates = [
+    // Snapshot reads label textContent (no per-element layout); a real label
+    // carries both properties.
+    new Input({ type: 'password' }, [{ innerText: '  Password label  ', textContent: '  Password label  ' }], 'do not expose'),
+    new Input({ 'aria-labelledby': 'id-a id-b', 'aria-label': 'fallback' }, [], 'do not expose'),
+    new Input({}, [], 'do not expose'),
+  ];
+  Object.assign(globals, {
+    document: { body: { matches: () => false, querySelectorAll: () => candidates }, getElementById: (id) => ({ textContent: id === 'id-a' ? 'Primary' : 'Name' }), title: 'Fixture' },
+    HTMLInputElement: Input, getComputedStyle: () => ({ visibility: 'visible', display: 'block', pointerEvents: 'auto' }),
+    location: { href: 'https://example.test/' }, innerWidth: 300, innerHeight: 240,
+  });
+  const initial = pageSnapshot({});
+  assert.deepEqual(Array.from(initial.elements, ({ name }) => name), ['Password label', 'Primary Name', '']);
+  assert.deepEqual(Array.from(pageSnapshot({}).elements, ({ ref }) => ref), Array.from(initial.elements, ({ ref }) => ref));
+});
+
+test('side panel resets per-session pending state and cursors on Host restart', async () => {
+  const { run, restart, requests } = mockPanel();
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run('selectSession("session-a"); activeChat().after = 40; activeChat().pending = "old-request";');
+  await new Promise(setImmediate);
+  restart();
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  assert.equal(run('activeChat().pending'), null);
+  assert.equal(run('activeChat().after'), 20);
+  assert.equal(requests.filter((entry) => entry.route === 'chat').at(-1).query.get('after'), '20');
+});
+
+test('stalled panel reads time out and recover without losing the draft, reply cursor, or action feedback', async () => {
+  const { run, elements, requests, deadlines, stall, recover, setRows } = mockPanel({ manualDeadlines: true });
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  setRows([{ seq: 10, kind: 'assistant', text: 'First reply' }]);
+  run('selectSession("session-a"); els.input.value = "Unsent draft"; updateComposer(); setSendStatus("Last action feedback");');
+  await new Promise(setImmediate);
+  assert.equal(elements.get('send').disabled, false);
+
+  stall('sessions');
+  stall('chat');
+  const catalog = run('refreshCatalog()');
+  const chat = run('pollChat()');
+  const [catalogDeadline, chatDeadline] = deadlines.slice(-2);
+  assert.equal(catalogDeadline.ms, 8_000);
+  assert.ok(chatDeadline.ms > 25_000, 'allow a normal Host long poll to finish');
+  catalogDeadline.expire();
+  chatDeadline.expire();
+  await Promise.all([catalog, chat]);
+  assert.match(elements.get('syncStatus').textContent, /updates delayed.*Retrying/);
+  assert.equal(elements.get('sendStatus').textContent, 'Last action feedback');
+  assert.equal(elements.get('input').value, 'Unsent draft');
+  assert.equal(elements.get('log').children.at(-1).textContent, 'First reply');
+  assert.equal(run('sessionId'), 'session-a');
+  assert.equal(run('activeChat().after'), 10);
+  assert.equal(elements.get('send').disabled, true, 'do not send with a stale model catalog');
+
+  recover('sessions');
+  recover('chat');
+  setRows([{ seq: 10, kind: 'assistant', text: 'First reply' }, { seq: 11, kind: 'assistant', text: 'Next reply' }]);
+  await Promise.all([run('refreshCatalog()'), run('pollChat()')]);
+  assert.equal(requests.filter(({ route }) => route === 'chat').at(-1).query.get('after'), '10');
+  assert.equal(elements.get('syncStatus').textContent, '');
+  assert.equal(elements.get('send').disabled, false, 'sending becomes available after the catalog recovers');
+  assert.deepEqual(elements.get('log').children.slice(1).map((row) => row.textContent), ['First reply', 'Next reply']);
+  assert.ok(requests.every(({ route }) => route !== 'ask'));
+});
+
+test('switching conversations cancels the previous long poll without a false retry notice', async () => {
+  const { run, elements, requests, stall, recover } = mockPanel();
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run('selectSession("session-a");');
+  await new Promise(setImmediate);
+  stall('chat');
+  const oldPoll = run('pollChat()');
+  recover('chat');
+  run('selectSession("session-b");');
+  await oldPoll;
+  await new Promise(setImmediate);
+  assert.equal(requests.filter(({ route }) => route === 'chat').at(-1).query.get('sessionId'), 'session-b');
+  assert.equal(elements.get('syncStatus').textContent, '');
+});
+
+test('unchanged refreshes keep dropdown options and effort buttons mounted', async () => {
+  const { run, elements } = mockPanel();
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run(`selectSession('session-a');
+    target.tabs = [{ id: 11, title: 'A tab', active: true, url: 'https://example.test/' }];
+    renderTarget(); renderCatalog();`);
+  const ids = ['target', 'session', 'model', 'effortPills'];
+  const children = ids.map((id) => elements.get(id).children);
+  await run('refreshCatalog()');
+  run('renderTarget(); updateComposer();');
+  ids.forEach((id, i) => assert.strictEqual(elements.get(id).children, children[i], id));
+  await run('changeEffort("high")');
+  assert.strictEqual(elements.get('effortPills').children, children[3]);
+  assert.equal(children[3][1].attributes['aria-pressed'], 'false');
+  assert.equal(children[3][2].attributes['aria-pressed'], 'true');
+  run('target.tabs[0].title = "Renamed tab"; renderTarget();');
+  assert.match(elements.get('target').children[1].textContent, /Renamed tab/);
+  assert.equal(elements.get('target').value, '11');
+});
+
+test('expired commands never reach dispatch, including expiry during awaited target lookup', async () => {
+  const { executeCommand, setTarget, called, setGetHook } = mockWorker();
+  await setTarget(11);
+  await assert.rejects(executeCommand('navigate', { tabId: 11, url: 'https://other.test/' }, Date.now() - 1), /expired/);
+  const deadlineAt = Date.now() + 100;
+  setGetHook(() => new Promise((resolve) => setTimeout(resolve, 120)));
+  await assert.rejects(executeCommand('click', { tabId: 11, selector: 'button' }, deadlineAt), /expired/);
+  assert.equal(called.tabWrites.length, 0);
+  assert.equal(called.scripts.length, 0);
+});
+
+test('side panel switches reasoning effort and stops an active turn', async () => {
+  const { elements, requests, run, setRows, setCancelAccepted } = mockPanel();
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run('selectSession("session-a"); renderCatalog();');
+  await new Promise(setImmediate);
+  assert.equal(elements.get('effortRow').hidden, false);
+  assert.equal(elements.get('effortPills').children.length, 3);
+  await run('changeEffort("high")');
+  assert.deepEqual(requests.filter((entry) => entry.route === 'model').at(-1).body, {
+    sessionId: 'session-a', provider: 'existing', model: 'image', reasoningEffort: 'high',
+  });
+  run('els.input.value = "Inspect page"; updateComposer();');
+  await run('send()');
+  const askReq = requests.filter((entry) => entry.route === 'ask').at(-1);
+  assert.equal(elements.get('stop').hidden, false);
+  assert.equal(elements.get('send').hidden, true);
+  setCancelAccepted(false);
+  await run('stopTurn()');
+  assert.match(elements.get('sendStatus').textContent, /did not accept the stop request/);
+  setCancelAccepted(true);
+  await run('stopTurn()');
+  assert.match(elements.get('activityText').textContent, /Stop requested/);
+  assert.equal(elements.get('activityBar').hidden, false);
+  assert.equal(elements.get('stop').disabled, true);
+  assert.equal(elements.get('sendStatus').textContent, '');
+  assert.deepEqual(requests.filter((entry) => entry.route === 'cancel').at(-1).body, { sessionId: 'session-a' });
+  setRows([{ kind: 'note', seq: 12, requestId: askReq.body.requestId, text: 'Stopped.' }]);
+  await new Promise(setImmediate);
+  await run('pollChat()');
+  assert.equal(run('activeChat().pending'), null);
+  assert.equal(elements.get('stop').hidden, true);
+  assert.equal(elements.get('send').hidden, false);
+  assert.equal(elements.get('log').children.at(-1).textContent, 'Stopped.');
+  await run(`changeModel(modelKey({ provider: 'existing', model: 'text' }));`);
+  assert.equal(elements.get('effortRow').hidden, true);
+});
+
+test('a stop acknowledgment blocks duplicate requests until idle or retry becomes available', async () => {
+  const { elements, requests, run, setSessionBusy } = mockPanel();
+  setSessionBusy(true);
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run('selectSession("session-a");');
+  elements.get('stop').focus();
+  await run('stopTurn()');
+  assert.equal(run('document.activeElement'), elements.get('input'));
+  assert.equal(elements.get('stop').disabled, true);
+  await run('stopTurn()');
+  assert.equal(requests.filter(({ route }) => route === 'cancel').length, 1);
+
+  run('stopConfirmations.set(sessionId, Date.now() - 1); updateComposer();');
+  assert.match(elements.get('activityText').textContent, /Stop not confirmed/);
+  assert.equal(elements.get('stop').disabled, false);
+
+  // stopTurn schedules its own catalog refresh without awaiting it.
+  await new Promise(setImmediate);
+  setSessionBusy(false);
+  await run('refreshCatalog()');
+  assert.equal(elements.get('activityBar').hidden, true);
+  assert.equal(elements.get('stop').hidden, true);
+  assert.equal(run('stopConfirmations.has(sessionId)'), false);
+});
+
+test('the hidden direction card leaves both chat surfaces on Auto despite a saved manual mode', async () => {
+  const card = html.match(/<details\b[^>]*class="[^"]*\bdirection-settings\b[^"]*"[^>]*>/)?.[0];
+  assert.match(card ?? '', /\shidden(?=\s|>)/);
+  assert.match(html, /<textarea\b[^>]*\bid="input"[^>]*\sdir="auto"[^>]*\sdata-smart-bidi="true"/);
+  assert.match(html, /<main\b[^>]*\bid="log"[^>]*\sdata-message-dir="auto"[^>]*\sdata-smart-bidi="true"/);
+
+  const chatDirection = { mode: 'rtl', smart: false, alsoText: false };
+  const storage = { chatDirection };
+  const { elements, run } = mockPanel({ storage });
+  const input = elements.get('input');
+  const log = elements.get('log');
+  // The mock DOM doesn't parse the HTML attributes asserted above.
+  Object.assign(input.attributes, { dir: 'auto', 'data-smart-bidi': 'true' });
+  Object.assign(log.attributes, { 'data-message-dir': 'auto', 'data-smart-bidi': 'true' });
+  await run('loadConfig()');
+  assert.deepEqual(input.attributes, { dir: 'auto', 'data-smart-bidi': 'true' });
+  assert.deepEqual(log.attributes, { 'data-message-dir': 'auto', 'data-smart-bidi': 'true' });
+  assert.deepEqual(storage, { chatDirection: { mode: 'rtl', smart: false, alsoText: false } });
+});
+
+test('empty heading markers remain literal and do not stall Markdown rendering', () => {
+  const { run } = mockPanel({ rich: true });
+  const text = 'Before\n# \n## \t\n### Actual heading\nAfter';
+  const msg = run(`rowElement(${JSON.stringify({ kind: 'assistant', text })})`, { timeout: 1000 });
+  const [paragraph, heading, ending] = msg.children;
+  assert.ok(paragraph.children.some((line) => line.children?.[0]?.textContent === '# '));
+  assert.ok(paragraph.children.some((line) => line.children?.[0]?.textContent === '## \t'));
+  assert.equal(heading.tag, 'h3');
+  assert.equal(heading.children[0].textContent, 'Actual heading');
+  assert.equal(ending.children[0].textContent, 'After');
+});
+
+test('mixed Arabic and English keep semantic blocks, isolated code, and original table columns', () => {
+  const { run } = mockPanel({ rich: true });
+  const text = [
+    '**الصفحة:** [Pricing Overview](https://example.test/) (50%)',
+    'English line: `MiniMax-M3`',
+    '| القسم | المحتوى |',
+    '| --- | ---: |',
+    '| LLM | `a|b` — السعر $0.60 → $0.30 |',
+    '| Image | نص \\| إضافي |',
+    '---',
+    '- *عنصر عربي*',
+    '- English item',
+    '> اقتباس عربي.',
+    '```js',
+    'const price = 0.3;',
+    '```',
+  ].join('\n');
+  const render = (text, kind = 'assistant') => run(`rowElement(${JSON.stringify({ kind, text })})`);
+  const msg = render(text);
+  const [paragraph, scroll, rule, list, quote, code] = msg.children;
+  const walk = (el) => [el, ...el.children.flatMap(walk)];
+  const content = (el) => walk(el).map((node) => node.textContent).join('');
+  assert.equal(msg.attributes.dir, undefined);
+  assert.equal(paragraph.attributes.dir, 'auto');
+  const objects = walk(paragraph);
+  assert.equal(objects.find((node) => node.tag === 'a').href, 'https://example.test/');
+  assert.equal(objects.find((node) => node.className === 'ltr-token').textContent, '50%');
+  assert.equal(objects.find((node) => node.className === 'message-line').attributes.dir, 'auto');
+  assert.equal(objects.find((node) => node.tag === 'code').attributes.dir, 'ltr');
+  assert.equal(scroll.tabIndex, 0);
+  const [table] = scroll.children;
+  const [thead, tbody] = table.children;
+  assert.equal(table.attributes.dir, 'ltr');
+  assert.deepEqual(thead.children[0].children.map(content), ['القسم', 'المحتوى']);
+  assert.deepEqual(tbody.children[0].children.map(content), ['LLM', 'a|b — السعر $0.60 → $0.30']);
+  assert.equal(content(tbody.children[1].children[1]), 'نص | إضافي');
+  assert.equal(tbody.children[0].children[1].attributes['data-align'], 'right');
+  assert.equal(rule.tag, 'hr');
+  assert.equal(list.tag, 'ul');
+  assert.ok(list.children.every((li) => li.attributes.dir === 'auto'));
+  assert.equal(walk(list).find((node) => node.tag === 'em').children[0].textContent, 'عنصر عربي');
+  assert.equal(quote.attributes.dir, 'auto');
+  assert.equal(code.attributes.dir, 'ltr');
+  assert.equal(content(code.children[0]), 'const price = 0.3;');
+  assert.equal(render('| A | B |\n| --- | --- |\n| one | two |').children[0].className, 'message-table-scroll');
+  assert.equal(render('| A | B |\n| --- |\n| one | two |').children[0].className, 'message-text');
+  const raw = 'مرحبا (50%)\nEnglish.\n<img src=x>';
+  const user = render(raw, 'user');
+  assert.equal(content(user), raw);
+  assert.equal(user.children[0].attributes.dir, 'auto');
+  assert.ok(!walk(user).some((node) => node.tag === 'img'));
+});

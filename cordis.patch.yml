@@ -1,0 +1,4 @@
+- insert:
+    - id: browser-control
+      name: '@local/browser-control'
+      config: {}

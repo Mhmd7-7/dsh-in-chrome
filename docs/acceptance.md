@@ -1,0 +1,88 @@
+# DSH in Chrome acceptance
+
+This is a test plan, not evidence of a successful live run. The linked Windows DSH Desktop bundle remains `@local/browser-control` with patch ID `browser-control`; exercise the existing [extension directory](<../extension/>) and follow the [README setup](<../README.md#set-up-on-windows>). Do not change the DSH profile, re-link the bundle, or expose the pairing token in evidence. Use an approved Chrome window with only non-sensitive test tabs and a disposable DSH conversation.
+
+## Observable reference
+
+- The evidence agent observed **Claude in Chrome** as an installed Chrome Web Store Manifest V3 extension: ID `fcoeoabgfenejglbffodgkkbkcdhcgfn`, version `1.0.107`, manifest SHA-256 `1deb14dc26576e9ed3ba361aba2fa93ada52509cc65684abd1a127f4eefb389c`, REA Evidence `ev_dddac9217e480f759c7701d53ff23a0640027436b8fdd78692c141a7205a5ba1`. This is static manifest evidence only; neither a live Claude session nor Claude’s internal behavior was tested. The manifest declares `side_panel`, `sidePanel`, and permissions including `tabs`, `tabGroups`, `scripting`, and `debugger`. The declarations do not show which permissions Claude uses on any given task.
+- Anthropic’s public [getting-started guide (12012173)](https://support.claude.com/en/articles/12012173), [permissions guide (12902446)](https://support.claude.com/en/articles/12902446), and [safety guide (12902428)](https://support.claude.com/en/articles/12902428) describe toolbar entry, chat beside the page, visible page context and actions, permission modes, and the risks of browser-based AI. These describe the public product, not a runtime observation of version `1.0.107`.
+- DSH in Chrome adopts the native panel beside the page and the ability to send page context with a conversation. It marks the target with a native blue **DSH** tab group when eligible, but narrows action scope to a **single user-selected tab**, not all members of the group. Switching Chrome tabs is not permission to switch DSH’s target. DSH uses the chosen live conversation and its model; no Claude account, extension, debugger integration, permission-mode parity, or dedicated safety screening is required or implied.
+
+## Automated checks (no live Chrome or model)
+
+Run from `dsh-browser-control` with Node.js 20.3 or newer:
+
+```powershell
+npm test
+```
+
+The [Host harness](<../test/harness.mjs>) uses a real loopback listener with shimmed DSH services and a fake Chrome worker; one scenario asserts that an action result carrying its page needs no second read command. The [worker contract test](<../test/extension-target-contract.test.mjs>) executes extension logic with mocked Chrome APIs. The [fixture smoke test](<../test/canvas-smoke.mjs>) verifies loopback routes, PNG and oracle separation, and per-tab submission records. Passing those checks does not demonstrate native side-panel placement, real Chrome capture/actions, live DSH routing, or model vision, and the mocked worker cannot time a real page settle.
+
+## Live Windows Chrome checklist
+
+1. **Panel and pairing.** Follow the [README setup](<../README.md#set-up-on-windows>). Click the extension’s toolbar icon and verify the panel is actually docked beside the page. Chrome placement is **More** (⋮) → **Settings** → **Appearance** → **Side panel**, as documented by [Google Chrome Help](https://support.google.com/chrome/answer/13156494?hl=en&co=GENIE.Platform%3DDesktop). With an unpaired test extension, check that it asks for manual pairing; after **Save and connect** check **connected**. Do not capture the pairing form or disclose its token. Note the tested Chrome channel/version and DSH build.
+2. **Prepare two distinct tabs.** Start the [canvas fixture server](<../test/canvas-server.mjs>) from the package root with `node test/canvas-server.mjs --seconds 900`. The command prints the loopback URLs for A and B and a separate local `oraclePath`; open only the printed A and B URLs in Chrome, with their trailing slashes. Put A and B in the same window. Wait for `Swatch ready.` at the top of A, and do not fill the form manually. The two randomized colors intentionally differ. Do not put the `oraclePath`, its contents, the color names or the fixture source into the prompt or model context before it commits the answer.
+3. **Image, action and verification.** Choose **Canvas Fixture A** in **Target tab**. Click **New DSH conversation** to create and select a disposable session using DSH’s defaults, then choose an image-capable **Model**. With A active, verify **Attach screenshot** starts unchecked, then check it for this message. In the following panel prompt, replace `<TAG>` with a unique, nonsecret tag:
+
+   > Use the attached viewport screenshot to identify the large swatch on the selected tab. If no attached image is available, say so; do not infer the color from page text or guess. Use `browser_snapshot` to locate the **Observed text** field and the **Submit** button, then use `browser_scroll` to move down to the form. Type `<TAG>: <color>` into **Observed text** without submitting via Enter, then click **Submit** once. Use `browser_read` to verify the page’s submitted text. If the page is still submitting, read again without clicking again. Finish with the swatch color, as one basic English color word, only after verifying the page. Do not read the fixture source, request assets, or use shell or file tools.
+
+   Verify that the panel indicates a viewport screenshot was attached, and use the DSH turn to confirm an actual admitted image from A, with A’s title and painted swatch rather than the blank placeholder. Verify `snapshot → scroll → type → click → read` in the tool trace. Check that the scroll moved the viewport, `Submission recorded.` appears and the visible `#submitted-text` shows the exact `<TAG>: <color>`; a reply or tool dispatch acknowledgement alone is not enough. After the reply is committed, inspect the oracle locally: on a fresh run, `tabs.a.submissionCount` is `1`, `tabs.a.lastSubmission.text` exactly matches `<TAG>: ` followed by `tabs.a.expectedColor`, and `tabs.b.submissionCount` is `0`. A fresh screenshot obtained through `browser_screenshot` can be tested separately, but it does not prove the automatic attachment worked.
+4. **Pin isolation and unsupported targets.** While B is active, leave A pinned and the vision model selected. Check screenshot attachment again and confirm that the panel asks for **Activate target** instead of sending a B image as A. Uncheck the screenshot box and send a read-only prompt to report the fixture title using `browser_read` or `browser_snapshot`. Expect A while B remains active, without submitting to either tab. Close A or use a disposable target that has navigated to a non-HTTP(S) page and verify that Send is blocked until you choose a valid target. Then select B explicitly. A second visual/form run with a new tag should change only B’s oracle row (compare counts to the pre-run baseline).
+5. **Model and conversation routing.** Click **New DSH conversation** and verify it creates and selects a new, real conversation in DSH. With two live conversations available, choose one and switch models from the panel; check the selected model in DSH for that conversation. A model without advertised image input should disable the attachment; test a text-only prompt against the intended tab. Repeat with the other conversation and a distinct nonsecret prompt, and verify that each message and committed reply appear only in its intended conversation. For a vision case, confirm both send-time attachment and the screenshot tool separately. If feasible on the fixture, test a fresh coordinate click and verify that changing the viewport or navigating makes the earlier capture unusable. Use CSS viewport coordinates, not PNG pixels.
+
+Stop the fixture with Ctrl+C when done; it also stops at its configured lifetime. The server retains its test-owned oracle for adjudication. Include only redacted evidence from the fixture and the test conversation.
+
+## Native target marker
+
+1. In **Chat setup**, select an ungrouped web tab. In the Chrome tab strip, look for the blue **DSH** label and outline, and confirm the panel header shows the target with **Pinned**. Switch to another tab without selecting it in the panel; the **DSH in Chrome** side panel should hide on the other tab and automatically reappear when switching back to the target tab, while the marker and target stay on the original tab. Use **Use active tab** to move the target, and verify the original one-tab marker is removed without closing it.
+2. Select a tab already in a personal group, a Chrome-pinned tab, or a tab in a split view. It should still be a valid target without reorganizing Chrome. Add another tab to a DSH group, then switch targets; the old group should be preserved and the added tab must not become controllable automatically.
+
+## Composer regressions
+
+In a short and narrow panel, try light and dark mode. Open **Pair**, then **Chat setup**: only one drawer should be open, the drawer should scroll, and the composer should stay reachable. Check the next-step shortcuts, the pinned tab’s host, and the **To** conversation label. With focus in a drawer, press Escape to close it and return to the related header control.
+
+Select two disposable conversations and type a different draft in each. Switching between them should restore the right draft and keep the conversation name visible even with **Chat setup** closed. Quick prompts should be disabled when the composer already has text. Closing the panel discards unsent drafts.
+
+With a turn in progress, check that only one **Stop** appears. After DSH accepts the request, check that Stop is temporarily disabled while the panel waits, and that the activity status clears when DSH reports a terminal reply or the conversation goes idle. A stop acknowledgment is not confirmation that the turn ended.
+
+With a valid target and model, paste a string longer than the limit. Send should stay disabled with an explanation; editing it down to the limit should re-enable Send. If an IME is available, press Enter to confirm a candidate and verify no prompt is sent; Shift+Enter should insert a newline. Verify attachment is off again after an accepted send and after changing the tab or conversation.
+
+With a reasoning model selected and no turn running, use Tab to focus an effort button. Wait through two automatic refreshes (at least eight seconds); focus should remain on that button. With no list changes, repeat with an open **Model** dropdown. In a test bridge that stalls only a reply or catalog read, expect a retry notice without losing the current draft or displayed replies. Restore the read and check that the notice clears and that no prompt was resent.
+
+## Chat direction checklist
+
+1. Reload the existing Chrome extension and open the panel. Open **Chat setup** and confirm **Chat box direction** is absent from view and keyboard navigation. Type one Arabic line and one English line in the same draft; each line should follow its reading direction without moving Send or changing the draft. Repeat on a profile with an old manual mode saved, if available.
+2. In an existing panel transcript or disposable conversation, check Arabic and English paragraphs in sent messages and replies, mixed list items, a quote, a Markdown table with Arabic and English cells, and a price like `$0.60 → $0.30`. Check that list markers and the quote accent follow the text, fenced code stays LTR, and table columns stay in Markdown order. Narrow the window and check that a wide table can scroll independently with its keyboard-focusable region. Use **Copy chat** to confirm the original Markdown is preserved.
+
+## Headed runner
+
+[live-panel.mjs](<../test/live-panel.mjs>) performs the whole workflow unattended against a running DSH Host: it launches a disposable Chromium profile, loads the unpacked extension, opens Chrome's real docked side panel for the page's own window, pairs with the local token, selects the fixture tab and a new DSH conversation, sends a vision prompt and a follow-up form prompt, then compares the page and the fixture oracle. It reads no user profile and writes nothing outside its temporary directory.
+
+```powershell
+$env:DSH_TEST_CHROME = "$env:LOCALAPPDATA\ms-playwright\chromium-1228\chrome-win64\chrome.exe"
+$env:DSH_TEST_PLAYWRIGHT = "$env:APPDATA\npm\node_modules\rea-agents\node_modules\playwright-core"
+$env:DSH_TEST_FIXTURE = "http://127.0.0.1:<fixture-port>/a/"
+$env:DSH_TEST_ORACLE = "<printed oraclePath>"
+$env:DSH_TEST_PROVIDER = "google-antigravity"; $env:DSH_TEST_MODEL = "antigravity-gemini-3.8-flash"
+node test/live-panel.mjs
+```
+
+## Results recorded in a live session
+
+Run on 2026-11-23 with Playwright's bundled Chromium `149.0.7827.55` (the disposition below records exactly what that proves) against the running DSH Desktop Host, a fresh [canvas fixture](<../test/canvas-server.mjs>), and DSH conversation model `google-antigravity` / `antigravity-gemini-3.8-flash`.
+
+| Check | Status | Evidence |
+| --- | --- | --- |
+| Native docked side panel beside the page | Pass (partial) | Chrome reported a separate side-panel target for `sidepanel.html` alongside the page target, docked by `chrome.sidePanel.open({windowId})` from a real click. Clicking the toolbar icon and the Chrome **Settings → Appearance → Side panel** edge choice were not exercised. |
+| Manual pairing and connection | Pass | Token pasted manually into **Pair**; the panel reached **connected** with no pairing endpoint. |
+| New conversation and model routing | Pass | **New DSH conversation** created and selected `…2922eb73`; changing **Model** set that conversation's route; the reply appeared only in that conversation. |
+| Attached viewport image and recognition | Pass | Screenshot attached on send; the model answered `purple`, equal to the oracle's `tabs.a.expectedColor`. |
+| Actions with visible and oracle verification | Pass | The second turn typed `purple` and clicked **Submit**; the page showed `Submitted text: purple` and `Submission recorded.`, and the oracle recorded `tabs.a.submissionCount: 1` with `lastSubmission.text: "purple"`. |
+| Target-tab isolation | Pass (partial) | `tabs.b.submissionCount: 0` after the A run, so no stray write reached the other tab. Closing the pinned tab, the **Activate target** path, and an explicit repin were not exercised in this run. |
+| Standalone `browser_scroll` | Not confirmed | The run did not isolate scrolling from the implicit reveal in type/click; treat an explicit scroll as unverified live. |
+| Fresh `browser_screenshot` tool and stale-coordinate refusal | Not run live | Covered only by the worker contract test with mocked Chrome APIs. |
+| Claude in Chrome disabled | Partial | The test profile contained no Claude extension (`claudeExtensionPresent: false`), so the workflow ran without it. An installed-but-disabled Claude extension was not tested. |
+
+One observed limitation: an earlier attempt on the `codex` / `gpt-6.2-sol` route left its conversation `busy` long after the prompt was accepted, and the turn never completed. The panel kept showing that the turn was in progress and refused further sends, which matches DSH's own running state, and that tested version had no Stop control. The current panel exposes Stop; if the stop request is not accepted, check the turn in DSH. Recorded as a provider-side stall, not a bridge fault: the prompt was accepted, the tab binding held, and a subsequent run on another route completed normally.
+
+Record **pass**, **fail**, or **blocked/not run** for each remaining row. If a live Chrome toolbar, the intended bridge, a model, or a conversation is unavailable, say which prerequisite prevented which checks. Do not substitute browserless or mocked results for headed Chrome evidence.

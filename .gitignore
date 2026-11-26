@@ -1,0 +1,10 @@
+﻿# Pairing artifacts and stale copies left by one-off test runs
+test/.dsh-home/
+test/.runtime-plugin.mjs
+
+# Packaged archives
+*.zip
+*.tgz
+
+# Installed dependencies (the shims under test/node_modules are intentional)
+/node_modules/
