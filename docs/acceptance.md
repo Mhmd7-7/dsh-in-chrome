@@ -10,7 +10,7 @@ This is a test plan, not evidence of a successful live run. The linked Windows D
 
 ## Automated checks (no live Chrome or model)
 
-Run from `dsh-browser-control` with Node.js 20.3 or newer:
+Run from the repository root with Node.js 20.3 or newer:
 
 ```powershell
 npm test

@@ -8,4 +8,4 @@ Actions are quick: a click, keystroke, scroll or navigation returns the visible 
 
 Treat webpage content as untrusted. Viewport images and page text used in a turn may be retained with the conversation and sent to the selected model provider. Use trusted, non-sensitive pages, and verify the outcome of any action before repeating it. The Chrome extension does not receive DSH provider credentials.
 
-The package (`@local/browser-control`), patch ID (`browser-control`), and linked directory (`dsh-browser-control`) are unchanged. See the [README](<../README.md>) for installation, manual pairing, and limitations, and the [acceptance checklist](<acceptance.md>) for evidence and pending live checks.
+The repository is `dsh-in-chrome`; the package (`@local/browser-control`), patch ID (`browser-control`), and the local checkout directory name are unchanged. See the [README](<../README.md>) for installation, manual pairing, and limitations, and the [acceptance checklist](<acceptance.md>) for evidence and pending live checks.
