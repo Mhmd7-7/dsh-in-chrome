@@ -49,6 +49,21 @@ With a valid target and model, paste a string longer than the limit. Send should
 
 With a reasoning model selected and no turn running, use Tab to focus an effort button. Wait through two automatic refreshes (at least eight seconds); focus should remain on that button. With no list changes, repeat with an open **Model** dropdown. In a test bridge that stalls only a reply or catalog read, expect a retry notice without losing the current draft or displayed replies. Restore the read and check that the notice clears and that no prompt was resent.
 
+## Live streaming checklist
+
+1. Reload the extension and restart the Host. With a model available and a pinned tab, send a prompt that produces a long answer. Text should start appearing within a second and keep growing in one bubble with a blinking caret, instead of waiting for the step to finish.
+2. While it streams, scroll up: the panel must not yank you back to the bottom. Return to the bottom and the caret follows again.
+3. When the step settles, the caret disappears, the bubble gains its timestamp, and exactly one copy of the text remains — no duplicate bubble, and the message count stays the same.
+4. With the thinking setting on, reasoning streams inside the *Thinking* block while the answer streams below it. With it off, only the answer streams.
+5. `GET /api/dsh/browser-control/state` on the bridge must show a non-zero `eventCounts["assistant/chunk"]` and a `version`; a `liveCount` of 0 while a turn runs means the live relay is not wired on the running Host.
+
+## Thinking checklist
+
+1. With a reasoning model selected, send a prompt that needs visible deliberation. With **Show the model’s thinking** off (the default), the reply appears with no *Thinking* block, and **Copy chat** copies only the reply.
+2. Turn the setting on in **Chat setup**: a collapsed *Thinking* block should appear above each reply, expandable with mouse, Enter, and Space, readable in both themes, and it must not shift the composer or steal focus from the message box.
+3. Reload the panel: the setting should persist. Turn it off again and confirm the blocks disappear without new DSH requests and that nothing new reaches the model.
+4. Confirm thinking is never part of a prompt: with the setting on, ask a follow-up and check DSH's own transcript that only your message and the reply were sent.
+
 ## Chat direction checklist
 
 1. Reload the existing Chrome extension and open the panel. Open **Chat setup** and confirm **Chat box direction** is absent from view and keyboard navigation. Type one Arabic line and one English line in the same draft; each line should follow its reading direction without moving Send or changing the draft. Repeat on a profile with an old manual mode saved, if available.

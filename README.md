@@ -45,6 +45,14 @@ Open the panel from Chrome's puzzle-piece menu, click **Pair**, paste the conten
 
 Chrome marks the chosen tab with a blue **DSH** group. Then just ask: *"summarise this page"*, *"search for X"*, *"open the third result"*.
 
+### 4. Live streaming and thinking (optional)
+
+Replies are mirrored as they are written: DSH's `assistant/chunk` events reach the panel as live rows, and the committed `assistant/message` replaces them, so you watch the answer arrive instead of waiting for the step to settle. Tool arguments stay out of the panel.
+
+**Chat setup** → **Thinking** → **Show the model's thinking** adds a collapsed *Thinking* block above each reply, holding the reasoning DSH already recorded for that step. It is off by default, stays out of the transcript the model sees, and the choice is remembered per Chrome profile.
+
+`GET /api/dsh/browser-control/state` reports `version`, `chatKinds`, `liveCount`, `liveSeq` and `eventCounts`; `eventCounts["assistant/chunk"]` proves the live relay is wired on the running Host.
+
 ## How it works
 
 ```text

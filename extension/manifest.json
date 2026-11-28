@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DSH in Chrome",
-  "version": "0.3.1",
+  "version": "0.5.0",
   "description": "Let DeepSeek Harness see and act on your Chrome tabs, and chat with DSH from a side panel.",
   "minimum_chrome_version": "116",
   "permissions": ["sidePanel", "tabs", "tabGroups", "scripting", "storage", "alarms", "activeTab"],

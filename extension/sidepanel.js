@@ -12,6 +12,7 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 const els = Object.fromEntries([
   "log", "empty", "input", "send", "stop", "dot", "statusText", "pairForm", "origin", "token", "save", "pairMsg", "togglePair",
   "target", "targetStatus", "activate", "session", "newSession", "model", "effortRow", "effortPills", "screenshot", "screenshotHint", "sendStatus",
+  "showThinking", "thinkingHint",
   "refreshAll", "toggleTheme", "copyPairPath", "toggleTokenVis",
   "settingsBody", "toggleSettings", "summaryTabDot", "summaryTabText", "summaryTabHost", "summaryTargetState", "summaryModelText", "pinActive", "visionBadge",
   "chatToolbar", "chatCount", "copyChat", "clearChat", "quickPrompts", "jumpBottom", "syncStatus",
@@ -56,6 +57,7 @@ let statusPending = false;
 let settingsCollapsed = true;
 let setupDestination = "";
 let uiTheme = "";
+let showThinking = false;
 
 function messageOf(error) {
   return error instanceof Error ? error.message : String(error);
@@ -156,6 +158,22 @@ function setSettingsCollapsed(collapsed) {
   renderDrawers();
 }
 
+// Thinking rows stay in the transcript; this only controls what is drawn.
+function setShowThinking(enabled) {
+  const next = enabled === true;
+  const changed = next !== showThinking;
+  showThinking = next;
+  if (els.showThinking) els.showThinking.checked = next;
+  if (changed) {
+    renderChat();
+    updateChatToolbar();
+  }
+}
+
+function visibleRows(rows) {
+  return showThinking ? rows : rows.filter((row) => row.kind !== "thinking");
+}
+
 function openSetupDestination() {
   if (!setupDestination) return;
   if (setupDestination === "pair") {
@@ -208,14 +226,15 @@ function applyPastedBridgeJson(raw) {
 
 async function loadConfig() {
   // Direction is fixed to Auto by the panel markup. Ignore legacy manual choices.
-  const { origin, token, uiTheme: savedTheme, settingsCollapsed: savedCollapsed } =
-    await chrome.storage.local.get(["origin", "token", "uiTheme", "settingsCollapsed"]);
+  const { origin, token, uiTheme: savedTheme, settingsCollapsed: savedCollapsed, showThinking: savedThinking } =
+    await chrome.storage.local.get(["origin", "token", "uiTheme", "settingsCollapsed", "showThinking"]);
   const nextOrigin = typeof origin === "string" ? origin.replace(/\/+$/, "") : "";
   const nextToken = typeof token === "string" ? token : "";
   config = { origin: nextOrigin, token: nextToken, paired: LOCAL_BRIDGE_ORIGIN.test(nextOrigin) && nextToken.length >= 32 };
   els.origin.value = config.origin || "http://127.0.0.1:45917";
   if (savedTheme === "dark" || savedTheme === "light") applyTheme(savedTheme);
   if (typeof savedCollapsed === "boolean") setSettingsCollapsed(savedCollapsed);
+  setShowThinking(savedThinking === true);
 }
 
 function cleanTokenInput(raw) {
@@ -454,6 +473,22 @@ async function pinCurrentActiveTab() {
   }
 }
 
+// First open with nothing pinned: adopt the tab the user is already on.
+// An existing pin is never replaced by whatever tab becomes active later.
+async function autoPinActiveTab() {
+  if (target.targetTabId || target.targetState !== "unselected") return;
+  if (targetPending || sendPending || els.save.disabled) return;
+  let current = null;
+  try {
+    [current] = await chrome.tabs.query({ active: true, currentWindow: true });
+  } catch {
+    return;
+  }
+  if (!current || !Number.isSafeInteger(current.id)) return;
+  if (!target.tabs.some((item) => item.id === current.id)) return;
+  await updateTarget("target-set", current.id);
+}
+
 function prepareTargetPanel(tabId) {
   if (!Number.isSafeInteger(tabId) || tabId < 0) return;
   chrome.sidePanel?.setOptions?.({ tabId, path: "sidepanel.html", enabled: true })?.catch?.(() => {});
@@ -552,7 +587,7 @@ function renderEffort() {
 }
 
 function activeChat(id = sessionId) {
-  if (!chats.has(id)) chats.set(id, { after: chatCursor ?? 0, rows: [], pending: null });
+  if (!chats.has(id)) chats.set(id, { after: chatCursor ?? 0, rows: [], live: [], liveSeq: 0, pending: null });
   return chats.get(id);
 }
 
@@ -1153,9 +1188,10 @@ function makeCopyButton(rawText) {
 }
 
 function rowElement(row) {
+  if (row.kind === "thinking") return thinkingElement(row);
   const element = document.createElement("div");
   const rich = row.kind === "assistant" && isRealDom() && hasMarkdown(row.text);
-  element.className = `msg ${row.kind}${rich ? " rich" : ""}`;
+  element.className = `msg ${row.kind}${rich ? " rich" : ""}${row.live ? " live" : ""}`;
   if (rich) {
     renderRichText(element, row.text);
   } else if (isRealDom() && (row.kind === "user" || row.kind === "assistant")) {
@@ -1181,6 +1217,27 @@ function rowElement(row) {
   return element;
 }
 
+function thinkingElement(row) {
+  const element = document.createElement("details");
+  element.className = `msg thinking${row.live ? " live" : ""}`;
+  const summary = document.createElement("summary");
+  summary.textContent = row.live ? "Thinking…" : "Thinking";
+  element.append(summary);
+  if (isRealDom()) {
+    const body = bidiBlock("div");
+    body.className = "thinking-text";
+    appendProse(body, row.text);
+    element.append(body);
+  } else {
+    const body = document.createElement("div");
+    body.textContent = row.text;
+    element.append(body);
+  }
+  const timeLabel = formatTime(row.at);
+  if (timeLabel) element.setAttribute("data-time", timeLabel);
+  return element;
+}
+
 function isNearBottom() {
   if (!Number.isFinite(els.log?.scrollHeight) || !Number.isFinite(els.log?.clientHeight)) return true;
   return els.log.scrollHeight - els.log.scrollTop - els.log.clientHeight < 64;
@@ -1199,35 +1256,60 @@ function scrollLogToBottom() {
 }
 
 function updateChatToolbar() {
-  const rows = sessionId ? activeChat().rows : [];
-  if (els.chatToolbar) els.chatToolbar.hidden = rows.length === 0;
+  const chat = sessionId ? activeChat() : { rows: [], live: [] };
+  const live = (chat.live ?? []).filter((row) => showThinking || row.kind !== "thinking");
+  const rows = visibleRows(chat.rows);
+  if (els.chatToolbar) els.chatToolbar.hidden = rows.length + live.length === 0;
   if (els.chatCount) {
-    const count = rows.length;
+    const count = rows.length + live.length;
     els.chatCount.textContent = count === 1 ? "1 message" : `${count} messages`;
   }
+}
+
+function liveRowOf(row) {
+  if (!row || typeof row.text !== "string" || row.text === "") return null;
+  const kind = row.kind === "thinking" ? "thinking" : "assistant";
+  return { id: typeof row.id === "string" ? row.id : `${kind}:${row.at ?? 0}`, kind, text: row.text, live: true };
+}
+
+// The Host re-sends the whole in-flight snapshot, so live rows are replaced, never appended.
+function applyLiveRows(chat, live, nextLiveSeq) {
+  if (!Array.isArray(live)) return false;
+  const rows = live.map(liveRowOf).filter(Boolean);
+  const before = (chat.live ?? []).map((row) => `${row.id}\u0000${row.text}`).join("\u0001");
+  const after = rows.map((row) => `${row.id}\u0000${row.text}`).join("\u0001");
+  if (Number.isSafeInteger(nextLiveSeq)) chat.liveSeq = nextLiveSeq;
+  if (before === after) return false;
+  chat.live = rows;
+  return true;
 }
 
 function addChatRow(id, row) {
   const stamped = row.at ? row : { ...row, at: Date.now() };
   const chat = activeChat(id);
   chat.rows.push(stamped);
-  if (id === sessionId) {
-    const stick = !els.empty.hidden || isNearBottom();
-    els.empty.hidden = true;
-    els.log.append(rowElement(stamped));
-    updateChatToolbar();
-    if (stick) scrollLogToBottom();
-    else updateJumpButton();
-  }
+  if (id !== sessionId) return false;
+  const stick = !els.empty.hidden || isNearBottom();
+  els.empty.hidden = true;
+  if (visibleRows([stamped]).length) els.log.append(rowElement(stamped));
+  updateChatToolbar();
+  if (stick) scrollLogToBottom();
+  else updateJumpButton();
+  return true;
 }
 
 function renderChat() {
-  const rows = sessionId ? activeChat().rows : [];
-  els.empty.hidden = rows.length > 0;
-  els.log.replaceChildren(els.empty, ...rows.map(rowElement));
+  const chat = sessionId ? activeChat() : { rows: [], live: [] };
+  const live = (showThinking ? chat.live ?? [] : (chat.live ?? []).filter((row) => row.kind !== "thinking"));
+  const rows = visibleRows(chat.rows);
+  const stick = els.empty.hidden ? isNearBottom() : true;
+  els.empty.hidden = rows.length + live.length > 0;
+  els.log.replaceChildren(els.empty, ...rows.map(rowElement), ...live.map(rowElement));
   updateChatToolbar();
-  if (rows.length) scrollLogToBottom();
-  else {
+  if (rows.length + live.length) {
+    if (stick) scrollLogToBottom();
+    else updateJumpButton();
+  } else {
     els.log.scrollTop = 0;
     updateJumpButton();
   }
@@ -1376,6 +1458,7 @@ async function send() {
     const result = await api("/ask", { body: { text, sessionId: id, targetTabId: tabId, screenshot, requestId } });
     if (revision !== configRevision) return;
     chat.pending = result.requestId ?? requestId;
+    chat.live = [];
     screenshotPreferred = false;
     addChatRow(id, { kind: "user", text, screenshot: result.screenshot === true, at: Date.now() });
     els.input.value = "";
@@ -1397,10 +1480,9 @@ async function pollChat() {
   const controller = new AbortController();
   chatRequest = controller;
   try {
-    const { rows, chatEpoch: epoch } = await api(`/chat?after=${chat.after}&sessionId=${encodeURIComponent(id)}&epoch=${encodeURIComponent(chatEpoch)}`, {
-      signal: controller.signal,
-      timeoutMs: CHAT_TIMEOUT_MS,
-    });
+    const { rows, chatEpoch: epoch, live, liveSeq } = await api(
+      `/chat?after=${chat.after}&sessionId=${encodeURIComponent(id)}&epoch=${encodeURIComponent(chatEpoch)}&liveSeq=${chat.liveSeq ?? 0}`,
+      { signal: controller.signal, timeoutMs: CHAT_TIMEOUT_MS });
     if (controller.signal.aborted || sessionId !== id) return;
     if (!Array.isArray(rows) || typeof epoch !== "string") throw new Error("Unexpected reply data.");
     if (epoch !== chatEpoch) {
@@ -1408,6 +1490,7 @@ async function pollChat() {
       return;
     }
     chatDelayed = false;
+    let liveChanged = applyLiveRows(chat, live, liveSeq);
     for (const row of rows) {
       if (!Number.isSafeInteger(row?.seq) || row.seq <= chat.after) continue;
       chat.after = row.seq;
@@ -1419,11 +1502,16 @@ async function pollChat() {
         }
       }
       if (row.kind !== "done" && typeof row.text === "string" && row.text) {
-        const kind = row.kind === "error" ? "error" : row.kind === "note" ? "note" : "assistant";
-        addChatRow(id, { kind, text: row.text, at: row.at ?? Date.now() });
+        const kind = row.kind === "error" ? "error"
+          : row.kind === "note" ? "note"
+            : row.kind === "thinking" ? "thinking" : "assistant";
+        if (addChatRow(id, { kind, text: row.text, at: row.at ?? Date.now() })) liveChanged = true;
       }
     }
+    if (liveChanged && id === sessionId) renderChat();
     updateComposer();
+    // Keep the long poll attached while text is still arriving.
+    if (liveChanged) setTimeout(() => void pollChat(), 60);
   } catch {
     if (!controller.signal.aborted && sessionId === id) {
       chatDelayed = true;
@@ -1497,6 +1585,10 @@ els.toggleSettings?.addEventListener("click", () => {
   void chrome.storage.local.set({ settingsCollapsed: next }).catch(() => {});
 });
 els.pinActive?.addEventListener("click", () => void pinCurrentActiveTab());
+els.showThinking?.addEventListener("change", () => {
+  setShowThinking(els.showThinking.checked === true);
+  void chrome.storage?.local?.set?.({ showThinking })?.catch?.(() => {});
+});
 els.target.addEventListener("change", () => els.target.value && void updateTarget("target-set", Number(els.target.value)));
 els.activate.addEventListener("click", () => void updateTarget("target-activate", target.targetTabId));
 els.activateInline?.addEventListener("click", () => void updateTarget("target-activate", target.targetTabId));
@@ -1545,10 +1637,10 @@ els.quickPrompts?.addEventListener("click", (event) => {
   els.input.focus?.();
 });
 els.copyChat?.addEventListener("click", async () => {
-  const rows = sessionId ? activeChat().rows : [];
+  const rows = sessionId ? visibleRows(activeChat().rows) : [];
   if (!rows.length) return;
   const formatted = rows
-    .map((row) => `**${row.kind === "user" ? "You" : row.kind === "error" ? "Error" : "DSH"}:**\n${row.text}`)
+    .map((row) => `**${row.kind === "user" ? "You" : row.kind === "error" ? "Error" : row.kind === "thinking" ? "Thinking" : "DSH"}:**\n${row.text}`)
     .join("\n\n---\n\n");
   if (!await copyText(formatted)) return;
   const prev = els.copyChat.textContent;
@@ -1558,6 +1650,7 @@ els.copyChat?.addEventListener("click", async () => {
 els.clearChat?.addEventListener("click", () => {
   if (!sessionId) return;
   activeChat().rows = [];
+  activeChat().live = [];
   renderChat();
 });
 
@@ -1580,7 +1673,8 @@ async function start() {
   } else {
     void refreshBridge();
   }
-  void refreshTarget();
+  await refreshTarget();
+  await autoPinActiveTab();
   setInterval(() => {
     void refreshBridge();
     if (targetDelayed) void refreshTarget();

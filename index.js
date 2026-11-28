@@ -54,6 +54,7 @@ export const name = "@local/browser-control";
 export const inject = ["tools", "systemPrompt"];
 
 const BASE = "/api/dsh/browser-control";
+const PLUGIN_VERSION = "0.5.0";
 const DEFAULT_PORT = 45_917;
 const PORT_ATTEMPTS = 10;
 const COMMAND_TIMEOUT_MS = 25_000;
@@ -244,6 +245,18 @@ function textOfContent(content) {
   return parts.join("\n").trim();
 }
 
+const REASONING_TYPES = new Set(["reasoning", "thinking"]);
+
+function reasoningOfContent(content) {
+  if (!Array.isArray(content)) return "";
+  const parts = [];
+  for (const block of content) {
+    if (block === null || typeof block !== "object") continue;
+    if (REASONING_TYPES.has(block.type) && typeof block.text === "string") parts.push(block.text);
+  }
+  return parts.join("\n").trim();
+}
+
 function setCors(req, res) {
   const origin = req.headers.origin;
   res.setHeader("cache-control", "no-store");
@@ -292,6 +305,11 @@ class Bridge {
     this.chat = [];
     this.chatSeen = new Set();
     this.chatWaiters = [];
+    // In-flight text for the turn being written now. Never part of history:
+    // a settled assistant/message replaces it with the committed row.
+    this.live = new Map();
+    this.liveSeq = 0;
+    this.eventCounts = new Map();
   }
 
   get connected() {
@@ -305,6 +323,55 @@ class Bridge {
 
   get tabBound() {
     return this.connected && this.hello?.protocol === 2;
+  }
+
+  countEvent(type) {
+    const key = typeof type === "string" && type !== "" ? type : "?";
+    this.eventCounts.set(key, (this.eventCounts.get(key) ?? 0) + 1);
+    if (this.eventCounts.size > 64) this.eventCounts.clear();
+  }
+
+  // Live rows are keyed so the panel can repaint one row instead of appending.
+  writeLive(id, { sessionId, kind, text }) {
+    const current = this.live.get(id);
+    const next = { id, sessionId, kind, text, at: Date.now() };
+    if (current && current.text === text && current.kind === kind) return;
+    this.live.set(id, next);
+    this.liveSeq += 1;
+    this.wakeChatWaiters();
+  }
+
+  dropLive(id) {
+    if (!this.live.delete(id)) return;
+    this.liveSeq += 1;
+    this.wakeChatWaiters();
+  }
+
+  clearLive(sessionId) {
+    let changed = false;
+    for (const [id, row] of this.live) {
+      if (sessionId === undefined || row.sessionId === sessionId) {
+        this.live.delete(id);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    this.liveSeq += 1;
+    this.wakeChatWaiters();
+  }
+
+  liveFor(sessionId) {
+    const rows = [];
+    for (const row of this.live.values()) {
+      if (sessionId === undefined || row.sessionId === sessionId) rows.push(row);
+    }
+    return rows;
+  }
+
+  wakeChatWaiters() {
+    const waiters = this.chatWaiters;
+    this.chatWaiters = [];
+    for (const waiter of waiters) waiter(this.chatAfter(waiter.after, waiter.sessionId));
   }
 
   close() {
@@ -391,7 +458,7 @@ class Bridge {
     // A session event can reach the relay more than once (reloads, replays).
     // The log sequence number is the identity of the committed message.
     if (entry.eventSeq !== undefined && entry.eventSeq !== null) {
-      const key = `${entry.sessionId ?? ""}:${entry.eventSeq}`;
+      const key = `${entry.sessionId ?? ""}:${entry.eventSeq}:${entry.kind ?? ""}`;
       if (this.chatSeen.has(key)) return null;
       this.chatSeen.add(key);
       if (this.chatSeen.size > 500) this.chatSeen.clear();
@@ -400,9 +467,7 @@ class Bridge {
     const row = { seq: this.chatSeq, at: Date.now(), ...entry };
     this.chat.push(row);
     if (this.chat.length > CHAT_LIMIT) this.chat.shift();
-    const waiters = this.chatWaiters;
-    this.chatWaiters = [];
-    for (const waiter of waiters) waiter(this.chatAfter(waiter.after, waiter.sessionId));
+    this.wakeChatWaiters();
     return row;
   }
 
@@ -410,9 +475,9 @@ class Bridge {
     return this.chat.filter((row) => row.seq > after && (sessionId === undefined || row.sessionId === sessionId));
   }
 
-  waitChat(after, sessionId, signal, timeoutMs = POLL_TIMEOUT_MS) {
+  waitChat(after, sessionId, signal, timeoutMs = POLL_TIMEOUT_MS, liveSeq = 0) {
     const immediate = this.chatAfter(after, sessionId);
-    if (immediate.length > 0 || signal?.aborted) return Promise.resolve(immediate);
+    if (immediate.length > 0 || this.liveSeq !== liveSeq || signal?.aborted) return Promise.resolve(immediate);
     return new Promise((resolve) => {
       const cancel = () => waiter([]);
       const waiter = (rows) => {
@@ -946,8 +1011,9 @@ export function apply(ctx, config = {}) {
       const captured = await capturePageContext(bridge, tabId, body.pageContext);
       lastPageContext = { tabId, at: Date.now(), chars: captured.context.length, error: captured.error };
       if (captured.error) console.warn(`[browser-control] page context unavailable for tab ${tabId}: ${captured.error}`);
-      turn = { tabId, requestId, turn: undefined, context: captured.context };
+      turn = { tabId, requestId, turn: undefined, context: captured.context, stream: new Map() };
       panelTurns.set(id, turn);
+      bridge.clearLive(id);
       const { accepted } = await controller().prompt({ sessionId: id, requestId, mode: "queue", content }, AbortSignal.timeout(60_000));
       if (!accepted) throw new HttpError(409, "DSH did not accept this prompt.");
       acceptedRequests.add(receipt);
@@ -964,21 +1030,27 @@ export function apply(ctx, config = {}) {
     const sessionId = url.searchParams.get("sessionId");
     if (!sessionId) throw new HttpError(400, "Select an exact DSH conversation.");
     const after = Number.parseInt(url.searchParams.get("after") ?? "0", 10) || 0;
+    const liveSeq = Number.parseInt(url.searchParams.get("liveSeq") ?? "0", 10) || 0;
     const controller = new AbortController();
     const closed = () => controller.abort();
     res.once("close", closed);
     try {
       const rows = url.searchParams.get("epoch") && url.searchParams.get("epoch") !== chatEpoch
-        ? [] : await bridge.waitChat(after, sessionId, controller.signal);
-      sendJson(res, 200, { ok: true, connected: bridge.tabBound, chatEpoch, chatSeq: bridge.chatSeq, rows });
+        ? [] : await bridge.waitChat(after, sessionId, controller.signal, undefined, liveSeq);
+      sendJson(res, 200, { ok: true, connected: bridge.tabBound, chatEpoch, chatSeq: bridge.chatSeq, rows,
+        live: bridge.liveFor(sessionId), liveSeq: bridge.liveSeq });
     } finally {
       res.off("close", closed);
     }
   });
   route("GET", "/state", async (_req, res) => {
+    const chatKinds = {};
+    for (const row of bridge.chat) chatKinds[row.kind ?? ""] = (chatKinds[row.kind ?? ""] ?? 0) + 1;
     sendJson(res, 200, { ok: true, origin: bridge.origin, connected: bridge.tabBound,
       extension: bridge.hello, pending: bridge.pending.size, queued: bridge.queue.length,
-      chatEpoch, chatSeq: bridge.chatSeq, systemPrompt: promptSections, lastPageContext });
+      chatEpoch, chatSeq: bridge.chatSeq, systemPrompt: promptSections, lastPageContext,
+      version: PLUGIN_VERSION, chatKinds, liveCount: bridge.live.size, liveSeq: bridge.liveSeq,
+      eventCounts: Object.fromEntries(bridge.eventCounts) });
   });
 
   // Trace route: show exactly the block a send would inject, without sending.
@@ -1070,12 +1142,23 @@ export function apply(ctx, config = {}) {
     const sessionId = session?.id ?? session?.sessionId;
     const pending = panelTurns.get(sessionId);
     if (!pending) return;
+    bridge.countEvent(event?.type);
     const entry = { sessionId, requestId: pending.requestId, eventSeq: event.seq };
-    if (event.type === "assistant/message" && event.data?.turn === pending.turn && pending.turn !== undefined) {
-      const text = textOfContent(event.data.message?.content);
+    const panelTurn = pending.turn !== undefined && event.data?.turn === pending.turn;
+    if (event.type === "assistant/chunk" && panelTurn) {
+      applyLiveChunk(bridge, pending, sessionId, event.data);
+    } else if (event.type === "assistant/message" && panelTurn) {
+      // The committed message replaces whatever the live rows showed for this step.
+      bridge.clearLive(sessionId);
+      const content = event.data.message?.content;
+      const thinking = reasoningOfContent(content);
+      // The panel decides whether to show this; DSH remains the owner of the transcript.
+      if (thinking) bridge.pushChat({ ...entry, kind: "thinking", text: thinking });
+      const text = textOfContent(content);
       if (text) bridge.pushChat({ ...entry, kind: "assistant", text });
-    } else if (event.type === "turn/end" && event.data?.turn === pending.turn && pending.turn !== undefined) {
+    } else if (event.type === "turn/end" && panelTurn) {
       panelTurns.delete(sessionId);
+      bridge.clearLive(sessionId);
       const reason = event.data.reason;
       if (!reason?.error?.message && (reason?.kind === "cancelled" || reason?.kind === "canceled" || reason?.kind === "aborted" || reason?.kind === "interrupted")) {
         bridge.pushChat({ ...entry, kind: "note", text: "Stopped." });
@@ -1086,4 +1169,41 @@ export function apply(ctx, config = {}) {
       }
     }
   }), "browser-control: relay committed DSH replies");
+}
+
+const LIVE_THROTTLE_MS = 120;
+
+// assistant/chunk carries { turn, step, chunk } while the model is still writing.
+// Only reasoning and text are mirrored; tool arguments stay out of the panel.
+function applyLiveChunk(bridge, pending, sessionId, data) {
+  const chunk = data?.chunk;
+  if (!chunk || typeof chunk.type !== "string") return;
+  const step = data?.step;
+  if (step === undefined || step === null) return;
+  const index = chunk.index;
+  const stream = pending.stream ?? (pending.stream = new Map());
+  const key = `${step}:${index}`;
+  let entry = stream.get(key);
+  const kindFor = (type) => type === "reasoning" ? "thinking" : type === "text" ? "assistant" : "";
+  if (chunk.type === "block-start") {
+    const kind = kindFor(chunk.blockType);
+    if (!kind) { stream.delete(key); return; }
+    entry = { kind, text: "", at: 0, id: `${pending.requestId}:live:${key}` };
+    stream.set(key, entry);
+    return;
+  }
+  let add = "";
+  if (chunk.type === "reasoning-delta" || chunk.type === "text-delta") add = typeof chunk.text === "string" ? chunk.text : "";
+  else if (chunk.type === "reasoning-chunks" || chunk.type === "text-chunks") add = Array.isArray(chunk.texts) ? chunk.texts.join("") : "";
+  else return;
+  if (!entry) {
+    const kind = chunk.type.startsWith("reasoning") ? "thinking" : "assistant";
+    entry = { kind, text: "", at: 0, id: `${pending.requestId}:live:${key}` };
+    stream.set(key, entry);
+  }
+  entry.text += add;
+  const now = Date.now();
+  if (now - entry.at < LIVE_THROTTLE_MS) return;
+  entry.at = now;
+  bridge.writeLive(entry.id, { sessionId, kind: entry.kind, text: entry.text.trimStart() });
 }

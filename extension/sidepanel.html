@@ -157,6 +157,24 @@
             </div>
           </div>
 
+          <div class="control-card">
+            <div class="row control-head">
+              <label for="showThinking">
+                <svg class="ico muted-ico" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M8 2.5c2.6 0 4.5 1.8 4.5 4.2 0 1.4-.7 2.5-1.8 3.2v1.6c0 .8-.6 1.5-1.4 1.5H6.7c-.8 0-1.4-.7-1.4-1.5v-1.6C4.2 9.2 3.5 8.1 3.5 6.7 3.5 4.3 5.4 2.5 8 2.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                  <path d="M6.4 13.6h3.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                </svg>
+                <span>Thinking</span>
+              </label>
+            </div>
+            <label class="vision" for="showThinking">
+              <input id="showThinking" type="checkbox" aria-describedby="thinkingHint" />
+              <span class="switch" aria-hidden="true"></span>
+              <span class="vision-label">Show the model’s thinking</span>
+            </label>
+            <p id="thinkingHint" class="hint">Off by default. Adds a collapsed Thinking block above each reply, from the reasoning DSH already recorded. It is never sent back to the model.</p>
+          </div>
+
           <!-- Direction stays automatic for the composer and transcript. -->
           <details class="control-card direction-settings" hidden>
             <summary>Chat box direction</summary>

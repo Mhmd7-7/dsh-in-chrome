@@ -159,6 +159,8 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
   let stateError = '';
   let sessionBusy = false;
   let rows = [];
+  let live = [];
+  let liveSeq = 0;
   const modelCatalog = [
     {
       provider: 'existing', providerLabel: 'DSH provider', model: 'image', label: 'Vision model', vision: true,
@@ -229,7 +231,7 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
         case 'ask':
           result = askError ? { ok: false, error: askError } : { ok: true, requestId: body.requestId, screenshot: body.screenshot };
           break;
-        case 'chat': result = { ok: true, rows, chatEpoch: state.chatEpoch }; break;
+        case 'chat': result = { ok: true, rows, chatEpoch: state.chatEpoch, live, liveSeq }; break;
         default: assert.fail(`Unexpected route ${route}`);
       }
       return { ok: true, json: async () => result };
@@ -251,6 +253,7 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
     setStateError: (value) => { stateError = value; },
     setSessionBusy: (value) => { sessionBusy = value; },
     setRows: (value) => { rows = value; },
+    setLive: (value, seq) => { live = value; liveSeq = seq ?? (liveSeq + 1); },
     setAskError: (value) => { askError = value; },
     setCancelAccepted: (value) => { cancelAccepted = value; },
     restart: () => { state = { ...state, chatEpoch: 'host-b', chatSeq: 20 }; },
@@ -963,6 +966,68 @@ test('a stop acknowledgment blocks duplicate requests until idle or retry become
   assert.equal(elements.get('activityBar').hidden, true);
   assert.equal(elements.get('stop').hidden, true);
   assert.equal(run('stopConfirmations.has(sessionId)'), false);
+});
+
+test('live rows paint while DSH writes and are replaced by the committed reply', async () => {
+  const { run, elements, setRows, setLive } = mockPanel();
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run('selectSession("session-a");');
+  await new Promise(setImmediate);
+  assert.equal(elements.get('log').children.length, 1, 'only the empty state is mounted');
+
+  setLive([{ id: 'req:live:1:1', kind: 'assistant', text: 'Both tabs' }], 4);
+  await run('pollChat()');
+  assert.deepEqual(elements.get('log').children.slice(1).map((row) => [row.tag, row.className, row.textContent]),
+    [['div', 'msg assistant live', 'Both tabs']]);
+  assert.equal(elements.get('chatCount').textContent, '1 message');
+  assert.equal(run('activeChat().liveSeq'), 4);
+
+  setLive([{ id: 'req:live:1:1', kind: 'assistant', text: 'Both tabs look the same.' }], 5);
+  await run('pollChat()');
+  assert.deepEqual(elements.get('log').children.slice(1).map((row) => row.textContent), ['Both tabs look the same.'],
+    'a repaint replaces the live row instead of appending another');
+
+  setRows([{ seq: 10, kind: 'assistant', text: 'Both tabs look the same.' }]);
+  setLive([], 6);
+  await run('pollChat()');
+  assert.deepEqual(elements.get('log').children.slice(1).map((row) => [row.className, row.textContent]), [
+    ['msg assistant', 'Both tabs look the same.'],
+  ]);
+  assert.equal(run('activeChat().live.length'), 0);
+});
+
+test('thinking rows stay hidden until the panel setting is on, and Copy chat follows it', async () => {
+  const storage = {};
+  const { run, elements, requests, setRows } = mockPanel({ storage });
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  setRows([
+    { seq: 10, kind: 'thinking', text: 'Weighing the two tabs' },
+    { seq: 11, kind: 'assistant', text: 'Both tabs look the same.' },
+  ]);
+  run('selectSession("session-a");');
+  await new Promise(setImmediate);
+  await run('pollChat()');
+  assert.deepEqual(elements.get('log').children.slice(1).map((row) => row.textContent), ['Both tabs look the same.'],
+    'thinking is off by default');
+  assert.equal(run('activeChat().rows.length'), 2, 'the row is kept, only hidden');
+  assert.equal(elements.get('chatCount').textContent, '1 message');
+
+  await run('setShowThinking(true)');
+  assert.deepEqual(elements.get('log').children.slice(1).map((row) => row.tag), ['details', 'div']);
+  assert.equal(elements.get('chatCount').textContent, '2 messages');
+  assert.equal(storage.showThinking, undefined, 'setShowThinking alone does not persist');
+
+  elements.get('showThinking').checked = false;
+  await elements.get('showThinking').trigger('change');
+  assert.equal(storage.showThinking, false);
+  assert.deepEqual(elements.get('log').children.slice(1).map((row) => row.textContent), ['Both tabs look the same.']);
+
+  elements.get('showThinking').checked = true;
+  await elements.get('showThinking').trigger('change');
+  assert.equal(storage.showThinking, true);
+  assert.ok(requests.every(({ route }) => route !== 'ask'), 'toggling never sends to DSH');
 });
 
 test('the hidden direction card leaves both chat surfaces on Auto despite a saved manual mode', async () => {

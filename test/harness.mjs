@@ -296,8 +296,9 @@ try {
   const select = (overrides) => post("/model", { sessionId, ...overrides });
   const state = async () => expect(await request("/state"), 200).body;
   const sessions = async () => expect(await request("/sessions"), 200).body;
-  const chat = async (id = sessionId, after = 0, epoch) => expect(await request(`/chat?${new URLSearchParams({
+  const chat = async (id = sessionId, after = 0, epoch, liveSeq) => expect(await request(`/chat?${new URLSearchParams({
     sessionId: id, after: String(after), ...(epoch === undefined ? {} : { epoch }),
+    ...(liveSeq === undefined ? {} : { liveSeq: String(liveSeq) }),
   })}`), 200).body;
   const guidance = () => host.sections.get("dsh-in-chrome").text({ agent: main });
   const PAGE = { url: "https://chat.qwen.ai/", title: "Qwen", text: "Ask Qwen  Pinned chat" };
@@ -507,17 +508,20 @@ try {
     ] } });
     host.emit("session/event", main.session, committed);
     host.commit(main, "tool/call", { turn: 21, step: 2 });
-    host.commit(main, "assistant/message", { turn: 21, step: 2, stream: [], message: { content: [{ type: "reasoning", text: "Hidden-only step" }] } });
+    const thinkingOnly = host.commit(main, "assistant/message", { turn: 21, step: 2, stream: [], message: { content: [{ type: "reasoning", text: "Hidden-only step" }] } });
     const ended = host.end(main, 21);
     host.emit("session/event", main.session, ended);
     const history = await chat();
     assert.equal(history.connected, true);
     assert.equal(typeof history.chatEpoch, "string");
     assert.deepEqual(history.rows.map(({ sessionId: id, requestId, kind, text: reply, eventSeq }) => ({ id, requestId, kind, reply, eventSeq })), [
+      { id: sessionId, requestId: visionRequest, kind: "thinking", reply: "Hidden reasoning", eventSeq: committed.seq },
       { id: sessionId, requestId: visionRequest, kind: "assistant", reply: "The first line.\nThe second line.", eventSeq: committed.seq },
+      { id: sessionId, requestId: visionRequest, kind: "thinking", reply: "Hidden-only step", eventSeq: thinkingOnly.seq },
       { id: sessionId, requestId: visionRequest, kind: "done", reply: "", eventSeq: ended.seq },
     ]);
-    assert.deepEqual((await chat(sessionId, history.rows[0].seq, history.chatEpoch)).rows, [history.rows[1]]);
+    assert.deepEqual((await chat(sessionId, history.rows[0].seq, history.chatEpoch)).rows.map((row) => row.seq),
+      history.rows.slice(1).map((row) => row.seq));
     assert.deepEqual((await chat(sessionId, 0, "stale-chat-epoch")).rows, []);
     expect(await request("/chat"), 400, /select an exact DSH conversation/i);
     assert.equal(guidance(), "");
@@ -545,6 +549,41 @@ try {
     assert.deepEqual({ kind: row.kind, requestId: row.requestId, text: row.text, eventSeq: row.eventSeq },
       { kind: "error", requestId, text: "Synthetic model failure", eventSeq: ended.seq });
     assert.equal(guidance(), "");
+  });
+
+  await scenario("live chunks reach the panel while the model writes, then settle into one committed row", async () => {
+    const liveRequest = randomUUID();
+    expect(await chrome.exchange(ask({ requestId: liveRequest }), ["status", { tabId: TAB.id }], readStep()), 200);
+    host.claim(main, 30);
+    const chunk = (step, chunkValue) => host.commit(main, "assistant/chunk", { turn: 30, step, chunk: chunkValue });
+    chunk(1, { type: "block-start", index: 0, blockType: "reasoning" });
+    chunk(1, { type: "reasoning-delta", index: 0, text: "Weighing the tabs" });
+    chunk(1, { type: "block-start", index: 1, blockType: "text" });
+    chunk(1, { type: "text-delta", index: 1, text: "Both tabs" });
+    const baseline = (await state()).chatSeq;
+    const midway = await chat(sessionId, baseline);
+    assert.deepEqual(midway.rows, [], "nothing is committed yet");
+    assert.deepEqual(midway.live.map(({ kind, text: body }) => ({ kind, body })), [
+      { kind: "thinking", body: "Weighing the tabs" },
+      { kind: "assistant", body: "Both tabs" },
+    ]);
+    assert.ok(midway.liveSeq > 0);
+    assert.equal((await state()).eventCounts["assistant/chunk"], 4);
+
+    const settled = host.commit(main, "assistant/message", { turn: 30, step: 1, stream: [], message: { content: [
+      { type: "reasoning", text: "Weighing the tabs" }, text("Both tabs look the same."),
+    ] } });
+    const after = await chat(sessionId, baseline);
+    assert.deepEqual(after.live, [], "the committed message replaces the live rows");
+    assert.deepEqual(after.rows.map(({ kind, text: body }) => ({ kind, body })), [
+      { kind: "thinking", body: "Weighing the tabs" },
+      { kind: "assistant", body: "Both tabs look the same." },
+    ]);
+    assert.equal(after.rows[0].eventSeq, settled.seq);
+    const ended = host.end(main, 30);
+    const final = await chat(sessionId, after.rows.at(-1).seq);
+    assert.deepEqual(final.rows.map((row) => row.kind), ["done"]);
+    assert.equal(final.rows[0].eventSeq, ended.seq);
   });
 
   await scenario("native rejection, cancellation and model changes release pending admission", async () => {
