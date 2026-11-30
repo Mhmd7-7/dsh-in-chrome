@@ -1,27 +1,19 @@
 // Chrome serializes this function, so keep all page-side dependencies inside it.
 // Inject in ISOLATED world. The shared DOM holds no action ID or extension credentials.
-export function pageActivity({ actionId, status, point, clear, cursor, cursorDurationMs, clearCursor } = {}) {
+export function pageActivity({ actionId, status, point: markerPoint, clear, cursor, cursorDurationMs, clearCursor } = {}) {
   const hasAction = typeof actionId === "string" && Boolean(actionId);
   const hasCursor = Number.isFinite(cursor?.x) && Number.isFinite(cursor?.y);
-  const changesCursor = hasCursor || clearCursor === true;
+  const changesCursor = cursor != null || clearCursor === true;
   if (!document.documentElement || (!hasAction && !changesCursor)) {
     return changesCursor ? { cursorShown: false } : undefined;
   }
 
   const key = Symbol.for("dsh.browser-control.page-activity");
-  const existing = globalThis[key];
-  const state = existing ?? (globalThis[key] = { activity: null, marker: null, cursor: null });
-  if (!existing) {
-    // A document restored from the back-forward cache must not revive stale overlays.
-    globalThis.addEventListener("pagehide", () => {
-      remove("activity", state.activity);
-      remove("marker", state.marker);
-      remove("cursor", state.cursor);
-    });
-  }
+  const state = globalThis[key] ??= { activity: null, marker: null, cursor: null, pagehide: null };
   const activityLifetime = 60_000;
   const markerLifetime = 650;
   const cursorLifetime = 1_500;
+  const cursorTravelMs = 120;
 
   function layer(kind, css) {
     const host = document.createElement("div");
@@ -30,8 +22,7 @@ export function pageActivity({ actionId, status, point, clear, cursor, cursorDur
     // which some style-src-attr policies block) to isolate the host itself.
     for (const [name, value] of Object.entries({
       all: "initial", display: "block", position: "fixed", inset: "0",
-      // Keep both the click marker and the actionable Stop card above the AI cursor.
-      "z-index": kind === "cursor" ? "2147483646" : "2147483647", "pointer-events": "none",
+      "z-index": "2147483647", "pointer-events": "none",
     })) host.style.setProperty(name, value, "important");
     // An indicator near an edge should not extend the page's scroll area.
     if (kind !== "activity") host.style.setProperty("overflow", "clip", "important");
@@ -45,10 +36,25 @@ export function pageActivity({ actionId, status, point, clear, cursor, cursorDur
 
   function remove(kind, entry) {
     if (!entry || state[kind] !== entry) return;
+    state[kind] = null;
     clearTimeout(entry.timer);
     entry.cleanup?.();
     entry.host.remove();
-    state[kind] = null;
+    if (!state.activity && !state.marker && !state.cursor && state.pagehide) {
+      globalThis.removeEventListener("pagehide", state.pagehide);
+      state.pagehide = null;
+    }
+  }
+
+  function watchPage() {
+    if (state.pagehide) return;
+    // A document restored from the back-forward cache must not revive stale overlays.
+    state.pagehide = () => {
+      remove("activity", state.activity);
+      remove("marker", state.marker);
+      remove("cursor", state.cursor);
+    };
+    globalThis.addEventListener("pagehide", state.pagehide);
   }
 
   if (hasAction && clear === true) {
@@ -175,6 +181,7 @@ export function pageActivity({ actionId, status, point, clear, cursor, cursorDur
 
       const active = { actionId, host, message, stopRequested: false, timer: null };
       state.activity = entry = active;
+      watchPage();
       stop.addEventListener("click", async (event) => {
         // Native keyboard/pointer activation works; scripted `.click()` and dispatchEvent do not.
         if (!event.isTrusted || state.activity !== active || !host.isConnected) return;
@@ -203,7 +210,7 @@ export function pageActivity({ actionId, status, point, clear, cursor, cursorDur
     entry.timer = setTimeout(() => remove("activity", entry), activityLifetime);
   }
 
-  if (hasAction && Number.isFinite(point?.x) && Number.isFinite(point?.y)) {
+  if (hasAction && Number.isFinite(markerPoint?.x) && Number.isFinite(markerPoint?.y)) {
     remove("marker", state.marker);
     const { host, root } = layer("marker", `
       .marker {
@@ -244,119 +251,276 @@ export function pageActivity({ actionId, status, point, clear, cursor, cursorDur
     host.setAttribute("aria-hidden", "true");
     const marker = document.createElement("div");
     marker.className = "marker";
-    marker.style.left = `${point.x}px`;
-    marker.style.top = `${point.y}px`;
+    marker.style.left = `${markerPoint.x}px`;
+    marker.style.top = `${markerPoint.y}px`;
     root.append(marker);
     document.documentElement.append(host);
     const entry = { host, timer: null };
     state.marker = entry;
+    watchPage();
     entry.timer = setTimeout(() => remove("marker", entry), markerLifetime);
   }
 
   if (!changesCursor) return;
-  const viewport = globalThis.visualViewport;
-  if (clearCursor === true || document.visibilityState === "hidden" ||
-      cursor.x < 0 || cursor.y < 0 || cursor.x >= globalThis.innerWidth || cursor.y >= globalThis.innerHeight) {
+  if (clearCursor === true || document.visibilityState === "hidden") {
     remove("cursor", state.cursor);
     return { cursorShown: false };
   }
 
+  const viewport = globalThis.visualViewport;
+  const inView = (point) => Number.isFinite(point?.x) && Number.isFinite(point?.y) &&
+    point.x >= 0 && point.y >= 0 && point.x < innerWidth && point.y < innerHeight;
+  const point = hasCursor ? { x: cursor.x, y: cursor.y } : state.cursor?.point;
+  if (!inView(point)) {
+    remove("cursor", state.cursor);
+    return { cursorShown: false };
+  }
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  const position = ({ x, y }) => `translate3d(${x}px, ${y}px, 0)`;
+  const kind = cursor.kind;
+  const mode = ["active", "idle", "waiting", "error"].includes(cursor.state) ? cursor.state : "active";
   let entry = state.cursor;
   if (!entry?.host.isConnected) {
     remove("cursor", entry);
     const { host, root } = layer("cursor", `
+      *, *::before, *::after { pointer-events: none !important; user-select: none; }
+      .cursor, .effects { --blue: #35bfff; --ink: #092037; --halo: #f7fbff; }
       .cursor {
-        --fill: #1d5fd6;
-        --outline: #fcfcfd;
-        --ink: #fcfcfd;
+        --signal: var(--blue);
         position: absolute;
+        inset: 0 auto auto 0;
         direction: ltr;
-        pointer-events: none;
-        user-select: none;
-        font: 600 11px/1.2 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+        font: 650 12px/1.25 system-ui, sans-serif;
       }
-      svg {
+      .cursor[data-state="idle"] { --signal: #a9bbcc; opacity: .8; }
+      .cursor[data-state="waiting"] { --signal: #ffd363; }
+      .cursor[data-state="error"] { --signal: #ff8296; }
+      .glyph {
         display: block;
         position: absolute;
-        left: -1.5px;
-        top: -1.5px;
-        width: 22px;
-        height: 24px;
+        inset: -2px auto auto -2px;
+        width: 30px;
+        height: 32px;
         overflow: visible;
-        filter: drop-shadow(0 1px 2px #0008);
-        transform-origin: 1.5px 1.5px;
+        filter: drop-shadow(0 2px 2px #071625b3);
+        transform-origin: 2px 2px;
         transform: scale(var(--flip-x, 1), var(--flip-y, 1));
-        pointer-events: none;
       }
-      path {
-        fill: var(--fill);
-        stroke: var(--outline);
-        stroke-width: 1.6;
-        stroke-linejoin: round;
-      }
-      span {
+      .shell { fill: var(--ink); stroke: var(--halo); stroke-width: 2; stroke-linejoin: round; }
+      .signal { fill: var(--signal); }
+      .badge, .direction {
         position: absolute;
-        top: 14px;
-        left: 17px;
-        padding: 2px 5px;
-        border: 1px solid var(--outline);
-        border-radius: 5px;
-        background: var(--fill);
-        color: var(--ink);
+        inset: 19px auto auto 23px;
+        border: 1px solid var(--halo);
+        border-radius: 7px;
+        background: var(--ink);
+        color: var(--halo);
+        box-shadow: 0 2px 5px #07162580;
         white-space: nowrap;
-        pointer-events: none;
       }
+      .badge { display: flex; align-items: center; gap: 5px; padding: 3px 7px; }
+      .badge[hidden] { display: none; }
+      .brand { color: var(--signal); font-size: 9px; font-weight: 800; letter-spacing: .04em; }
+      .direction { inset: 0 7px auto auto; padding: 1px 4px; color: var(--signal); }
       .near-right { --flip-x: -1; }
-      .near-right span { right: 17px; left: auto; }
+      .near-right .badge { inset-inline: auto 23px; }
+      .near-right .direction { inset-inline: 7px auto; }
       .near-bottom { --flip-y: -1; }
-      .near-bottom span { bottom: 9px; top: auto; }
-      @media (prefers-color-scheme: dark) {
-        .cursor { --fill: #1f8bff; --ink: #000; }
+      .near-bottom .badge { top: auto; bottom: 14px; }
+      .effects { position: absolute; inset: 0; }
+      .effect { position: absolute; inset: 0 auto auto 0; box-sizing: border-box; }
+      .ripple {
+        inset: -15px auto auto -15px;
+        width: 30px;
+        height: 30px;
+        border: 2px solid var(--blue);
+        border-radius: 50%;
+        box-shadow: 0 0 0 1px var(--ink), inset 0 0 0 1px var(--halo);
+      }
+      .glow {
+        border: 2px solid var(--blue);
+        border-radius: 7px;
+        box-shadow: 0 0 0 1px var(--halo), 0 0 9px #169dff80;
+      }
+      .trail {
+        height: 4px;
+        transform-origin: left center;
+        background: var(--blue);
+        border-radius: 2px;
+        box-shadow: 0 0 0 1px var(--ink), 0 0 0 2px var(--halo);
       }
       @media (forced-colors: active) {
-        .cursor { --fill: Highlight; --outline: Canvas; --ink: HighlightText; forced-color-adjust: none; }
+        .cursor, .effects { --blue: Highlight; --ink: Canvas; --halo: CanvasText; forced-color-adjust: none; }
+        .cursor[data-state] { --signal: Highlight; }
       }
     `);
+    host.style.setProperty("transition", "none", "important");
+    host.style.setProperty("animation", "none", "important");
     host.setAttribute("aria-hidden", "true");
     host.inert = true;
     const anchor = document.createElement("div");
+    const effects = document.createElement("div");
+    effects.className = "effects";
     const ns = "http://www.w3.org/2000/svg";
     const arrow = document.createElementNS(ns, "svg");
-    arrow.setAttribute("viewBox", "0 0 22 24");
-    const path = document.createElementNS(ns, "path");
-    path.setAttribute("d", "M1.5 1.5v18l4.7-4.1 3.4 6.8 3.5-1.8-3.4-6.7h6.3Z");
-    const label = document.createElement("span");
-    label.textContent = "AI mouse";
-    arrow.append(path);
-    anchor.append(arrow, label);
-    root.append(anchor);
+    arrow.setAttribute("class", "glyph");
+    arrow.setAttribute("viewBox", "0 0 30 32");
+    const shell = document.createElementNS(ns, "path");
+    shell.setAttribute("class", "shell");
+    shell.setAttribute("d", "M2 2 25 12.5a1.5 1.5 0 0 1 0 2.8l-8.1 2.8 3.2 6.8a2 2 0 0 1-1 2.6l-2.9 1.4a2 2 0 0 1-2.6-.9l-3.2-6.7-5.9 5.8a1.5 1.5 0 0 1-2.5-1.1Z");
+    const signal = document.createElementNS(ns, "path");
+    signal.setAttribute("class", "signal");
+    signal.setAttribute("d", "M6 8 19 13.8l-8 2.8-5 4.9Z");
+    const badge = document.createElement("span");
+    badge.className = "badge";
+    const brand = document.createElement("span");
+    brand.className = "brand";
+    brand.textContent = "DSH";
+    const label = document.createElement("bdi");
+    badge.append(brand, label);
+    arrow.append(shell, signal);
+    anchor.append(arrow, badge);
+    root.append(effects, anchor);
     document.documentElement.append(host);
 
-    const current = { host, anchor, timer: null, cleanup: null };
+    const current = { host, anchor, badge, label, effects, feedback: new Set(), point: null, travel: null, timer: null };
     state.cursor = entry = current;
+    watchPage();
     const hide = () => remove("cursor", current);
     const hideInBackground = () => { if (document.visibilityState === "hidden") hide(); };
-    // Observe rather than handling input: the page and the system pointer stay untouched.
-    globalThis.addEventListener("scroll", hide, { capture: true, passive: true });
+    const onMotionPreference = () => {
+      if (!reduced.matches) return;
+      for (const clear of current.feedback) clear();
+      current.travel?.finish(true);
+    };
     globalThis.addEventListener("resize", hide);
-    viewport?.addEventListener("scroll", hide);
     viewport?.addEventListener("resize", hide);
     document.addEventListener("visibilitychange", hideInBackground);
+    reduced.addEventListener("change", onMotionPreference);
     current.cleanup = () => {
-      globalThis.removeEventListener("scroll", hide, true);
+      current.travel?.finish(false);
+      for (const clear of current.feedback) clear();
       globalThis.removeEventListener("resize", hide);
-      viewport?.removeEventListener("scroll", hide);
       viewport?.removeEventListener("resize", hide);
       document.removeEventListener("visibilitychange", hideInBackground);
+      reduced.removeEventListener("change", onMotionPreference);
     };
   }
-  const viewRight = (viewport?.offsetLeft ?? 0) + (viewport?.width ?? globalThis.innerWidth);
-  const viewBottom = (viewport?.offsetTop ?? 0) + (viewport?.height ?? globalThis.innerHeight);
-  entry.anchor.className = `cursor${viewRight - cursor.x < 75 ? " near-right" : ""}${viewBottom - cursor.y < 36 ? " near-bottom" : ""}`;
-  entry.anchor.style.left = `${cursor.x}px`;
-  entry.anchor.style.top = `${cursor.y}px`;
+
+  const viewRight = (viewport?.offsetLeft ?? 0) + (viewport?.width ?? innerWidth);
+  const viewBottom = (viewport?.offsetTop ?? 0) + (viewport?.height ?? innerHeight);
+  entry.anchor.className = `cursor${viewRight - point.x < 130 ? " near-right" : ""}${viewBottom - point.y < 45 ? " near-bottom" : ""}`;
+  entry.anchor.dataset.state = mode;
+  entry.badge.hidden = cursor.label === false;
+  const words = /^ar\b/i.test(navigator.language)
+    ? { active: "مؤشر الذكاء", idle: "خامل", waiting: "ينتظر", error: "خطأ", click: "ينقر", move: "يتحرك", scroll: "يمرّر", type: "يكتب", drag: "يسحب" }
+    : { active: "AI mouse", idle: "Idle", waiting: "Waiting", error: "Error", click: "Clicking", move: "Moving", scroll: "Scrolling", type: "Typing", drag: "Dragging" };
+  const label = mode === "active" && Object.hasOwn(words, kind) ? words[kind] : words[mode];
+  if (entry.label.textContent !== label) entry.label.textContent = label;
   clearTimeout(entry.timer);
   const duration = Number.isFinite(cursorDurationMs) ? cursorDurationMs : cursorLifetime;
   entry.timer = duration > 0 ? setTimeout(() => remove("cursor", entry), Math.min(duration, 60_000)) : null;
-  return { cursorShown: entry.host.isConnected };
+
+  function effect(node, container, frames, duration, delay = 0) {
+    node.style.opacity = "0"; // Delayed pulses stay hidden until their own animation starts.
+    container.append(node);
+    let animation;
+    const clear = () => {
+      entry.feedback.delete(clear);
+      animation?.cancel();
+      node.remove();
+    };
+    try {
+      animation = node.animate(frames, { duration, delay, fill: "none", easing: reduced.matches ? "steps(1, end)" : "ease-out" });
+      entry.feedback.add(clear);
+      animation.finished.then(clear, clear);
+    } catch { clear(); }
+  }
+
+  function showFeedback() {
+    if (kind === "click") {
+      const count = [2, 3].includes(cursor.count) ? cursor.count : 1;
+      for (let i = 0; i < count; i++) {
+        const node = document.createElement("div");
+        node.className = "effect ripple";
+        node.style.transform = position(point);
+        const start = reduced.matches ? .8 + .27 * i : .65;
+        effect(node, entry.effects, [{ scale: start, opacity: .95 }, { scale: reduced.matches ? start : 1.75, opacity: 0 }],
+          reduced.matches ? 240 : 290, reduced.matches ? 0 : i * 105);
+      }
+    } else if (kind === "scroll") {
+      const directions = { up: "↑", down: "↓", left: "←", right: "→" };
+      if (!Object.hasOwn(directions, cursor.direction)) return;
+      const node = document.createElement("span");
+      node.className = "direction";
+      node.textContent = directions[cursor.direction];
+      effect(node, entry.anchor, [{ opacity: 1 }, { opacity: 1, offset: .55 }, { opacity: 0 }], 480);
+    } else if (kind === "type") {
+      const box = cursor.rect;
+      if (![box?.x, box?.y, box?.width, box?.height].every(Number.isFinite)) return;
+      const x = Math.max(0, box.x);
+      const y = Math.max(0, box.y);
+      const width = Math.min(innerWidth, box.x + box.width) - x;
+      const height = Math.min(innerHeight, box.y + box.height) - y;
+      if (width <= 0 || height <= 0) return;
+      const node = document.createElement("div");
+      node.className = "effect glow";
+      node.style.transform = position({ x, y });
+      node.style.width = `${width}px`;
+      node.style.height = `${height}px`;
+      effect(node, entry.effects, [{ opacity: .8 }, { opacity: .8, offset: .45 }, { opacity: 0 }], 480);
+    } else if (kind === "drag" && inView(cursor.from)) {
+      const dx = point.x - cursor.from.x;
+      const dy = point.y - cursor.from.y;
+      if (!dx && !dy) return;
+      const node = document.createElement("div");
+      node.className = "effect trail";
+      node.style.width = `${Math.hypot(dx, dy)}px`;
+      node.style.transform = `${position(cursor.from)} translateY(-2px) rotate(${Math.atan2(dy, dx)}rad)`;
+      effect(node, entry.effects, [{ opacity: .92 }, { opacity: .92, offset: .45 }, { opacity: 0 }], 520);
+    }
+  }
+
+  const result = (arrived) => ({ cursorShown: state.cursor === entry && entry.host.isConnected, arrived });
+  let from = entry.point;
+  const previous = entry.travel;
+  if (previous) {
+    // Retarget from the interpolated position, without measuring the DOM or the viewport every frame.
+    const progress = previous.animation.effect.getComputedTiming().progress ?? 0;
+    from = { x: previous.from.x + (from.x - previous.from.x) * progress, y: previous.from.y + (from.y - previous.from.y) * progress };
+    previous.finish(false);
+  }
+  if (!from && cursor.awaitArrival === true) {
+    const offset = (value) => value >= 24 ? value - 24 : value + 24;
+    const approach = { x: offset(point.x), y: offset(point.y) };
+    if (inView(approach)) from = approach;
+  }
+  entry.point = point;
+  entry.anchor.style.transform = position(point);
+  if (!from || reduced.matches || (point.x === from.x && point.y === from.y)) {
+    showFeedback();
+    return result(true);
+  }
+
+  let animation;
+  try {
+    animation = entry.anchor.animate([{ transform: position(from) }, { transform: position(point) }],
+      { duration: cursorTravelMs, easing: "cubic-bezier(.2,.75,.25,1)" });
+  } catch { showFeedback(); return result(false); }
+  const arrival = new Promise((resolve) => {
+    const finish = (arrived) => {
+      if (entry.travel?.animation !== animation) return;
+      entry.travel = null;
+      clearTimeout(timer);
+      animation.cancel();
+      arrived = arrived && state.cursor === entry && entry.host.isConnected;
+      if (arrived) showFeedback();
+      resolve(result(arrived));
+    };
+    // Bound visual waits even if animation frames are throttled. The base style is already at the destination.
+    const timer = setTimeout(() => finish(false), 155);
+    entry.travel = { animation, from, finish };
+    animation.finished.then(() => finish(true), () => finish(false));
+  });
+  return cursor.awaitArrival === true ? arrival : { cursorShown: true };
 }
