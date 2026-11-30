@@ -4,7 +4,10 @@ import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import { test } from 'node:test';
 
-const worker = await readFile(new URL('../extension/background.js', import.meta.url), 'utf8');
+const worker = (await readFile(new URL('../extension/background.js', import.meta.url), 'utf8'))
+  .replace('import { pageActivity } from "./activity.js";', '');
+const activity = (await readFile(new URL('../extension/activity.js', import.meta.url), 'utf8'))
+  .replace('export function pageActivity', 'function pageActivity');
 const panel = await readFile(new URL('../extension/sidepanel.js', import.meta.url), 'utf8');
 const html = await readFile(new URL('../extension/sidepanel.html', import.meta.url), 'utf8');
 const manifest = JSON.parse(await readFile(new URL('../extension/manifest.json', import.meta.url), 'utf8'));
@@ -28,7 +31,10 @@ function mockWorker() {
   const groups = new Map();
   let nextGroupId = 100;
   const sidePanels = { behavior: null, global: null, tabs: new Map(), opens: [] };
-  const called = { captures: [], scripts: [], tabWrites: [], grouped: [], ungrouped: [] };
+  const called = { captures: [], scripts: [], tabWrites: [], grouped: [], ungrouped: [], debugger: [] };
+  let debugHook = () => {};
+  let captureSerial = 0;
+  const hitBox = [1, 0, 0, 80, 80];
   const viewport = [640, 480, 0, 0, 2, 640, 480, 0, 0, 1];
   const captureHeader = Buffer.from('89504e470d0a1a0a0000000d4948445200000500000003c0', 'hex');
   let onCapture = () => {};
@@ -36,7 +42,7 @@ function mockWorker() {
   let documentId = 'document-a';
   const chrome = {
     tabs: {
-      onActivated: event(), onRemoved: event(), onDetached: event(), onUpdated: event(), onReplaced: event(),
+      onActivated: event(), onRemoved: event(), onDetached: event(), onUpdated: event(), onReplaced: event(), onZoomChange: event(),
       async query(query) {
         return [...entries.values()].filter((tab) => (query.active === undefined || query.active === tab.active) &&
           (query.windowId === undefined || query.windowId === tab.windowId) &&
@@ -83,11 +89,23 @@ function mockWorker() {
       async update(id, patch) { return { ...Object.assign(groups.get(id), patch) }; },
     },
     windows: { onRemoved: event(), getAll: async () => [{ id: 3 }, { id: 8 }], update: async () => {} },
+    webNavigation: { onCommitted: event(), getAllFrames: async () => [{ frameId: 0, documentId }] },
+    debugger: {
+      onDetach: event(),
+      async attach(target, version) { called.debugger.push({ op: 'attach', target, version }); await debugHook('attach'); },
+      async sendCommand(target, method, params) { called.debugger.push({ op: params.type, target, method, params }); await debugHook(params.type); },
+      async detach(target) { called.debugger.push({ op: 'detach', target }); await debugHook('detach'); },
+    },
     scripting: {
       async executeScript({ target, func, args }) {
         called.scripts.push({ target, name: func.name, args });
         if (target.documentIds && target.documentIds[0] !== documentId) throw new Error('Document gone');
-        return [{ documentId, result: func.name === 'pageViewport' ? [...viewport] : { target: 'mock element' } }];
+        const url = entries.get(target.tabId)?.url;
+        const result = { pageViewport: [...viewport], pageRead: { url, text: 'Current fixture' },
+          pageCaptureState: captureSerial, pageFrameInfo: [], pageCoordinateHit: [...hitBox],
+          pageSnapshot: { elements: [], url }, pageClick: { found: true, target: 'mock element', url, point: { x: 10, y: 20 } },
+          pageScroll: { found: true, moved: true, url }, pageEvidence: { match: false } }[func.name];
+        return [{ documentId, result }];
       },
     },
     storage: {
@@ -109,7 +127,7 @@ function mockWorker() {
     },
     alarms: { onAlarm: event() },
   };
-  const code = `${worker}\n;globalThis.commands = { executeCommand, setTarget, pageClick, pageSnapshot };`;
+  const code = `${activity}\n${worker}\n;globalThis.commands = { executeCommand, setTarget, pageClick, pageSnapshot };`;
   const globals = {
     chrome, crypto: webcrypto, atob, URL, AbortController,
     setTimeout: (callback, ms) => setTimeout(callback, ms === 600 ? 0 : ms), clearTimeout,
@@ -132,6 +150,9 @@ function mockWorker() {
     setCaptureHook: (fn) => { onCapture = fn; },
     setGetHook: (fn) => { onGet = fn; },
     setDocument: (id) => { documentId = id; },
+    setDebugHook: (fn) => { debugHook = fn; },
+    moveHitBox: (top) => { hitBox[2] = top; },
+    changeNestedScroll: () => { captureSerial++; },
   };
 }
 
@@ -278,13 +299,18 @@ test('operator selects one exact tab; no implicit active-tab fallback or repin',
   assert.equal((await runtime({ type: 'target-list' })).tab.title, 'Selected');
   assert.equal((await executeCommand('status', { tabId: 11 })).protocol, 2);
   await executeCommand('snapshot', {});
+  await assert.rejects(executeCommand('click', { selector: 'button' }), /must stay active/);
+  await assert.rejects(executeCommand('scroll', { direction: 'down' }), /must stay active/);
+  activate(11);
   const clickResult = await executeCommand('click', { selector: 'button' });
-  assert.ok(clickResult.page !== undefined, 'the click hands back its page read in the same command');
+  assert.equal(clickResult.dispatched, true);
+  assert.equal(clickResult.outcome, 'unverified');
+  assert.ok(clickResult.page, 'the click hands back its page read in the same command');
   await executeCommand('type', { ref: 'r1-test', text: 'new' });
-  await executeCommand('scroll', { direction: 'down', amount: 300 });
-  // Snapshot once, then each action plus the settled read it returns in the
-  // same command (pageClick/pageType/pageScroll + pageSettledRead).
-  assert.deepEqual(called.scripts.map((entry) => entry.target.tabId), [11, 11, 11, 11, 11, 11, 11]);
+  const scroll = await executeCommand('scroll', { direction: 'down', amount: 300 });
+  assert.equal(scroll.moved, true);
+  assert.ok(scroll.snapshot);
+  assert.ok(called.scripts.every((entry) => entry.target.tabId === 11));
   await assert.rejects(executeCommand('snapshot', { tabId: 12 }), /not the pinned target/);
   await assert.rejects(executeCommand('tabs', { action: 'close', tabId: 21 }), /not the pinned target/);
   assert.equal(called.tabWrites.length, 0);
@@ -294,7 +320,7 @@ test('operator selects one exact tab; no implicit active-tab fallback or repin',
   assert.equal(status.targetTabId, 11);
   assert.equal(status.targetState, 'closed');
   await assert.rejects(executeCommand('snapshot', {}), /closed/);
-  assert.equal(called.scripts.length, 7);
+  assert.ok(called.scripts.every((entry) => entry.target.tabId === 11));
 });
 
 test('side panel stays bound to the selected target tab instead of following every tab', async () => {
@@ -424,7 +450,7 @@ test('Chrome grouping failure does not block or broaden the target pin', async (
 });
 
 test('fresh screenshots capture the active target window and normalize CSS viewport size', async () => {
-  const { executeCommand, setTarget, called, activate } = mockWorker();
+  const { executeCommand, setTarget, called, activate, setDebugHook, moveHitBox, viewport } = mockWorker();
   await setTarget(11);
   activate(12);
   await assert.rejects(executeCommand('screenshot', {}), /must stay active/);
@@ -435,16 +461,78 @@ test('fresh screenshots capture the active target window and normalize CSS viewp
   assert.equal(a.tab.id, 21);
   assert.equal(a.width, 1280);
   assert.equal(a.height, 960);
-  assert.deepEqual(plain(a.viewport), { width: 640, height: 480, devicePixelRatio: 2 });
+  assert.deepEqual(plain(a.viewport), { width: 640, height: 480, devicePixelRatio: 2, scrollX: 0, scrollY: 0, visualScale: 1, offsetX: 0, offsetY: 0 });
   assert.notEqual(a.captureId, b.captureId);
   assert.deepEqual(plain(called.captures), [{ windowId: 8, options: { format: 'png' } }, { windowId: 8, options: { format: 'png' } }]);
   await assert.rejects(executeCommand('click', { x: 10, y: 20, captureId: a.captureId }), /Take a fresh screenshot/);
   await assert.rejects(executeCommand('click', { x: 640, y: 20, captureId: b.captureId }), /outside/);
-  await executeCommand('click', { x: 10, y: 20, captureId: b.captureId });
-  const click = called.scripts.findLast((entry) => entry.name === 'pageClick');
-  assert.deepEqual(plain(click.target), { tabId: 21, documentIds: ['document-a'] });
-  assert.equal(click.args[0].x, 10);
+  const result = await executeCommand('click', { x: 10, y: 20, captureId: b.captureId, coordinateSpace: 'image', imageWidth: 320, imageHeight: 240 });
+  assert.equal(result.outcome, 'unverified');
+  assert.deepEqual(plain(called.debugger.map(({op}) => op)), ['attach', 'mousePressed', 'mouseReleased', 'detach']);
+  assert.ok(called.debugger.every(({target}) => target.tabId === 21));
+  assert.deepEqual(plain(called.debugger[1].params), { x: 20, y: 40, type: 'mousePressed', button: 'left', buttons: 1, clickCount: 1 });
+  assert.equal(called.debugger[2].params.buttons, 0);
+  // A height-only change may still reflow contents, especially in an opaque iframe.
+  const fresh = await executeCommand('screenshot', { tabId: 21 });
+  setDebugHook((op) => { if (op === 'attach') { viewport[1] -= 40; viewport[6] -= 40; } });
+  const presses = called.debugger.filter(({op}) => op === 'mousePressed').length;
+  await assert.rejects(executeCommand('click', { x: 10, y: 20, captureId: fresh.captureId }), /No pointer input was sent.*Start AI mouse/);
+  assert.equal(called.debugger.filter(({op}) => op === 'mousePressed').length, presses);
+  assert.equal(called.debugger.at(-1).op, 'detach');
+  const beforeMovedBox = await executeCommand('screenshot', { tabId: 21 });
+  setDebugHook((op) => { if (op === 'attach') moveHitBox(5); });
+  await assert.rejects(executeCommand('click', { x: 10, y: 20, captureId: beforeMovedBox.captureId }), /viewport or target changed when Chrome attached/);
+  assert.equal(called.debugger.filter(({op}) => op === 'mousePressed').length, presses);
+  // A width change reflows the page, so the same point is no longer trustworthy.
+  const freshAgain = await executeCommand('screenshot', { tabId: 21 });
+  setDebugHook((op) => { if (op === 'attach') { viewport[0] -= 20; viewport[5] -= 20; } });
+  await assert.rejects(executeCommand('click', { x: 10, y: 20, captureId: freshAgain.captureId, coordinateSpace: 'image', imageWidth: 320, imageHeight: 240 }), /changed when Chrome attached/);
+  setDebugHook(() => {});
   await assert.rejects(executeCommand('click', { x: 10, y: 20, captureId: b.captureId }), /Take a fresh screenshot/);
+});
+
+test('coordinate clicks surface debugger attach refusals and detach cleanup warnings', async () => {
+  const { executeCommand, setTarget, setDebugHook, called } = mockWorker();
+  await setTarget(21);
+  const shot = await executeCommand('screenshot', {});
+  setDebugHook((op) => { if (op === 'attach') throw new Error('Another debugger is already attached'); });
+  await assert.rejects(executeCommand('click', { x: 10, y: 20, captureId: shot.captureId }),
+    /Chrome refused debugger attachment: Another debugger is already attached.*Close DevTools/);
+  assert.ok(!called.debugger.some(({ op }) => op === 'mousePressed'), 'no input before a successful attach');
+  setDebugHook((op) => { if (op === 'detach') throw new Error('detach failed'); });
+  const clicked = await executeCommand('click', { x: 10, y: 20, captureId: shot.captureId });
+  assert.equal(clicked.dispatched, true);
+  assert.match(clicked.cleanupWarning, /detachment could not be confirmed/);
+});
+
+test('AI mouse is panel-controlled, reuses a single debugger, and detaches on tab switch', async () => {
+  const { executeCommand, setTarget, setDebugHook, called, activate, runtime, viewport } = mockWorker();
+  await setTarget(11);
+  const old = await executeCommand('screenshot', {});
+  setDebugHook((op) => { if (op === 'attach') { viewport[1] -= 40; viewport[6] -= 40; } });
+  assert.equal((await runtime({ type: 'mouse-mode-start', tabId: 11 })).mouseMode.active, true);
+  assert.equal((await executeCommand('status', {})).mouseMode.active, true);
+  assert.equal((await executeCommand('status', {})).viewport.height, 440);
+  try {
+    await assert.rejects(executeCommand('click', { x: 10, y: 20, captureId: old.captureId }), /stale/);
+    const shot = await executeCommand('screenshot', {});
+    const move = await executeCommand('move', { x: 10, y: 20, captureId: shot.captureId });
+    assert.equal(move.moved, true);
+    assert.equal(move.mouseMode, true);
+    await assert.rejects(executeCommand('click', { x: 10, y: 20, captureId: shot.captureId }), /stale/);
+    const clicked = await executeCommand('click', { x: 10, y: 20, coordinateSpace: 'css' });
+    assert.equal(clicked.dispatched, true);
+    assert.deepEqual(called.debugger.map(({op}) => op), ['attach', 'mouseMoved', 'mousePressed', 'mouseReleased']);
+    assert.ok(called.scripts.some(({name,args}) => name === 'pageActivity' && args?.[0]?.cursorDurationMs === 0));
+    activate(12);
+    await new Promise(setImmediate);
+    assert.equal((await runtime({ type: 'mouse-mode-status' })).mouseMode.active, false);
+    assert.equal(called.debugger.at(-1).op, 'detach');
+    assert.ok(called.scripts.some(({name,args}) => name === 'pageActivity' && args?.[0]?.clearCursor));
+    await assert.rejects(executeCommand('move', { x: 10, y: 20, coordinateSpace: 'css' }), /must stay active/);
+  } finally {
+    await runtime({ type: 'mouse-mode-stop', tabId: 11 });
+  }
 });
 
 test('capture is discarded after target activation churn, navigation, or repin', async () => {

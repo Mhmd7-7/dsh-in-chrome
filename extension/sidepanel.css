@@ -601,6 +601,37 @@ code {
 .summary-chevron { transition: transform 0.18s ease; }
 .context-summary[aria-expanded="true"] .summary-chevron { transform: rotate(180deg); }
 
+/* Keep the user’s Stop control available even when the setup drawer is closed. */
+.mouse-mode {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 8px;
+  padding: 5px 1px 0;
+}
+
+.mouse-mode-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  color: var(--fg);
+  font-size: 12px;
+}
+
+.mouse-mode-heading strong { font-weight: 600; }
+.mouse-mode-status { color: var(--fg-soft); font-size: 11px; }
+.mouse-mode-status.active { color: var(--accent); font-weight: 600; }
+.mouse-mode .hint { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.mouse-mode-warning.is-warning { color: var(--warn); }
+.mouse-mode .chip-btn { min-width: 52px; min-height: 28px; }
+.mouse-mode .chip-btn.is-stop {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: var(--danger);
+}
+.mouse-mode .chip-btn[aria-disabled="true"] { opacity: .58; cursor: wait; }
+
 .settings {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

@@ -16,7 +16,9 @@ Run from the repository root with Node.js 20.3 or newer:
 npm test
 ```
 
-The [Host harness](<../test/harness.mjs>) uses a real loopback listener with shimmed DSH services and a fake Chrome worker; one scenario asserts that an action result carrying its page needs no second read command. The [worker contract test](<../test/extension-target-contract.test.mjs>) executes extension logic with mocked Chrome APIs. The [fixture smoke test](<../test/canvas-smoke.mjs>) verifies loopback routes, PNG and oracle separation, and per-tab submission records. Passing those checks does not demonstrate native side-panel placement, real Chrome capture/actions, live DSH routing, or model vision, and the mocked worker cannot time a real page settle.
+The [Host harness](<../test/harness.mjs>) uses a real loopback listener with shimmed DSH services and a fake Chrome worker; scenarios assert readiness waits, click verification, exact-command Stop, and that an action result carrying its page needs no second read command. The [worker contract test](<../test/extension-target-contract.test.mjs>) executes extension logic with mocked Chrome APIs, including debugger attach/press/release/detach order and image-coordinate scaling. The [fixture smoke test](<../test/canvas-smoke.mjs>) verifies loopback routes, PNG and oracle separation, and per-tab submission records. Passing those checks does not demonstrate native side-panel placement, live DSH routing, or model vision.
+
+The opt-in [workflow runner](<../test/browser-workflow-live.mjs>) loads the real unpacked worker in headed Chrome for Testing/Chromium with disposable profiles, two local origins, and a loopback bridge fixture. It exercises navigation readiness, normal and lazy DOM clicks, a nested scroll container, accessible and inaccessible cross-origin frames, media playback verification, native zoom/capture staleness, image and CSS coordinate clicks through Chrome's debugger, and a trusted overlay Stop. It needs no DSH Host, model, or personal browser profile.
 
 ## Live Windows Chrome checklist
 
@@ -82,6 +84,26 @@ $env:DSH_TEST_PROVIDER = "google-antigravity"; $env:DSH_TEST_MODEL = "antigravit
 node test/live-panel.mjs
 ```
 
+## Workflow checks in headed Chromium (local fixtures)
+
+Run on 2026-11-30 with Playwright's bundled Chromium `149.0.7827.55`, the production extension worker, two loopback origins (`127.0.0.1` and `localhost`), and disposable profiles. This is real headed Chrome evidence for the extension workflow, but not the user's installed Chrome profile or an authenticated production page.
+
+| Check | Status | Evidence |
+| --- | --- | --- |
+| Navigation readiness | Pass | `navigate` waited for `#normal-action` in the committed document and accepted a same-document fragment navigation. Missing content reported a bounded timeout. |
+| Delayed menu verification | Pass | The menu opened 350 ms after the click. Another click only changed the fragment; the menu already present before that click did not count as new evidence. |
+| Normal DOM click | Pass | Click by ref/text on an ordinary button produced the fixture receipt; dispatch and verification were reported separately. |
+| Lazy content and nested scroll | Pass | `#inner` scrolled to ~620.67 px while the page and `#outer` stayed at 0; a button added 350 ms later was clicked and verified. |
+| Accessible cross-origin iframe | Pass (synthetic DOM) | With full host permissions, the OOPIF button appeared in the snapshot and a ref click reached it. The DOM click used synthetic events. |
+| Inaccessible cross-origin iframe | Pass (visual fallback) | With scoped host permissions, the frame was excluded and the DOM locator could not act. A fresh screenshot plus image-coordinate and CSS-coordinate clicks produced two trusted native clicks through `chrome.debugger`, and the independent fixture receipt confirmed the effect. |
+| Native zoom and stale captures | Pass | Captures were rejected after a fragment change inside the inaccessible iframe and after device-pixel ratio changed from 1.5 to 1.875. A fresh 1320×1197 screenshot was used for a click specified in a resized image coordinate space. |
+| Playback verification | Pass | A muted canvas-stream video advanced to ~0.132 s; evidence reported `Playback time advanced.` |
+| Stop and cancellation | Pass | A real trusted click on the in-page **Stop** control aborted pending work, sent the exact `/command-stop`, and no later fixture action fired. |
+| Persistent AI mouse | Pass in headed Chromium | Extension-panel Start kept the worker debugger attached across a screenshot and native `mouseMoved` in an inaccessible iframe. The hover dispatched no press or click, invalidated the prior capture, and showed a pointer-transparent on-page cursor. Switching tabs released the extension’s lease and cleared the cursor. |
+| Debugging notice shifts viewport | Pass with mocked Chrome APIs | A height-only change after one-shot attachment sent no pointer input and released the debugger. The installed Chrome notice itself was not visually examined. |
+| Cisco lesson 1.4.7 Play button | Not run | The user's loaded extension was still 0.5.0; this workflow requires a reload and the new permissions. The selected Cisco tab was lesson 1.4.9, not 1.4.7. |
+| Installed Chrome (not Chromium) | Not run | The runner used Chrome for Testing/Chromium. A branded Chrome launch with the unpacked extension never produced the extension service worker, so manual **Reload** and permission approval are still required before observing Chrome's actual debugging notice or infobar behavior. |
+
 ## Results recorded in a live session
 
 Run on 2026-11-23 with Playwright's bundled Chromium `149.0.7827.55` (the disposition below records exactly what that proves) against the running DSH Desktop Host, a fresh [canvas fixture](<../test/canvas-server.mjs>), and DSH conversation model `google-antigravity` / `antigravity-gemini-3.8-flash`.
@@ -94,8 +116,8 @@ Run on 2026-11-23 with Playwright's bundled Chromium `149.0.7827.55` (the dispos
 | Attached viewport image and recognition | Pass | Screenshot attached on send; the model answered `purple`, equal to the oracle's `tabs.a.expectedColor`. |
 | Actions with visible and oracle verification | Pass | The second turn typed `purple` and clicked **Submit**; the page showed `Submitted text: purple` and `Submission recorded.`, and the oracle recorded `tabs.a.submissionCount: 1` with `lastSubmission.text: "purple"`. |
 | Target-tab isolation | Pass (partial) | `tabs.b.submissionCount: 0` after the A run, so no stray write reached the other tab. Closing the pinned tab, the **Activate target** path, and an explicit repin were not exercised in this run. |
-| Standalone `browser_scroll` | Not confirmed | The run did not isolate scrolling from the implicit reveal in type/click; treat an explicit scroll as unverified live. |
-| Fresh `browser_screenshot` tool and stale-coordinate refusal | Not run live | Covered only by the worker contract test with mocked Chrome APIs. |
+| Standalone `browser_scroll` | Pass (newer run) | The 2026-11-30 headed workflow run moved only the nested `#inner` container and returned a fresh outline. |
+| Fresh `browser_screenshot` tool and stale-coordinate refusal | Pass (newer run) | The headed workflow run rejected a capture after zoom and accepted a fresh image-coordinate click. |
 | Claude in Chrome disabled | Partial | The test profile contained no Claude extension (`claudeExtensionPresent: false`), so the workflow ran without it. An installed-but-disabled Claude extension was not tested. |
 
 One observed limitation: an earlier attempt on the `codex` / `gpt-6.2-sol` route left its conversation `busy` long after the prompt was accepted, and the turn never completed. The panel kept showing that the turn was in progress and refused further sends, which matches DSH's own running state, and that tested version had no Stop control. The current panel exposes Stop; if the stop request is not accepted, check the turn in DSH. Recorded as a provider-side stall, not a bridge fault: the prompt was accepted, the tab binding held, and a subsequent run on another route completed normally.

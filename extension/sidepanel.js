@@ -18,6 +18,7 @@ const els = Object.fromEntries([
   "chatToolbar", "chatCount", "copyChat", "clearChat", "quickPrompts", "jumpBottom", "syncStatus",
   "activityBar", "activityText", "activateInline", "charCount", "keyboardHint", "composerHint", "setupAction",
   "composerDestination", "composerSessionTitle",
+  "mouseModeToggle", "mouseModeStatus", "mouseModeHint", "mouseModeWarning",
 ].map((id) => [id, document.getElementById(id)]));
 
 let config = { origin: "", token: "", paired: false };
@@ -41,6 +42,9 @@ let targetPending = false;
 let targetDelayed = false;
 let targetError = "";
 let target = { tab: null, targetTabId: null, targetState: "unselected", tabs: [] };
+let mouseModePending = null;
+let mouseModeRevision = 0;
+let mouseModeError = "";
 let sessions = [];
 let models = [];
 let sessionId = "";
@@ -442,11 +446,17 @@ function renderTarget() {
 async function refreshTarget({ afterUpdate = false, operationError = "" } = {}) {
   if (targetPending && !afterUpdate) return;
   const generation = ++targetRefresh;
+  const modeRevision = mouseModeRevision;
   try {
     const result = await runtime({ type: "target-list" });
     if (generation !== targetRefresh) return;
-    if (target.targetTabId !== result.targetTabId) screenshotPreferred = false;
-    target = result;
+    if (target.targetTabId !== result.targetTabId) {
+      screenshotPreferred = false;
+      mouseModeError = "";
+    }
+    // An inventory read begun before a Start/Stop must not overwrite its reply.
+    const mouseMode = modeRevision !== mouseModeRevision || mouseModePending ? target.mouseMode : result.mouseMode;
+    target = { ...result, mouseMode };
     targetDelayed = false;
     targetError = operationError;
     renderTarget();
@@ -457,6 +467,88 @@ async function refreshTarget({ afterUpdate = false, operationError = "" } = {}) 
     targetError = operationError;
     renderTarget();
   }
+}
+
+function mouseModeControl() {
+  const mode = target.mouseMode;
+  const starting = mouseModePending?.action === "start" || mode?.starting === true;
+  const stopping = mouseModePending?.action === "stop" || mode?.stopping === true;
+  const active = mode?.active === true;
+  const needsStop = mode?.needsStop === true;
+  const stop = active || starting || stopping || needsStop;
+  const tabId = stop ? (mouseModePending?.tabId ?? mode?.tabId ?? target.targetTabId) : target.targetTabId;
+  const hasTabId = Number.isSafeInteger(tabId) && tabId >= 0;
+  return {
+    active, starting, stopping, needsStop, stop, tabId,
+    canStart: !stop && hasTabId && !targetDelayed && !targetPending && !els.save.disabled &&
+      bridgeReady && mode?.active === false && target.targetState === "ready" && target.tab?.active === true,
+    canStop: stop && hasTabId && !stopping,
+  };
+}
+
+function renderMouseMode() {
+  const button = els.mouseModeToggle;
+  if (!button) return;
+  const { active, starting, stopping, needsStop, stop, canStart, canStop } = mouseModeControl();
+  const label = stop ? "Stop" : "Start";
+  const status = stopping ? "Stopping…" : needsStop ? "Stop needed" : starting ? "Starting…" : active ? "On" : target.mouseMode ? "Off" : "Checking…";
+  const hint = stop
+    ? "The in-tab pointer is separate from your system pointer. Chrome’s notice remains visible until the session ends."
+    : !bridgeReady
+      ? "Connect to DSH to start."
+      : targetDelayed || targetPending || !target.mouseMode
+        ? "Wait for the pinned tab and AI mouse status to be confirmed."
+        : target.targetState !== "ready" || target.tab?.active !== true
+          ? "Pin and activate a web tab to start."
+          : "Only affects the pinned tab. Chrome may show its debugging notice in other tabs for up to 10 minutes.";
+  const warning = mouseModeError || target.mouseMode?.warning || "";
+  if (button.textContent !== label) {
+    button.textContent = label;
+    button.setAttribute("aria-label", `${label} AI mouse`);
+  }
+  button.disabled = !canStart && !stop;
+  // Disabled while ending, but keep keyboard focus on the same control.
+  const pending = stop && !canStop;
+  if (pending) button.setAttribute("aria-disabled", "true");
+  else button.removeAttribute?.("aria-disabled");
+  toggleClass(button, "is-stop", stop);
+  if (els.mouseModeStatus.textContent !== status) els.mouseModeStatus.textContent = status;
+  toggleClass(els.mouseModeStatus, "active", active && !stopping);
+  if (els.mouseModeHint.textContent !== hint) els.mouseModeHint.textContent = hint;
+  if (els.mouseModeWarning.textContent !== warning) els.mouseModeWarning.textContent = warning;
+  toggleClass(els.mouseModeWarning, "is-error", Boolean(mouseModeError));
+  toggleClass(els.mouseModeWarning, "is-warning", Boolean(warning && !mouseModeError));
+}
+
+async function changeMouseMode(action, tabId) {
+  const previous = mouseModePending;
+  if (previous && !(previous.action === "start" && action === "stop")) return;
+  const request = { action, tabId };
+  ++mouseModeRevision;
+  mouseModePending = request;
+  mouseModeError = "";
+  renderMouseMode();
+  try {
+    const result = await runtime({ type: `mouse-mode-${action}`, tabId });
+    if (mouseModePending !== request) return;
+    if (typeof result.mouseMode?.active !== "boolean") throw new Error("The extension did not confirm the AI mouse state.");
+    target = { ...target, mouseMode: result.mouseMode };
+  } catch (error) {
+    if (mouseModePending === request) mouseModeError = messageOf(error);
+  } finally {
+    if (mouseModePending === request) {
+      ++mouseModeRevision;
+      mouseModePending = null;
+      renderMouseMode();
+      await refreshTarget();
+    }
+  }
+}
+
+function toggleMouseMode() {
+  const { canStart, canStop, tabId } = mouseModeControl();
+  if (canStop) return changeMouseMode("stop", tabId);
+  if (canStart) return changeMouseMode("start", tabId);
 }
 
 async function pinCurrentActiveTab() {
@@ -745,6 +837,8 @@ async function stopTurn() {
   stopPending = true;
   setSendStatus("");
   updateComposer();
+  const { canStop, tabId } = mouseModeControl();
+  if (canStop) void changeMouseMode("stop", tabId);
   try {
     const { accepted } = await api("/cancel", { body: { sessionId: id }, timeoutMs: STOP_TIMEOUT_MS });
     if (revision !== configRevision) return;
@@ -1436,6 +1530,7 @@ function updateComposer() {
   if (els.activityText.textContent !== activity) els.activityText.textContent = activity;
   renderEffort();
   renderSyncStatus();
+  renderMouseMode();
 }
 
 async function send() {
@@ -1601,6 +1696,7 @@ els.effortPills?.addEventListener("click", (event) => {
   if (effort) void changeEffort(effort);
 });
 els.stop?.addEventListener("click", () => void stopTurn());
+els.mouseModeToggle?.addEventListener("click", () => void toggleMouseMode());
 
 els.screenshot.addEventListener("change", () => {
   screenshotPreferred = els.screenshot.checked;
@@ -1677,7 +1773,8 @@ async function start() {
   await autoPinActiveTab();
   setInterval(() => {
     void refreshBridge();
-    if (targetDelayed) void refreshTarget();
+    // A lease can change in another panel, expire, or detach without a tab event.
+    if (bridgeReady || targetDelayed || mouseModeControl().stop || !target.mouseMode) void refreshTarget();
   }, 4000);
   setInterval(() => void pollChat(), 1000);
 }

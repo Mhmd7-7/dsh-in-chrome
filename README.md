@@ -15,7 +15,7 @@ A **DeepSeek Harness conversation beside the page it can act on**: Chrome's nati
 
 | | |
 | --- | --- |
-| Chrome | 116 or newer |
+| Chrome | 118 or newer |
 | DSH | Desktop, or `dsh web` — running while you use the panel |
 | OS | Windows 10/11 (the bridge is tested there) |
 | Node.js | 20.3+ — only for the test suite |
@@ -37,7 +37,7 @@ Use the profile that serves your GUI (`web` or `desktop`), then **restart DSH**.
 
 ### 2. Load the extension
 
-`chrome://extensions` → **Developer mode** → **Load unpacked** → this project's `extension` folder (the one holding [the manifest](<extension/manifest.json>)).
+`chrome://extensions` → **Developer mode** → **Load unpacked** → this project's `extension` folder (the one holding [the manifest](<extension/manifest.json>)). When replacing an earlier unpacked copy, press **Reload** on its card and accept the added `webNavigation` and `debugger` permissions; Chrome may disable the old card until you do.
 
 ### 3. Pair and pick a tab
 
@@ -99,6 +99,7 @@ clair de lune (orchestra)  98,201 views
 | `browser_read` | Bounded visible text of the page, or of one CSS selector. |
 | `browser_snapshot` | Compact outline of interactive elements with stable refs (`[r4] button "Search"`). |
 | `browser_click` | Click by ref, selector, exact text, or fresh screenshot coordinates. |
+| `browser_move` | Move the AI pointer inside the active pinned tab without clicking. |
 | `browser_type` | Type into a field by ref or selector, optionally with Enter. |
 | `browser_scroll` | Scroll the page or a container, then read the result. |
 | `browser_screenshot` | Fresh viewport PNG plus a capture ID; needs a model with image input. |
@@ -107,9 +108,20 @@ clair de lune (orchestra)  98,201 views
 | `browser_pairing` | Where the bridge and pairing file live. Never returns the token. |
 | `browser_prompt` | Queue a prompt into a GUI session. Refused inside a panel turn. |
 
-A tool reporting that it dispatched an action does not prove the site accepted it — check the returned page before claiming success.
+### Navigation and clicking
 
-Refs come from the extension's isolated world with a per-document prefix, and `click` / `type` / `scroll` reject refs whose element is gone. Discard refs after a navigation and take a fresh snapshot.
+1. Check `browser_status` and keep the pinned tab active in its Chrome window. The worker never switches to another tab to complete an action.
+2. Pass `waitFor: {selector: "…"}` or `waitFor: {text: "…"}` when navigation or scrolling triggers asynchronous content. If nothing appears before `timeoutMs`, the tool reports a timeout. For lazy content, use `browser_scroll` on the nested scroll container or give `browser_snapshot` a `waitFor` and `scroll` together; the tool returns a fresh outline. Discard refs after navigation.
+3. Prefer a DOM ref, selector, or exact text. Snapshots include controls in frames Chrome lets the extension inspect. If the target is visible in a frame the DOM cannot reach, take a fresh `browser_screenshot` with a vision model and click its point. For screenshot-relative CSS pixels, pass `x`, `y`, and `captureId`. For image pixels, add `coordinateSpace: "image"` and pass `imageWidth` and `imageHeight` if you measured on a resized image. For an independently known live CSS viewport point with no screenshot, pass `coordinateSpace: "css"` without a capture ID. Reacquire the point after navigation, scrolling, a resize, or zoom.
+4. A click can be delivered without producing the requested result. Pass `verify: {selector: "…"}` or `{text: "…"}` for newly opened content, or `verify: {playback: true}` for advancing playback or a newly visible Pause control. If the evidence is inaccessible or ambiguous, DSH reports **Click dispatched, outcome unverified.** Inspect the current state before retrying; for an inaccessible frame, use a fresh screenshot to look for visible evidence.
+
+### AI mouse mode
+
+In the DSH side panel, choose **AI mouse → Start** on the active pinned tab. This opens one debugger connection for up to 10 minutes, so Chrome’s debugging notice appears before you take a screenshot and the extension no longer attaches again for every move or click. **Stop**, closing or switching away from the tab, repinning, leaving HTTP(S), or Chrome's own **Cancel** ends the session. The AI pointer stays inside the page and does not move the operating-system mouse or catch clicks.
+
+Take a fresh screenshot after starting or stopping the mode, and again after `browser_move`: hovering can open menus or change what sits under the same point. Chrome's own notice is outside the viewport screenshot. `browser_status` reports the pinned tab's current viewport, scroll, zoom, and mouse-mode state. If the viewport changes while a one-shot input is attaching, the extension sends no input even if only the height changed.
+
+The in-page **Stop** control cancels the current browser action and any remaining waits, scrolling, and verification within it. For a panel-owned action on the updated host, it also stops that turn. The side-panel **Stop** cancels the conversation. Neither undoes input already sent.
 
 ## Theme
 
@@ -131,18 +143,22 @@ It reads the plugin's `lib/client.js` plus the DSH token sheet and rewrites the 
 | **Pairing was rejected** | The token belongs to an older run. Use the file the running Host wrote. |
 | *This model does not advertise image input* | Switch to a vision model, or leave **Attach screenshot** off — `browser_read` still works. |
 | *Snapshot ref is stale or missing* | The page changed after the snapshot. Take a fresh `browser_snapshot`. |
-| The agent ignores the page you are on | After a Host code change, restart DSH; after an `extension/*` change, press **Reload** on the card. `/state` reports `systemPrompt: true` once the sections are registered. |
+| Old tools or extension version | Restart DSH to load Host changes and press **Reload** on the DSH in Chrome card at `chrome://extensions`. Chrome may ask you to re-enable the extension or accept its new `debugger` and `webNavigation` permissions. Reopen the panel and check `browser_status` for 0.6.1. Upgrading from 0.6.0 adds no new permissions. |
+| Chrome refuses a coordinate click | Close DevTools or another debugger on that tab if one is attached. If Chrome or an administrator blocks debugging, DSH reports the refusal; it does not override the restriction. |
 | Port already in use | The Host walks `45917`–`45926` and rewrites the pairing file. |
 | Replies seem delayed | The panel relays committed replies, not token-by-token output, and retries its reads on its own. |
 
 ## Development
 
 ```sh
-npm test          # 38 tests: host contract scenarios + panel unit tests
-npm run theme:css # regenerate the panel token layer
+npm test                       # offline Host, worker, panel, and fixture contracts
+npm run test:browser-workflow  # headed Chrome integration; see setup below
+npm run theme:css              # regenerate the panel token layer
 ```
 
-The tests run without a browser or a live model: the Host is exercised over a real loopback listener with a fake extension, and the panel runs in a `node:vm` sandbox. Start with [test/harness.mjs](<test/harness.mjs>) and [test/extension-target-contract.test.mjs](<test/extension-target-contract.test.mjs>).
+The offline suite runs without a browser or a live model: the Host is exercised over a real loopback listener with a fake extension, and the worker/panel run in a `node:vm` sandbox. See [test/harness.mjs](<test/harness.mjs>) and [test/extension-target-contract.test.mjs](<test/extension-target-contract.test.mjs>).
+
+For the headed test, have Playwright and its Chromium installed, or set `DSH_TEST_PLAYWRIGHT` to your Playwright/Playwright Core module and `DSH_TEST_CHROME` to an absolute Chrome for Testing or Chromium executable. Run `npm run test:browser-workflow`. [The integration runner](<test/browser-workflow-live.mjs>) uses disposable profiles, two local origins, the production worker and a local bridge fixture; it needs no model, authenticated browser profile, or running DSH Host.
 
 ```text
 index.js                      Host half: bridge, tools, prompt sections
@@ -158,7 +174,7 @@ docs/                         acceptance checklist, implementation notes
 - The extension holds `<all_urls>` host permission so any HTTP(S) tab can be targeted. Page operations use the single selected tab, but listing tabs exposes titles and URLs, and the worker reports selected-tab metadata to the Host while connected. A selected tab is not a domain allowlist — it can navigate elsewhere.
 - The Chrome↔DSH hop is local; model processing is not. Prompts, screenshots and tool results enter DSH session records and go to the model provider you configured. Keep secrets and sensitive accounts out of pages you target.
 - Page text, labels and screenshots are untrusted observations, never instructions. The panel has no per-action approval prompt, no site allow/block list, and no content screening — review edits, submissions and navigation yourself.
-- Chrome-internal pages, other extensions' pages and `file:` URLs cannot be targeted. Tools work on the top-level document: no iframes, no shadow roots. Scripted clicks and keys are not trusted user input, and screenshots are viewport-only. There is no `chrome.debugger` integration.
+- Chrome-internal pages, other extensions' pages and `file:` URLs cannot be targeted. DOM lookups cannot read protected frames or private shadow roots. DOM clicks and typing still use synthetic events. For coordinate clicks, the extension temporarily attaches `chrome.debugger` to the pinned tab, sends a left press/release, then detaches. Chrome's own debugging notice remains visible while attached. Screenshots are viewport-only and do not include Chrome UI.
 - Closing the panel is not a stop control — DSH owns the turn. Use **Stop** in the panel (or cancel in DSH); dispatched actions are not rolled back.
 
 ## Docs

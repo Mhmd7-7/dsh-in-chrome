@@ -24,7 +24,7 @@ const TEXT = { provider: "example", model: "text" };
 const text = (value) => ({ type: "text", text: value });
 const admitImage = (part) => ({ type: "image", attachment: {
   attachmentId: createHash("sha256").update(Buffer.from(part.data, "base64")).digest("hex"),
-  mediaType: part.mediaType, width: 1, height: 1, name: part.name,
+  mediaType: part.mediaType, bytes: Buffer.from(part.data, "base64").length, width: 1, height: 1, name: part.name,
 } });
 
 async function availablePort() {
@@ -46,7 +46,7 @@ function fakeHost() {
   ] };
   const tools = new Map(), listeners = new Map(), sections = new Map(), disposers = [];
   const calls = { catalog: 0, create: [], select: [], prompt: [], cancel: [], admit: [], followup: [] };
-  const faults = { promptRejected: false, promptError: null };
+  const faults = { promptRejected: false, promptError: null, imageDimensions: null };
   function fakeAgent(sessionId, initialModel) {
     const agent = { id: sessionId, session: { id: sessionId }, status: "idle", inbox: { nextTurn: [] }, selection: initialModel,
       model: { current: () => agent.selection },
@@ -64,7 +64,9 @@ function fakeHost() {
       return content.map(part => {
         if (part.type !== "image") return part;
         assert.deepEqual(part, IMAGE_INPUT);
-        return admitImage(part);
+        const image = admitImage(part);
+        if (faults.imageDimensions) Object.assign(image.attachment, faults.imageDimensions);
+        return image;
       });
     },
   };
@@ -286,11 +288,16 @@ try {
   const chrome = fakeChrome(request);
   const { main, other, calls } = host;
   const sessionId = main.session.id;
-  const callTool = (name, args = {}, agent = main) => {
+  const callTool = (name, args = {}, agent = main, signal = AbortSignal.timeout(2_500)) => {
     const definition = host.tools.get(name);
     assert.ok(definition, `expected registered tool: ${name}`);
-    return definition.execute(args, { agent, signal: AbortSignal.timeout(2_500) });
+    return definition.execute(args, { agent, signal });
   };
+  const renderClick = (result) => host.tools.get("browser_click").output.render({}, result)[0].text;
+  const renderMove = (result) => host.tools.get("browser_move").output.render({}, result)[0].text;
+  const waitCommand = async () => expect(await request("/poll?protocol=2"), 200).body;
+  const commandStatus = async (id) => expect(await request(`/command-status?id=${id}`), 200).body;
+  const lateResult = async (id) => expect(await post("/result", { id, ok: true, data: {} }), 200).body;
   const post = (path, body) => request(path, { method: "POST", body });
   const ask = (overrides) => post("/ask", { sessionId, text: "Summarize this tab", targetTabId: TAB.id, ...overrides });
   const select = (overrides) => post("/model", { sessionId, ...overrides });
@@ -302,7 +309,7 @@ try {
   })}`), 200).body;
   const guidance = () => host.sections.get("dsh-in-chrome").text({ agent: main });
   const PAGE = { url: "https://chat.qwen.ai/", title: "Qwen", text: "Ask Qwen  Pinned chat" };
-  const readStep = (page = PAGE) => ["read", { maxChars: 4000 }, page];
+  const readStep = (page = PAGE) => ["read", { tabId: TAB.id, maxChars: 4000 }, page];
 
   await scenario("local pairing file, authenticated routes and extension-only CORS", async () => {
     expect(await request("/pair", { auth: null, originHeader: null }), 401, /pairing token/i);
@@ -318,6 +325,7 @@ try {
     const initial = await state();
     assert.equal(initial.origin, pairing.origin);
     assert.equal(initial.connected, false);
+    assert.equal(initial.version, "0.6.1");
     assert.ok(!JSON.stringify(initial).includes(pairing.token));
     const help = await callTool("browser_pairing");
     assert.ok(help.includes(pairing.origin) && help.includes(join(dshHome, "browser-bridge.json")));
@@ -332,7 +340,7 @@ try {
     expect(await request("/poll?protocol=2"), 409, /reload/i);
     expect(await ask(), 409, /connect or reload/i);
     await assert.rejects(callTool("browser_read"), /connect or reload/i);
-    expect(await chrome.hello(2), 200);
+    assert.deepEqual(expect(await chrome.hello(2), 200).body, { ok: true, commandStatus: true });
     const connected = await state();
     assert.equal(connected.connected, true);
     assert.equal(connected.extension.protocol, 2);
@@ -345,7 +353,7 @@ try {
   });
 
   await scenario("the trace route shows the page context a send would inject", async () => {
-    const traced = await chrome.exchange(request("/context"), ["read", { maxChars: 4000 }, PAGE]);
+    const traced = await chrome.exchange(request("/context"), ["read", { tabId: TAB.id, maxChars: 4000 }, PAGE]);
     expect(traced, 200);
     assert.equal(traced.body.tabId, TAB.id);
     assert.equal(traced.body.error, "");
@@ -354,7 +362,7 @@ try {
   });
 
   await scenario("isolated Chrome wire mock drives registered browser tools", async () => {
-    assert.deepEqual([...host.tools.keys()].sort(), ["browser_click", "browser_navigate", "browser_pairing", "browser_prompt",
+    assert.deepEqual([...host.tools.keys()].sort(), ["browser_click", "browser_move", "browser_navigate", "browser_pairing", "browser_prompt",
       "browser_read", "browser_screenshot", "browser_scroll", "browser_snapshot", "browser_status", "browser_tabs", "browser_type"]);
     const snapshot = host.tools.get("browser_snapshot");
     assert.equal(snapshot.parameters.type, "object");
@@ -364,9 +372,40 @@ try {
     assert.match(await chrome.exchange(callTool("browser_tabs", { action: "list" }),
       ["tabs", { action: "list" }, { tabs: [TAB, OTHER_TAB] }]), /\[7\].*Example page.*\n.*\[9\].*Other page/);
     await assert.rejects(callTool("browser_tabs", { action: "close" }), /lists tabs only/i);
-    assert.match(await chrome.exchange(callTool("browser_snapshot", { maxElements: 1 }),
-      ["snapshot", { maxElements: 1 }, { ...TAB, viewport: "1280x800", elements: [{ ref: "r1-test", tag: "a", name: "Docs" }], truncated: true }]),
-      /\[r1-test\] a "Docs".*\n.*\n\(truncated/);
+    const click = host.tools.get("browser_click");
+    assert.ok(!Object.hasOwn(click.parameters.properties, "waitFor"), "click's locator is the precondition");
+    assert.deepEqual(click.parameters.properties.coordinateSpace.enum, ["css", "image"]);
+    assert.equal(click.parameters.properties.imageHeight.type, "integer");
+    assert.equal(click.output.schema.properties.outcome.required, true);
+    const snapshotArgs = { maxElements: 1, waitFor: { text: "Docs" }, timeoutMs: 250, scroll: { direction: "down", ref: "r2" } };
+    const outline = await chrome.exchange(callTool("browser_snapshot", snapshotArgs), ["snapshot", snapshotArgs, {
+      ...TAB, viewport: "1280x800", elements: [{ ref: "r1-test", tag: "a", name: "Docs", frameId: 0, inViewport: false }],
+      truncated: true, inaccessibleFrames: 2,
+    }]);
+    assert.match(outline, /\[r1-test\] a "Docs" \(frameId=0 inViewport=false\)/);
+    assert.match(outline, /truncated/);
+    assert.match(outline, /frames were inaccessible.*\(2\).*fresh screenshot/i);
+    assert.match(await chrome.exchange(callTool("browser_status"), ["status", {}, { ...chrome.status(), tab: { ...TAB, active: false } }]),
+      /pinned tab is inactive.*Activate target/i);
+  });
+
+  await scenario("status reports optional AI mouse and viewport metrics without changing the target", async () => {
+    const plain = await chrome.exchange(callTool("browser_status"), ["status", {}]);
+    assert.doesNotMatch(plain, /AI mouse|Visual viewport|DPR|Chrome zoom/);
+    const active = await chrome.exchange(callTool("browser_status"), ["status", {}, { ...chrome.status(),
+      viewport: { width: 1000.5, height: 740, devicePixelRatio: 1.5, zoomFactor: 1.25, scrollX: 0, scrollY: 48, visualScale: 1 },
+      mouseMode: { active: true, tabId: TAB.id },
+    }]);
+    assert.match(active, /AI mouse: active on tab \[7\]/);
+    assert.match(active, /Visual viewport: 1000\.5×740 CSS px.*DPR: 1\.5.*Chrome zoom: 1\.25×.*Visual scale: 1×.*Scroll: \(0, 48\) CSS px/);
+    const unavailable = await chrome.exchange(callTool("browser_status"), ["status", {}, { ...chrome.status(),
+      tab: OTHER_TAB, mouseMode: { active: false, warning: "Chrome detached the debugger." },
+      viewport: { width: 1200, height: 700, devicePixelRatio: 1 },
+    }]);
+    assert.match(unavailable, /pinned tab is inactive.*Activate target/);
+    assert.match(unavailable, /AI mouse: off.*\nAI mouse warning: Chrome detached the debugger/);
+    assert.match(unavailable, /Visual viewport: 1200×700 CSS px.*DPR: 1/);
+    assert.doesNotMatch(unavailable, /undefined|Chrome zoom|Visual scale|Scroll:/);
   });
 
   await scenario("native model catalog, live session choices and model selection", async () => {
@@ -424,13 +463,21 @@ try {
       ["screenshot", { tabId: TAB.id }], readStep());
     assert.deepEqual(expect(askResult, 200).body,
       { ok: true, sessionId, requestId: visionRequest, messageId: visionRequest, screenshot: true });
-    const expectedContent = [text("Describe the view"), text("Fresh viewport screenshot, tab 7; CSS viewport 1280×800; capture ID capture-test-7. Use CSS viewport coordinates, not PNG pixels."), IMAGE_INPUT];
+    const expectedContent = calls.prompt[0].content;
+    assert.deepEqual(expectedContent[0], text("Describe the view"));
+    assert.match(expectedContent[1].text, /tab 7; capture ID capture-test-7.*Visual viewport: 1280×800 CSS px.*Source PNG: 1×1 px/);
+    assert.doesNotMatch(expectedContent[1].text, /Admitted image:/, "the send-time note cannot guess future admission dimensions");
+    assert.deepEqual(expectedContent[2], IMAGE_INPUT);
     assert.deepEqual(calls.prompt, [{ sessionId, requestId: visionRequest, mode: "queue", content: expectedContent }]);
     assert.deepEqual(calls.admit, [expectedContent]);
     assert.equal(calls.followup.length, 0, "the bridge did not bypass native admission via a direct followup");
     assert.deepEqual(main.inbox.nextTurn[0], { role: "user", source: { kind: "user", rpcId: visionRequest },
       content: [...expectedContent.slice(0, -1), admitImage(IMAGE_INPUT)] });
     assert.match(guidance(), /untrusted observations/);
+    assert.match(guidance(), /browser_move.*without clicking/);
+    assert.match(guidance(), /pointer move.*fresh screenshot.*do not reuse the previous capture ID/);
+    assert.match(guidance(), /AI mouse is an optional persistent Chrome debugger connection.*Only the human.*side panel.*not.*prerequisite.*notice is browser UI.*viewport\/DPR\/zoom/);
+    assert.match(guidance(), /Pinning a tab.*does not activate it.*never switch tabs/);
     assert.equal(host.sections.get("dsh-in-chrome").text({ agent: other }), "");
     assert.deepEqual((await sessions()).sessions.map(row => row.busy), [true, false]);
   });
@@ -460,45 +507,208 @@ try {
     await assert.rejects(chrome.exchange(callTool("browser_read"), ["read", { tabId: TAB.id }]), /not the pinned target/i);
     chrome.state.tab = TAB;
     const result = await chrome.exchange(callTool("browser_screenshot"), ["screenshot", { tabId: TAB.id }]);
-    assert.match(result.note, /tab 7; CSS viewport 1280×800; capture ID capture-test-7/);
+    assert.match(result.note, /tab 7; capture ID capture-test-7.*Visual viewport: 1280×800 CSS px.*Source PNG: 1×1 px.*Admitted image: 1×1 px/);
     assert.deepEqual(result.image, admitImage(IMAGE_INPUT));
     const rendered = host.tools.get("browser_screenshot").output.render({}, result);
     assert.deepEqual(rendered, [text(result.note), admitImage(IMAGE_INPUT)]);
-  });
-
-  await scenario("navigation, click, typing and scrolling request pinned visible readback", async () => {
-    const mutations = [
-      ["browser_navigate", { url: "https://example.test/next" }, "navigate", { url: "https://example.test/next" }, { title: "Loaded page", url: "https://example.test/next" }, /Loaded Loaded page/],
-      ["browser_click", { ref: "r1-test" }, "click", { ref: "r1-test" }, { target: "Docs" }, /Clicked Docs/],
-      ["browser_type", { ref: "r2-test", text: "test", submit: true }, "type", { ref: "r2-test", text: "test", submit: true, clear: true }, { target: "Search" }, /Typed into Search and pressed Enter/],
-      ["browser_scroll", { direction: "down", amount: 80 }, "scroll", { direction: "down", amount: 80 }, {}, /Scrolled down/],
-    ];
-    for (const [name, args, op, wireArgs, ack, note] of mutations) {
-      const result = await chrome.exchange(callTool(name, args),
-        [op, { ...wireArgs, tabId: TAB.id }, ack],
-        ["read", { tabId: TAB.id, maxChars: 2500 }, { ...TAB, title: "Readback page", text: `Visible after ${op}.` }]);
-      assert.match(result, note);
-      assert.ok(result.includes(`Visible page after action (Readback page):\nVisible after ${op}.`));
+    host.faults.imageDimensions = { width: 960, height: 600, originalDimensions: { width: 1920, height: 1200 } };
+    try {
+      const resized = await chrome.exchange(callTool("browser_screenshot"), ["screenshot", { tabId: TAB.id }, {
+        ...chrome.screenshot, width: 1920, height: 1200,
+        viewport: { width: 1280, height: 800, devicePixelRatio: 1.5, zoomFactor: 1.25, scrollX: 16, scrollY: 200, visualScale: 1.2 },
+        mouseMode: { active: true, tabId: TAB.id },
+      }]);
+      assert.match(resized.note, /Source PNG: 1920×1200 px.*Admitted image: 960×600 px/);
+      assert.match(resized.note, /coordinateSpace=image.*imageWidth and imageHeight/);
+      assert.match(resized.note, /DPR: 1\.5.*Chrome zoom: 1\.25×.*Visual scale: 1\.2×.*Scroll: \(16, 200\) CSS px/);
+      assert.match(resized.note, /AI mouse: active on tab \[7\]/);
+      const legacy = await chrome.exchange(callTool("browser_screenshot"),
+        ["screenshot", { tabId: TAB.id }, { ...chrome.screenshot, viewport: undefined }]);
+      assert.doesNotMatch(legacy.note, /Visual viewport:|DPR:|AI mouse:/);
+      assert.match(legacy.note, /capture ID capture-test-7/);
+    } finally {
+      host.faults.imageDimensions = null;
     }
-    const click = { ref: "r1-test" };
-    const unverified = await chrome.exchange(callTool("browser_click", click),
-      ["click", { ...click, tabId: TAB.id }, { target: "Docs" }],
-      ["read", { tabId: TAB.id, maxChars: 2500 }, new Error("Page is still loading")]);
-    assert.match(unverified, /could not be verified: Page is still loading\. Do not retry.*automatically/);
-    await assert.rejects(chrome.exchange(callTool("browser_click", click),
-      ["click", { ...click, tabId: TAB.id }, new Error("Stale snapshot ref")]), /stale snapshot ref/i);
-    assert.equal((await state()).queued, 0, "no retry or readback was enqueued after a failed mutation");
   });
 
-  await scenario("actions that return the visible page skip the second read command", async () => {
-    const before = chrome.observed.length;
-    const result = await chrome.exchange(callTool("browser_click", { ref: "r1-test" }),
-      ["click", { ref: "r1-test", tabId: TAB.id }, { target: "Docs", navigated: false, closed: false,
-        page: { url: TAB.url, title: "Single trip", text: "Visible in one round trip." } }]);
-    assert.match(result, /Clicked Docs\./);
-    assert.ok(result.includes("Visible page after action (Single trip):\nVisible in one round trip."));
-    assert.equal(chrome.observed.length, before + 1, "the click must not enqueue a second read command");
+  await scenario("navigation and scrolling forward readiness and return pinned readback", async () => {
+    const nav = { url: "https://example.test/next", waitFor: { selector: "#results" }, timeoutMs: 1200 };
+    assert.match(await chrome.exchange(callTool("browser_navigate", nav), ["navigate", { ...nav, tabId: TAB.id }, {
+      title: "Loaded page", url: nav.url, page: { title: "Loaded page", text: "Ready." }, cleanupWarning: "Temporary monitor removal unconfirmed.",
+    }]), /Loaded Loaded page.*\nCleanup warning:.*\nVisible page after action \(Loaded page\):\nReady\./);
+    await assert.rejects(chrome.exchange(callTool("browser_navigate", nav),
+      ["navigate", { ...nav, tabId: TAB.id }, new Error("Timed out waiting for #results")]), /timed out waiting for #results/i);
+    const scroll = { direction: "down", amount: 80, waitFor: { text: "Results" }, timeoutMs: 400 };
+    const view = { ...TAB, viewport: { width: 1280, height: 800 }, elements: [{ ref: "r2", tag: "button", name: "Play", inViewport: true, frameId: 8 }] };
+    for (const moved of [true, false]) {
+      const result = await chrome.exchange(callTool("browser_scroll", scroll), ["scroll", { ...scroll, tabId: TAB.id }, { moved, snapshot: view }]);
+      assert.match(result, new RegExp(`moved: ${moved}`));
+      assert.match(result, /Viewport: 1280×800.*\n\n\[r2\] button "Play" \(frameId=8 inViewport=true\)/);
+    }
+    const type = { ref: "r2-test", text: "test", submit: true };
+    assert.match(await chrome.exchange(callTool("browser_type", type),
+      ["type", { ...type, clear: true, tabId: TAB.id }, { target: "Search" }],
+      ["read", { tabId: TAB.id, maxChars: 2500 }, { ...TAB, title: "Readback page", text: "Visible after typing." }]),
+      /Typed into Search and pressed Enter\.\nVisible page after action \(Readback page\):\nVisible after typing\./);
     assert.equal((await state()).queued, 0);
+  });
+
+  await scenario("click forwards locator, coordinates and verification without repeating uncertain input", async () => {
+    const before = chrome.observed.length;
+    const locator = { selector: "#player", timeoutMs: 2500, scroll: { direction: "down", amount: 700 }, verify: { playback: true, timeoutMs: 2000 } };
+    const ack = { dispatched: true, outcome: "verified", evidence: "Playback advanced by 0.5 s.", target: "Play", navigated: false,
+      page: { url: TAB.url, title: "Single trip", text: "Visible in one round trip." }, cleanupWarning: "Overlay cleanup was not confirmed." };
+    const result = await chrome.exchange(callTool("browser_click", { ...locator, waitFor: { text: "unused" } }),
+      ["click", { ...locator, tabId: TAB.id }, ack]);
+    assert.deepEqual(result, ack);
+    assert.match(renderClick(result), /Click dispatched to Play; outcome verified\.\nEvidence: Playback advanced/);
+    assert.match(renderClick({ ...result, outcome: "unverified" }), /^Click dispatched, outcome unverified\./);
+    assert.match(renderClick(result), /Cleanup warning: Overlay cleanup was not confirmed/);
+    assert.match(renderClick(result), /Visible page after action \(Single trip\):\nVisible in one round trip\./);
+    const coordinates = { x: 80, y: 120, coordinateSpace: "image", captureId: "capture-test-7", imageWidth: 960, imageHeight: 600,
+      verify: { text: "Now playing" } };
+    const uncertain = { dispatched: "possible", outcome: "unverified", evidence: "The click started, but the tab navigated during verification." };
+    assert.match(renderClick(await chrome.exchange(callTool("browser_click", coordinates), ["click", { ...coordinates, tabId: TAB.id }, uncertain])),
+      /Click may have been dispatched; outcome unverified.*\nEvidence:.*\n.*Do not retry automatically/i);
+    const live = { x: 42, y: 100, coordinateSpace: "css" };
+    assert.deepEqual(await chrome.exchange(callTool("browser_click", live),
+      ["click", { ...live, tabId: TAB.id }, uncertain]), uncertain);
+    await assert.rejects(callTool("browser_click", { x: 5, y: 5 }), /explicitly set coordinateSpace to css/);
+    await assert.rejects(callTool("browser_click", { x: 5, y: 5, coordinateSpace: "image" }), /require a capture ID/);
+    await assert.rejects(callTool("browser_click", { ...coordinates, imageHeight: undefined }), /both positive imageWidth and imageHeight/);
+    await assert.rejects(callTool("browser_click", { ...coordinates, ref: "r1" }), /without a DOM locator/);
+    const missing = { text: "Play" };
+    await assert.rejects(chrome.exchange(callTool("browser_click", missing), ["click", { ...missing, tabId: TAB.id },
+      new Error("No accessible DOM match. Take a fresh screenshot and use visual targeting.")]), /No accessible DOM match.*fresh screenshot/i);
+    assert.equal(chrome.observed.length, before + 4, "no automatic click or readback after verified, uncertain or failed input");
+    assert.equal((await state()).queued, 0);
+  });
+
+  await scenario("move sends only one pinned coordinate action and returns hover evidence without clicking", async () => {
+    const move = host.tools.get("browser_move");
+    const click = host.tools.get("browser_click");
+    const keys = ["x", "y", "coordinateSpace", "captureId", "imageWidth", "imageHeight"];
+    assert.deepEqual(Object.keys(move.parameters.properties), keys);
+    assert.deepEqual(move.parameters.required, ["x", "y"]);
+    assert.deepEqual(keys.map(key => move.parameters.properties[key].type), keys.map(key => click.parameters.properties[key].type));
+    assert.deepEqual(move.parameters.properties.coordinateSpace.enum, click.parameters.properties.coordinateSpace.enum);
+    assert.equal(move.output.schema.properties.moved.const, true);
+    const expected = { target: "viewport point", point: { x: 25.5, y: 20 }, moved: true };
+    const live = { x: 25.5, y: 20, coordinateSpace: "css" };
+    const byCapture = { x: 1, y: 2, captureId: "capture-test-7" };
+    const source = { ...byCapture, coordinateSpace: "image" };
+    const resized = { ...source, imageWidth: 960, imageHeight: 600 };
+    const before = chrome.observed.length;
+    for (const [args, ack] of [[live, expected], [byCapture, { ...expected, mouseMode: false }], [source, expected]]) {
+      assert.deepEqual(await chrome.exchange(callTool("browser_move", args), ["move", { ...args, tabId: TAB.id }, ack]), ack);
+    }
+    const page = { url: TAB.url, title: "Hover menu", text: "Revealed controls" };
+    const ack = { ...expected, mouseMode: true, page, cleanupWarning: "Overlay cleanup was not confirmed." };
+    const complete = await chrome.exchange(callTool("browser_move", resized), ["move", { ...resized, tabId: TAB.id }, {
+      ...ack, point: { ...expected.point, invalid: true }, page: { ...page, extra: 10 }, extra: true,
+    }]);
+    assert.deepEqual(complete, ack);
+    assert.match(renderMove(complete), /Moved the pointer to viewport point \(25\.5, 20\) in layout CSS pixels\. No click was sent\./);
+    assert.match(renderMove(complete), /AI mouse: active/);
+    assert.match(renderMove(complete), /Cleanup warning: Overlay cleanup was not confirmed/);
+    assert.match(renderMove(complete), /Visible page after hover \(Hover menu\):\nRevealed controls/);
+    assert.match(renderMove(complete), /take a fresh screenshot before the next screenshot-based action/);
+    assert.equal(chrome.observed.length, before + 4);
+    assert.equal((await state()).queued, 0, "move does not queue a click or a read when page evidence is absent");
+  });
+
+  await scenario("move rejects invalid, stale, unsupported and uncertain input without automatic retries", async () => {
+    const point = { x: 25, y: 20 };
+    const live = { ...point, coordinateSpace: "css" };
+    const captureId = "capture-test-7";
+    const before = chrome.observed.length;
+    for (const [args, error] of [
+      [{}, /both non-negative, finite coordinates/], [{ x: 2 }, /both non-negative, finite coordinates/],
+      [{ ...live, x: -1 }, /both non-negative, finite coordinates/], [{ ...live, y: Infinity }, /both non-negative, finite coordinates/],
+      [point, /explicitly set coordinateSpace to css/], [{ ...point, coordinateSpace: "image" }, /require a capture ID/],
+      [{ ...point, coordinateSpace: "screen", captureId }, /coordinateSpace css or image/],
+      [{ ...live, captureId: "   " }, /non-empty capture ID/], [{ ...live, imageWidth: 960, imageHeight: 600, captureId }, /image coordinate space/],
+      [{ ...point, coordinateSpace: "image", captureId, imageWidth: 960 }, /both positive imageWidth and imageHeight/],
+      [{ ...point, coordinateSpace: "image", captureId, imageWidth: 960, imageHeight: -1 }, /both positive imageWidth and imageHeight/],
+      ...["ref", "tabId", "verify", "mouseMode"].map(key => [{ ...live, [key]: true }, /accepts only one coordinate point/]),
+    ]) await assert.rejects(callTool("browser_move", args), error);
+    assert.equal(chrome.observed.length, before);
+    assert.equal((await state()).pending, 0);
+
+    const capture = { ...point, captureId };
+    await assert.rejects(chrome.exchange(callTool("browser_move", capture), ["move", { ...capture, tabId: TAB.id },
+      new Error("The screenshot is stale. Take a fresh screenshot of the pinned tab before moving.")]), /screenshot is stale.*fresh screenshot/i);
+    await assert.rejects(chrome.exchange(callTool("browser_move", live), ["move", { ...live, tabId: TAB.id },
+      new Error("unknown command: move")]), /does not support browser_move.*update or reload/i);
+    await assert.rejects(chrome.exchange(callTool("browser_move", live), ["move", { ...live, tabId: TAB.id },
+      { moved: false, cleanupWarning: "Temporary debugger detach unconfirmed." }]),
+      /complete pointer-move result.*may have moved.*do not retry automatically.*detach unconfirmed/i);
+    chrome.state.tab = OTHER_TAB;
+    try {
+      await assert.rejects(chrome.exchange(callTool("browser_move", live), ["move", { ...live, tabId: TAB.id }]), /not the pinned target/i);
+    } finally {
+      chrome.state.tab = TAB;
+    }
+    assert.equal(chrome.observed.length, before + 4);
+    assert.equal((await state()).queued, 0);
+  });
+
+  await scenario("dispatched move interruption is uncertain and late acknowledgments are ignored", async () => {
+    const point = { x: 0, y: 0, coordinateSpace: "css" };
+    const queued = new AbortController();
+    const notDelivered = assert.rejects(callTool("browser_move", point, main, queued.signal), error => {
+      assert.match(error.message, /test queued move abort/);
+      assert.doesNotMatch(error.message, /may have moved/);
+      return true;
+    });
+    queued.abort(new Error("test queued move abort"));
+    await notDelivered;
+    assert.equal((await state()).queued, 0);
+
+    const delivered = new AbortController();
+    const rejection = assert.rejects(callTool("browser_move", point, main, delivered.signal),
+      /test interrupted move.*no final pointer-move result.*may have moved.*fresh screenshot.*do not retry automatically/i);
+    const command = await waitCommand();
+    assert.equal(command.op, "move");
+    assert.deepEqual(command.args, { ...point, tabId: TAB.id });
+    assert.deepEqual(await commandStatus(command.id), { active: true });
+    delivered.abort(new Error("test interrupted move"));
+    await rejection;
+    assert.deepEqual(await commandStatus(command.id), { active: false });
+    assert.deepEqual(await lateResult(command.id), { ok: true, matched: false });
+    assert.equal((await state()).queued, 0);
+
+    const stopped = assert.rejects(callTool("browser_move", point, other), error => {
+      assert.match(error.message, /Stopped in the pinned Chrome tab.*Do not continue the browser task.*may have moved before Stop/);
+      assert.doesNotMatch(error.message, /fresh screenshot/);
+      return true;
+    });
+    const stoppable = await waitCommand();
+    assert.equal(stoppable.op, "move");
+    assert.deepEqual(expect(await post("/command-stop", { id: stoppable.id }), 200).body, { ok: true, accepted: true });
+    await stopped;
+    assert.deepEqual(await commandStatus(stoppable.id), { active: false });
+    assert.deepEqual(await lateResult(stoppable.id), { ok: true, matched: false });
+  });
+
+  await scenario("tool abort removes a queued command and fences delivered commands", async () => {
+    const queued = new AbortController();
+    const cancelled = assert.rejects(callTool("browser_click", { ref: "r1-test" }, main, queued.signal), /test queued abort/);
+    queued.abort(new Error("test queued abort"));
+    await cancelled;
+    assert.equal((await state()).queued, 0);
+    const delivered = new AbortController();
+    const clicking = callTool("browser_click", { ref: "r1-test" }, main, delivered.signal);
+    const command = await waitCommand();
+    assert.equal(command.op, "click");
+    expect(await request(`/command-status?id=${command.id}`, { auth: null }), 401);
+    expect(await request("/command-status?id=missing"), 400, /exact browser command ID/);
+    assert.deepEqual(await commandStatus(command.id), { active: true });
+    delivered.abort(new Error("test delivered abort"));
+    assert.match(renderClick(await clicking), /Click may have been dispatched; outcome unverified.*\nEvidence:.*test delivered abort.*\n.*Do not retry automatically/i);
+    assert.deepEqual(await commandStatus(command.id), { active: false });
+    assert.deepEqual(await lateResult(command.id), { ok: true, matched: false });
+    assert.deepEqual(expect(await post("/command-stop", { id: command.id }), 200).body, { ok: true, accepted: false });
   });
 
   await scenario("committed replies are deduplicated and matched turn/end releases pin", async () => {
@@ -648,7 +858,14 @@ try {
     const cancelRequest = randomUUID();
     expect(await chrome.exchange(ask({ requestId: cancelRequest }), ["status", { tabId: TAB.id }], readStep()), 200);
     host.claim(main, 23);
+    const pending = callTool("browser_click", { ref: "r1" });
+    const command = await waitCommand();
+    assert.deepEqual(await commandStatus(command.id), { active: true });
     assert.deepEqual(expect(await post("/cancel", { sessionId }), 200).body, { ok: true, accepted: true });
+    assert.match(renderClick(await pending), /Click may have been dispatched; outcome unverified.*\nEvidence:.*Stopped in DSH in Chrome/);
+    assert.deepEqual(await commandStatus(command.id), { active: false });
+    assert.deepEqual(await lateResult(command.id), { ok: true, matched: false });
+    await assert.rejects(callTool("browser_scroll", { direction: "down" }), /do not continue the browser task/i);
     assert.deepEqual(calls.cancel.at(-1), { sessionId });
     host.end(main, 23, { kind: "cancelled" });
     const { rows } = await chat(sessionId, before);
@@ -657,6 +874,47 @@ try {
     assert.equal(rows[0].text, "Stopped.");
     assert.equal((await sessions()).sessions[0].busy, false);
     assert.equal(guidance(), "");
+  });
+
+  await scenario("tab-overlay Stop is exact-command scoped and stops its owning panel turn", async () => {
+    const stoppedRequest = randomUUID();
+    expect(await chrome.exchange(ask({ requestId: stoppedRequest }), ["status", { tabId: TAB.id }], readStep()), 200);
+    host.claim(main, 31);
+    const first = callTool("browser_click", { ref: "r1" });
+    const command = await waitCommand();
+    assert.deepEqual(await commandStatus(command.id), { active: true });
+    expect(await request("/command-stop", { method: "POST", auth: null, body: { id: command.id } }), 401);
+    const second = assert.rejects(callTool("browser_snapshot"), /Stopped in the pinned Chrome tab/);
+    const otherSession = callTool("browser_read", {}, other);
+    const cancelCount = calls.cancel.length;
+    assert.deepEqual(expect(await post("/command-stop", { id: command.id }), 200).body, { ok: true, accepted: true });
+    assert.match(renderClick(await first), /Stopped in the pinned Chrome tab.*Do not continue the browser task/);
+    await second;
+    assert.deepEqual(await commandStatus(command.id), { active: false });
+    assert.deepEqual(await lateResult(command.id), { ok: true, matched: false });
+    assert.deepEqual(calls.cancel.slice(cancelCount), [{ sessionId }]);
+    await chrome.exchange(otherSession, ["read", {}, { ...TAB, text: "Other session survived" }]);
+    host.end(main, 31, { kind: "cancelled" });
+
+    const standalone = callTool("browser_click", { ref: "r9" }, other);
+    const direct = await waitCommand();
+    assert.deepEqual(expect(await post("/command-stop", { id: direct.id }), 200).body, { ok: true, accepted: true });
+    assert.match(renderClick(await standalone), /Stopped in the pinned Chrome tab/);
+    assert.equal(calls.cancel.length, cancelCount + 1, "an unowned tool call must not cancel an unrelated native turn");
+  });
+
+  await scenario("Stop during send-time page capture prevents prompt admission", async () => {
+    const promptCount = calls.prompt.length;
+    const sending = ask();
+    await chrome.exchange(Promise.resolve(), ["status", { tabId: TAB.id }]);
+    const command = await waitCommand();
+    assert.equal(command.op, "read");
+    assert.deepEqual(command.args, { tabId: TAB.id, maxChars: 4000 });
+    assert.deepEqual(expect(await post("/cancel", { sessionId }), 200).body, { ok: true, accepted: true });
+    expect(await sending, 400, /Stopped in DSH in Chrome/);
+    assert.equal(calls.prompt.length, promptCount);
+    assert.deepEqual(await commandStatus(command.id), { active: false });
+    assert.deepEqual(await lateResult(command.id), { ok: true, matched: false });
   });
 
   await scenario("the send-time page context comes from the pinned tab and dies with the turn", async () => {
@@ -694,7 +952,7 @@ try {
 
     const brokenRequest = randomUUID();
     expect(await chrome.exchange(ask({ requestId: brokenRequest }), ["status", { tabId: TAB.id }],
-      ["read", { maxChars: 4000 }, new Error("Cannot access contents of the page")]), 200);
+      ["read", { tabId: TAB.id, maxChars: 4000 }, new Error("Cannot access contents of the page")]), 200);
     const broken = section.text({ agent: main });
     assert.match(broken, /unavailable="true"/, "a failed read still produces a block");
     assert.match(broken, /Cannot access contents of the page/);
@@ -707,7 +965,7 @@ try {
     const fallbackRequest = randomUUID();
     expect(await chrome.exchange(ask({ requestId: fallbackRequest,
       pageContext: { url: "https://chat.qwen.ai/", title: "Qwen", text: "Ask Qwen" } }), ["status", { tabId: TAB.id }],
-      ["read", { maxChars: 4000 }, new Error("No tab with id 7")]), 200);
+      ["read", { tabId: TAB.id, maxChars: 4000 }, new Error("No tab with id 7")]), 200);
     const fallback = section.text({ agent: main });
     assert.match(fallback, /url="https:\/\/chat\.qwen\.ai\/"/, "an older panel snapshot is still accepted");
     host.claim(main, 27);

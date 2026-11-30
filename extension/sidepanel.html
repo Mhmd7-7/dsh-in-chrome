@@ -67,6 +67,18 @@
           </svg>
         </span>
       </button>
+      <div class="mouse-mode" role="group" aria-labelledby="mouseModeLabel">
+        <div class="mouse-mode-heading">
+          <svg class="ico muted-ico" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M3.5 2.5v10l2.7-2.4 1.9 3.6 1.7-.9-1.9-3.6h3.6Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+          </svg>
+          <strong id="mouseModeLabel">AI mouse</strong>
+          <span id="mouseModeStatus" class="mouse-mode-status" role="status">Checking…</span>
+        </div>
+        <button id="mouseModeToggle" class="chip-btn" type="button" aria-label="Start AI mouse" aria-describedby="mouseModeStatus mouseModeHint mouseModeWarning" disabled>Start</button>
+        <p id="mouseModeHint" class="hint">Only affects the pinned tab. Chrome may show its debugging notice across Chrome for up to 10 minutes.</p>
+        <p id="mouseModeWarning" class="hint mouse-mode-warning" role="status" dir="auto"></p>
+      </div>
     </div>
 
     <div class="panel-main">
@@ -211,7 +223,7 @@
               <img src="icons/brand-128.png" alt="" width="46" height="46" />
             </div>
             <h1 class="empty-title">Chat beside the page</h1>
-            <p class="hint empty-description">Ask DSH about the web tab you choose. It can read and act on that tab, even if you switch away.</p>
+            <p class="hint empty-description">Ask DSH about the web tab you choose. Keep that tab active for navigation, scrolling, clicks, and screenshots.</p>
             <div class="quick-prompts" id="quickPrompts" role="group" aria-label="Quick prompts" title="Insert a suggestion into an empty message box" hidden>
               <button class="prompt-chip" type="button" data-prompt="Summarize the main points of this page without clicking or typing.">Summarize page</button>
               <button class="prompt-chip" type="button" data-prompt="Extract the key information, figures, and links visible on this page.">Extract key info</button>
