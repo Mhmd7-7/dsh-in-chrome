@@ -217,6 +217,7 @@ async function fixtures(bridge) {
         #inner{overflow:auto;width:440px;height:190px;border:2px solid #aaa}
         #frame{display:block;margin:25px 0 0 425px;width:275px;height:204px;border:3px solid #8c7f71}</style>
         <h1>Browser workflow fixture</h1><output id="receipt" aria-live="polite">No receipt</output>
+        <p id="distant-update" style="position:fixed;top:5px;right:10px;margin:0">Waiting for update</p>
         ${url.pathname === '/normal' ? `<div id="normal"></div><section id="outer" aria-label="Outer scroller">
           <div id="inner" aria-label="Inner scroller"><div style="height:790px"></div><div id="sentinel">Lazy boundary</div></div>
           <div style="height:720px"></div></section>` : ''}
@@ -556,18 +557,49 @@ async function restrictedAccess({ target, worker, cdp, profile, id, tabId, comma
   assert.match(JSON.stringify(stale), /capture|viewport|zoom|screenshot/i, JSON.stringify(stale));
   assert.equal((await evidence()).length, before);
 
+  // Keep Chrome's debugger notice/viewport stable through the recheck, just as
+  // when the human already has AI mouse enabled on a changing page.
+  const started = await panelMouse('mouse-mode-start');
+  assert.equal(started.ok, true, JSON.stringify(started));
+  assert.equal(started.mouseMode.active, true);
+  const owned = () => worker.evaluate(async id => (await chrome.debugger.getTargets()).some(t => t.tabId === id && t.attached), tabId);
+  assert.equal(await owned(), true);
+  await delay(1_100);
   const fresh = await call('screenshot');
   const pixel = await imagePoint(target, fresh, [241, 39, 139]);
   // Deliberately report the point in a resized image space, as a vision provider may do.
   const imageWidth = Math.floor(fresh.width / 2), imageHeight = Math.floor(fresh.height / 2);
   const resized = { x: pixel.x * imageWidth / fresh.width, y: pixel.y * imageHeight / fresh.height };
+  // Updating only distant text should not invalidate pixels around the real iframe control.
+  await target.locator('#distant-update').evaluate(node => { node.firstChild.data = 'Distant text changed'; });
+  await delay(Math.max(0, initial.capturedAt + 1_100 - Date.now()));
   verified(await call('click', { ...resized, coordinateSpace: 'image', captureId: fresh.captureId,
     imageWidth, imageHeight, verify: receipt }), 'child-action');
   assert.equal(await target.locator('#receipt').textContent(), 'Recorded: child-action');
   interacted(await evidence(), 'child-action', 'child', { start: before, trusted: true });
 
-  // Chrome rate-limits viewport captures to two calls per second per extension.
-  await delay(Math.max(0, initial.capturedAt + 1_100 - Date.now()));
+  // The pixel recheck used a second capture. Respect Chrome's capture quota.
+  await delay(1_100);
+  const changedTarget = await call('screenshot');
+  const changedPoint = await imagePoint(target, changedTarget, [57, 225, 143]);
+  const childCssButton = target.frameLocator('#frame').locator('#css-child');
+  await childCssButton.evaluate(node => {
+    node.textContent = 'A different action';
+    node.style.background = 'rgb(255, 185, 0)';
+  });
+  // The worker cannot see DOM changes in the opaque iframe. Distant text is
+  // enough to trigger the recheck; the actual pixels must still match there.
+  await target.locator('#distant-update').evaluate(node => { node.textContent = 'Another distant update'; });
+  const rejected = await command('click', { ...changedPoint, coordinateSpace: 'image', captureId: changedTarget.captureId });
+  assert.equal(rejected.ok, false, JSON.stringify(rejected));
+  assert.match(rejected.error, /image around the target point changed.*No pointer input was sent/i);
+  assert.equal((await evidence()).length, before + 2);
+  await childCssButton.evaluate(node => {
+    node.textContent = 'Frame CSS action';
+    node.style.removeProperty('background');
+  });
+
+  await delay(1_100);
   const cssCapture = await call('screenshot');
   const cssPixel = await imagePoint(target, cssCapture, [57, 225, 143]);
   const cssViewport = await target.evaluate(() => ({ width: visualViewport.width, height: visualViewport.height }));
@@ -580,12 +612,7 @@ async function restrictedAccess({ target, worker, cdp, profile, id, tabId, comma
     pixel, resized, css, png: { width: fresh.width, height: fresh.height },
     childNavigationStaleRejected: true, zoomStaleRejected: true, trustedClicks: 2 });
 
-  const started = await panelMouse('mouse-mode-start');
-  assert.equal(started.ok, true, JSON.stringify(started));
-  assert.equal(started.mouseMode.active, true);
-  const owned = () => worker.evaluate(async id => (await chrome.debugger.getTargets()).some(t => t.tabId === id && t.attached), tabId);
-  assert.equal(await owned(), true);
-  await delay(Math.max(0, fresh.capturedAt + 1_100 - Date.now()));
+  await delay(Math.max(0, cssCapture.capturedAt + 1_100 - Date.now()));
   const stable = await call('screenshot');
   assert.equal(stable.mouseMode.active, true);
   assert.equal(stable.viewport.zoomFactor, 1.25);

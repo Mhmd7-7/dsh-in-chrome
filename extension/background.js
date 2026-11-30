@@ -572,13 +572,21 @@ function pageViewport() {
 }
 
 function pageCaptureState() {
-  const state = globalThis.__dshCaptureState ??= { scroll: 0, resize: 0, layout: 0 };
+  const state = globalThis.__dshCaptureState ??= { scroll: 0, resize: 0, layout: 0, text: 0 };
   if (!state.listening) {
     const bump = (key) => () => { state[key] += 1; };
     const owned = (node) => (node.nodeType === 1 ? node : node.parentElement)?.closest('[data-dsh-browser-overlay]');
     const noteLayout = (records) => {
-      if (records.some((record) => !owned(record.target) && (record.type !== 'childList' ||
-          [...record.addedNodes, ...record.removedNodes].some((node) => !owned(node))))) state.layout++;
+      for (const record of records) {
+        if (owned(record.target)) continue;
+        if (record.type === 'attributes') { state.layout++; continue; }
+        // Stylesheet edits are not text-only page updates.
+        const element = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+        const textContainer = !element?.closest('style,script');
+        if (record.type === 'characterData') { state[textContainer && record.target.nodeType === 3 ? 'text' : 'layout']++; continue; }
+        const changed = [...record.addedNodes, ...record.removedNodes].filter((node) => !owned(node));
+        if (changed.length) state[textContainer && changed.every((node) => node.nodeType === 3) ? 'text' : 'layout']++;
+      }
     };
     state.observer = new MutationObserver(noteLayout);
     state.observer.observe(document, { subtree: true, childList: true, characterData: true, attributes: true,
@@ -592,7 +600,7 @@ function pageCaptureState() {
     state.listening = true;
   }
   state.flushLayout();
-  return { scroll: state.scroll, resize: state.resize, layout: state.layout };
+  return { scroll: state.scroll, resize: state.resize, layout: state.layout, text: state.text };
 }
 
 function pageFrameInfo() {
@@ -654,14 +662,16 @@ async function captureTarget({ tab, binding }, deadlineAt) {
     verifyActiveCaptureTab(tab, activationEpoch), captureStamp(tab.id),
   ]);
   await assertSamePin(binding, deadlineAt);
-  if (!after || after.documentId !== before.documentId || !sameState(before.state, after.state) || !sameStamp(stamp, endStamp)) {
+  // Text churn can be harmless while Chrome captures the PNG. Keep the
+  // earlier stamp so a coordinate action must confirm its pixels if that happened.
+  if (!after || after.documentId !== before.documentId || !sameState(before.state, after.state) || !sameStampGeometry(stamp, endStamp)) {
     throw new Error("The pinned page or viewport changed during capture. Take a fresh screenshot.");
   }
   const viewport = await viewportSummary(tab.id, before.state);
   if (debuggerGeneration !== mouseModeGeneration) throw new Error('AI mouse mode changed during capture. Take a fresh screenshot.');
   const captureId = crypto.randomUUID();
   const size = getPngSize(dataUrl);
-  latestCapture = { captureId, tabId: tab.id, url: tab.url, bindingRevision: binding.revision, documentId: before.documentId, state: before.state, viewport, stamp, activationEpoch, ...size };
+  latestCapture = { captureId, tabId: tab.id, url: tab.url, bindingRevision: binding.revision, documentId: before.documentId, state: before.state, viewport, stamp, activationEpoch, dataUrl, ...size };
   return { dataUrl, tab: describeTab(current), ...size, viewport, captureId, capturedAt, mouseMode: mouseModeState(tab.id) };
 }
 
@@ -769,9 +779,59 @@ async function captureStamp(tabId) {
   return { epoch, inaccessibleFrames, frames: rows.map(({documentId, result}) => [documentId, result]), geometry: geometry.result };
 }
 
-function sameStamp(left, right) {
+function sameStampGeometry(left, right) {
+  const stableFrames = (stamp) => stamp.frames.map(([id, { scroll, resize, layout }]) => [id, scroll, resize, layout]);
   return Boolean(left && right && left.epoch === right.epoch && left.inaccessibleFrames === right.inaccessibleFrames &&
-    JSON.stringify(left.geometry) === JSON.stringify(right.geometry) && JSON.stringify(left.frames) === JSON.stringify(right.frames));
+    JSON.stringify(left.geometry) === JSON.stringify(right.geometry) && JSON.stringify(stableFrames(left)) === JSON.stringify(stableFrames(right)));
+}
+
+function sameStamp(left, right) {
+  return sameStampGeometry(left, right) && left.frames.every(([, state], index) => state?.text === right.frames[index][1]?.text);
+}
+
+function pageWaitForPaint() {
+  // Two callbacks bracket a rendering opportunity; one callback runs before paint.
+  return new Promise((resolve) => {
+    let frame;
+    const finish = (painted) => {
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+      resolve(painted);
+    };
+    const timer = setTimeout(() => finish(false), 150);
+    frame = requestAnimationFrame(() => { frame = requestAnimationFrame(() => finish(true)); });
+  });
+}
+
+// Only use this after the viewport and structural stamps still agree. No image
+// leaves the extension for this check, and opaque iframes need no extra access.
+async function samePointPixels(capture, currentPng, point) {
+  const { width, height } = getPngSize(currentPng);
+  if (width !== capture.width || height !== capture.height) return false;
+  const { width: cssWidth, height: cssHeight, offsetX, offsetY } = capture.viewport;
+  const sx = width / cssWidth;
+  const sy = height / cssHeight;
+  const x = point.x - (offsetX ?? 0);
+  const y = point.y - (offsetY ?? 0);
+  const radius = 32; // Sample around the tip, not just the color of a single pixel.
+  const left = Math.max(0, Math.floor((x - radius) * sx));
+  const top = Math.max(0, Math.floor((y - radius) * sy));
+  const w = Math.min(width, Math.ceil((x + radius) * sx)) - left;
+  const h = Math.min(height, Math.ceil((y + radius) * sy)) - top;
+  if (!(w > 0 && h > 0) || w * h > 1_048_576) return false;
+  const context = new OffscreenCanvas(w, h).getContext('2d', { willReadFrequently: true });
+  if (!context) return false;
+  const sample = async (dataUrl) => {
+    const bitmap = await createImageBitmap(await (await fetch(dataUrl)).blob(), left, top, w, h);
+    try {
+      context.clearRect(0, 0, w, h);
+      context.drawImage(bitmap, 0, 0);
+      return context.getImageData(0, 0, w, h).data;
+    } finally { bitmap.close(); }
+  };
+  const expected = await sample(capture.dataUrl);
+  const observed = await sample(currentPng);
+  return expected.every((channel, index) => channel === observed[index]);
 }
 
 async function takeSnapshot(tabId, args, action) {
@@ -901,7 +961,7 @@ async function readiness(tabId, action, { timeoutMs, scroll }, check, descriptio
 }
 
 async function verifyClick(tabId, action, condition, baseline, before, initialDocument) {
-  if (!condition) return { outcome: 'unverified' };
+  if (!condition) return { outcome: 'unverified', evidence: 'No outcome check was requested. Dispatch alone does not prove the intended control responded.' };
   const end = Date.now() + boundedTime(condition.timeoutMs, 3500, 10000);
   const baselineMatch = baseline.some(({result}) => result?.match);
   const byDocument = new Map(baseline.map((row) => [row.documentId, row.result]));
@@ -965,7 +1025,7 @@ async function coordinates(target, args, action) {
     throw new Error('Image coordinates require a capture ID and, if resized, both positive image dimensions.');
   }
   const capture = captureId ? latestCapture : null;
-  const freshError = () => new Error('The screenshot or viewport is stale. Take a fresh screenshot of the pinned tab before sending pointer input.');
+  const freshError = (detail) => new Error(`The screenshot or viewport is stale. ${detail ? `${detail} ` : ''}No pointer input was sent. Take a fresh screenshot of the pinned tab before sending pointer input.`);
   const valid = () => capture && capture === latestCapture && capture.captureId === captureId && capture.tabId === tab.id &&
     capture.url === tab.url && capture.bindingRevision === binding.revision && capture.activationEpoch === (activationEpochs.get(tab.windowId) ?? 0);
   if (captureId && !valid()) throw freshError();
@@ -980,18 +1040,44 @@ async function coordinates(target, args, action) {
   const point = { x: x * width / fromWidth + (state[7] ?? 0), y: y * height / fromHeight + (state[8] ?? 0) };
   let initialHit;
   const validate = async ({ attached = false, justAttached = false } = {}) => {
-    const live = await action.guard(true);
-    if (live.status === 'loading' || live.url !== tab.url) throw freshError();
-    const current = await getViewport(tab.id, before.documentId).catch(() => { throw freshError(); });
-    if (capture && (!valid() || !sameState(capture.state, state))) throw freshError();
-    const changed = () => justAttached ? new Error('The viewport or target changed when Chrome attached the debugger. No pointer input was sent. Start AI mouse in the panel, wait for Chrome’s notice, then take a fresh screenshot.') : freshError();
-    if (!sameState(state, current.state) || !sameStamp(await captureStamp(tab.id), stamp)) throw changed();
-    const hit = (await inject(tab.id, pageCoordinateHit, point, before)).result;
-    if (attached && (!hit || !sameState(initialHit, hit))) throw changed();
-    if (!hit) throw new Error('The pointer point is not on the web page or is over the DSH Stop control.');
-    if (!attached) initialHit = hit;
+    const changed = (detail) => justAttached ? new Error(`The viewport or target changed when Chrome attached the debugger. ${detail} No pointer input was sent. Start AI mouse in the panel, wait for Chrome’s notice, then take a fresh screenshot.`) : freshError(detail);
+    const checkPoint = async (expected) => {
+      const live = await action.guard(true);
+      if (live.status === 'loading' || live.url !== tab.url) throw freshError('The page is navigating.');
+      if (capture && (!valid() || !sameState(capture.state, state))) throw freshError();
+      const currentStamp = await captureStamp(tab.id);
+      const current = await getViewport(tab.id, before.documentId).catch(() => { throw changed('The target document is no longer available.'); });
+      if (!sameState(state, current.state)) throw changed('The viewport size, scroll position or zoom changed.');
+      if (!sameStampGeometry(expected, currentStamp)) throw changed('The page structure, an iframe, or a scroll position changed.');
+      const hit = (await inject(tab.id, pageCoordinateHit, point, before)).result;
+      if (attached && (!hit || !sameState(initialHit, hit))) throw changed('The element at the point changed.');
+      if (!hit) throw new Error('The pointer point is not on the web page or is over the DSH Stop control. No pointer input was sent.');
+      if (!attached) initialHit = hit;
+      action.check();
+      if (capture && !valid()) throw freshError();
+      return currentStamp;
+    };
+    const currentStamp = await checkPoint(stamp);
+    if (sameStamp(stamp, currentStamp)) return;
+    if (!capture) throw changed('Page text changed while preparing this live point.');
+    // Check only once, on the last pass before input. Never use the recheck PNG
+    // as a new capture ID, nor weaken the navigation, hit, or scroll guards.
+    if (!attached) return;
+    let matches;
+    try {
+      const { result: painted } = await inject(tab.id, pageWaitForPaint, undefined, before);
+      if (!painted) throw new Error('The page did not render in time.');
+      await verifyActiveCaptureTab(tab, capture.activationEpoch);
+      action.check();
+      const png = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+      matches = await samePointPixels(capture, png, point);
+    } catch {
+      action.check();
+      throw freshError('Page text changed and Chrome could not recheck the target area.');
+    }
     action.check();
-    if (capture && !valid()) throw freshError();
+    if (!matches) throw freshError('The image around the target point changed.');
+    if (!sameStamp(currentStamp, await checkPoint(currentStamp))) throw freshError('Page text kept changing during the visual recheck.');
   };
   await validate();
   return { point, validate, before };

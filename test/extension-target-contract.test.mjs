@@ -102,7 +102,7 @@ function mockWorker() {
         if (target.documentIds && target.documentIds[0] !== documentId) throw new Error('Document gone');
         const url = entries.get(target.tabId)?.url;
         const result = { pageViewport: [...viewport], pageRead: { url, text: 'Current fixture' },
-          pageCaptureState: captureSerial, pageFrameInfo: [], pageCoordinateHit: [...hitBox],
+          pageCaptureState: { layout: 0, scroll: captureSerial, resize: 0, text: 0 }, pageFrameInfo: [], pageCoordinateHit: [...hitBox],
           pageSnapshot: { elements: [], url }, pageClick: { found: true, target: 'mock element', url, point: { x: 10, y: 20 } },
           pageScroll: { found: true, moved: true, url }, pageEvidence: { match: false } }[func.name];
         return [{ documentId, result }];
