@@ -40,6 +40,8 @@ function mockWorker() {
   let onCapture = () => {};
   let onGet = () => {};
   let documentId = 'document-a';
+  const localStore = {};
+  const alarmsStore = new Map();
   const chrome = {
     tabs: {
       onActivated: event(), onRemoved: event(), onDetached: event(), onUpdated: event(), onReplaced: event(), onZoomChange: event(),
@@ -110,7 +112,10 @@ function mockWorker() {
     },
     storage: {
       session: { get: async (key) => ({ [key]: session[key] }), set: async (value) => Object.assign(session, value) },
-      local: { get: async () => ({}) },
+      local: {
+        get: async (key) => Array.isArray(key) ? Object.fromEntries(key.map((k) => [k, localStore[k]])) : { [key]: localStore[key] },
+        set: async (value) => Object.assign(localStore, value),
+      },
     },
     runtime: {
       id: 'extension-id', onInstalled: event(), onStartup: event(), onMessage: event(),
@@ -125,9 +130,14 @@ function mockWorker() {
       },
       async open(options) { sidePanels.opens.push({ ...options }); },
     },
-    alarms: { onAlarm: event() },
+    alarms: {
+      onAlarm: event(),
+      create: (name, info) => alarmsStore.set(name, { name, ...info }),
+      getAll: async () => [...alarmsStore.values()],
+      clear: async (name) => alarmsStore.delete(name),
+    },
   };
-  const code = `${activity}\n${worker}\n;globalThis.commands = { executeCommand, setTarget, pageClick, pageSnapshot };`;
+  const code = `${activity}\n${worker}\n;globalThis.commands = { executeCommand, setTarget, pageClick, pageSnapshot, pageEval, pageType, pageScroll, cdpEvalInTab, syncTaskAlarms, resolveTaskTab };`;
   const globals = {
     chrome, crypto: webcrypto, atob, URL, AbortController,
     setTimeout: (callback, ms) => setTimeout(callback, ms === 600 ? 0 : ms), clearTimeout,
@@ -146,7 +156,7 @@ function mockWorker() {
     });
   }
   return {
-    ...globals.commands, globals, chrome, called, entries, groups, sidePanels, viewport, activate, runtime,
+    ...globals.commands, globals, chrome, called, entries, localStore, alarmsStore, groups, sidePanels, viewport, activate, runtime,
     setCaptureHook: (fn) => { onCapture = fn; },
     setGetHook: (fn) => { onGet = fn; },
     setDocument: (id) => { documentId = id; },
@@ -164,22 +174,58 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
   function element(tag = 'div') {
     const attributes = {};
     const events = new Map();
-    return {
-      tag, value: '', title: '', children: [], disabled: false, hidden: false, checked: false,
+    const node = {
+      tag, value: '', title: '', children: [], parentNode: null, disabled: false, hidden: false, checked: false, open: false,
       textContent: '', attributes,
       focus() { activeElement = this; },
       setAttribute(name, value) { attributes[name] = value; },
       addEventListener(name, listener) { events.set(name, listener); },
       trigger(name, payload) { return events.get(name)?.(payload); },
-      append(...children) { this.children.push(...children); },
-      replaceChildren(...children) { this.children = children; },
+      append(...children) {
+        for (const child of children) {
+          if (child && typeof child === 'object') child.parentNode = this;
+          this.children.push(child);
+        }
+      },
+      replaceChildren(...children) {
+        for (const prev of this.children) if (prev && typeof prev === 'object') prev.parentNode = null;
+        this.children = [];
+        this.append(...children);
+      },
+      ...(rich && {
+        insertBefore(child, ref) {
+          if (child && typeof child === 'object') child.parentNode = this;
+          const idx = this.children.indexOf(ref);
+          if (idx === -1) this.children.push(child);
+          else this.children.splice(idx, 0, child);
+          return child;
+        },
+        remove() {
+          const parent = this.parentNode;
+          if (!parent) return;
+          const idx = parent.children.indexOf(this);
+          if (idx !== -1) parent.children.splice(idx, 1);
+          this.parentNode = null;
+        },
+        replaceWith(next) {
+          const parent = this.parentNode;
+          if (!parent) return;
+          const idx = parent.children.indexOf(this);
+          if (idx === -1) return;
+          if (next && typeof next === 'object') next.parentNode = parent;
+          parent.children[idx] = next;
+          this.parentNode = null;
+        },
+      }),
     };
+    return node;
   }
   const requests = [];
   let state = { ok: true, connected: true, extension: { protocol: 2 }, chatEpoch: 'host-a', chatSeq: 9 };
   let stateError = '';
   let sessionBusy = false;
   let rows = [];
+  let historyRows = [];
   let live = [];
   let liveSeq = 0;
   const modelCatalog = [
@@ -253,6 +299,8 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
           result = askError ? { ok: false, error: askError } : { ok: true, requestId: body.requestId, screenshot: body.screenshot };
           break;
         case 'chat': result = { ok: true, rows, chatEpoch: state.chatEpoch, live, liveSeq }; break;
+        case 'history': result = { ok: true, rows: historyRows, chatEpoch: state.chatEpoch, chatSeq: state.chatSeq }; break;
+        case 'tasks': result = { ok: true, tasks: [] }; break;
         default: assert.fail(`Unexpected route ${route}`);
       }
       return { ok: true, json: async () => result };
@@ -274,12 +322,31 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
     setStateError: (value) => { stateError = value; },
     setSessionBusy: (value) => { sessionBusy = value; },
     setRows: (value) => { rows = value; },
+    setHistoryRows: (value) => { historyRows = value; },
     setLive: (value, seq) => { live = value; liveSeq = seq ?? (liveSeq + 1); },
     setAskError: (value) => { askError = value; },
     setCancelAccepted: (value) => { cancelAccepted = value; },
     restart: () => { state = { ...state, chatEpoch: 'host-b', chatSeq: 20 }; },
   };
 }
+
+test('pointer appears automatically only on the pinned document and survives reload without debugger', async () => {
+  const { setTarget, setDocument, called, chrome, activate } = mockWorker();
+  assert.doesNotMatch(html, /mouseModeToggle|mouseModeTime|class="mouse-mode"/);
+  await setTarget(11);
+  assert.ok(called.scripts.some(({target, args}) => target.tabId === 11 && args?.[0]?.pinnedCursor === 'show'));
+  called.scripts.length = 0;
+  activate(12);
+  chrome.webNavigation.onCommitted.emit({ tabId: 12, frameId: 0, documentId: 'document-a' });
+  setDocument('document-b');
+  chrome.webNavigation.onCommitted.emit({ tabId: 11, frameId: 0, documentId: 'document-b' });
+  await new Promise(setImmediate);
+  assert.deepEqual(called.scripts.filter(({args}) => args?.[0]?.pinnedCursor === 'show').map(({target}) => [target.tabId, target.documentIds?.[0]]), [[11, 'document-b']]);
+  await setTarget(12);
+  assert.ok(called.scripts.some(({target,args}) => target.tabId === 11 && args?.[0]?.clearCursor));
+  assert.ok(called.scripts.some(({target,args}) => target.tabId === 12 && args?.[0]?.pinnedCursor === 'show'));
+  assert.deepEqual(called.debugger, []);
+});
 
 // These tests exercise the worker against a fake browser, not Chrome or DSH.
 test('extension display name is exactly DSH in Chrome', () => {
@@ -505,7 +572,29 @@ test('coordinate clicks surface debugger attach refusals and detach cleanup warn
   assert.match(clicked.cleanupWarning, /detachment could not be confirmed/);
 });
 
-test('AI mouse is panel-controlled, reuses a single debugger, and detaches on tab switch', async () => {
+test('AI mouse starts with a panel pin, resumes on return, and respects Chrome Cancel', async () => {
+  const { runtime, called, activate, chrome } = mockWorker();
+  assert.equal((await runtime({ type: 'target-set', tabId: 11 })).ok, true);
+  const state = async () => (await runtime({ type: 'mouse-mode-status' })).mouseMode;
+  assert.equal((await state()).active, true);
+  assert.equal((await state()).expiresAt, undefined);
+  activate(12);
+  await new Promise(setImmediate);
+  assert.equal((await state()).active, false);
+  activate(11);
+  await new Promise(setImmediate);
+  assert.equal((await state()).active, true);
+  chrome.debugger.onDetach.emit({ tabId: 11 }, 'canceled_by_user');
+  activate(12);
+  activate(11);
+  await new Promise(setImmediate);
+  assert.equal((await state()).active, false);
+  assert.deepEqual(called.debugger.map(({op}) => op), ['attach', 'detach', 'attach']);
+  assert.equal((await runtime({ type: 'target-set', tabId: 11 })).ok, true);
+  assert.equal((await state()).active, true);
+});
+
+test('AI mouse reuses a single debugger and detaches on tab switch', async () => {
   const { executeCommand, setTarget, setDebugHook, called, activate, runtime, viewport } = mockWorker();
   await setTarget(11);
   const old = await executeCommand('screenshot', {});
@@ -528,7 +617,7 @@ test('AI mouse is panel-controlled, reuses a single debugger, and detaches on ta
     await new Promise(setImmediate);
     assert.equal((await runtime({ type: 'mouse-mode-status' })).mouseMode.active, false);
     assert.equal(called.debugger.at(-1).op, 'detach');
-    assert.ok(called.scripts.some(({name,args}) => name === 'pageActivity' && args?.[0]?.clearCursor));
+    assert.ok(called.scripts.some(({name,args}) => name === 'pageActivity' && args?.[0]?.pinnedCursor === 'show'));
     await assert.rejects(executeCommand('move', { x: 10, y: 20, coordinateSpace: 'css' }), /must stay active/);
   } finally {
     await runtime({ type: 'mouse-mode-stop', tabId: 11 });
@@ -540,6 +629,7 @@ test('capture is discarded after target activation churn, navigation, or repin',
   await setTarget(11);
   setCaptureHook(() => { activate(12); activate(11); });
   await assert.rejects(executeCommand('screenshot', {}), /must stay active/);
+  await new Promise(setImmediate); // Allow the automatic lease to settle on the active pin.
   setCaptureHook(() => { setDocument('document-b'); });
   await assert.rejects(executeCommand('screenshot', {}), /changed during capture/);
   setCaptureHook(() => { viewport[3] += 5; });
@@ -548,29 +638,22 @@ test('capture is discarded after target activation churn, navigation, or repin',
   await assert.rejects(executeCommand('screenshot', {}), /pinned target changed/);
 });
 
-test('side panel uses the existing session model endpoint and sends only target + vision intent', async () => {
+test('side panel removes manual screenshot toggle and requests automatic screenshots on active vision turns', async () => {
+  assert.doesNotMatch(html, /id="screenshot"|Attach screenshot|id="activateInline"/);
   const { elements, requests, run, setRows } = mockPanel();
   await run('refreshBridge()');
   await new Promise(setImmediate);
   run('selectSession("session-a"); renderCatalog();');
   await new Promise(setImmediate);
-  assert.equal(elements.get('screenshot').checked, false);
-  assert.equal(elements.get('screenshot').disabled, false);
   run('target.tab.active = false; els.input.value = "Read the selected page"; updateComposer();');
   assert.equal(elements.get('send').disabled, false);
-  const screenshot = elements.get('screenshot');
-  screenshot.checked = true;
-  screenshot.trigger('change');
-  assert.equal(elements.get('send').disabled, true);
-  assert.match(elements.get('composerHint').textContent, /Activate the target tab/);
   run('target.tab.active = true; updateComposer();');
   await run('send()');
   const request = requests.find((entry) => entry.route === 'ask');
   assert.match(request.body.requestId, /^[0-9a-f-]{36}$/);
-  assert.deepEqual(request.body, { text: 'Read the selected page', sessionId: 'session-a', targetTabId: 11, screenshot: true, requestId: request.body.requestId });
+  assert.deepEqual(request.body, { text: 'Read the selected page', sessionId: 'session-a', targetTabId: 11, screenshot: 'auto', requestId: request.body.requestId });
   assert.equal(request.headers['x-dsh-token'], 'fixture-token');
   assert.equal(elements.get('send').disabled, true);
-  assert.equal(screenshot.checked, false, 'attachment opts in for one accepted message');
   setRows([{ kind: 'assistant', seq: 10, requestId: request.body.requestId, text: 'The visible title is Selected.' },
     { kind: 'done', seq: 11, requestId: request.body.requestId }]);
   await new Promise(setImmediate);
@@ -579,9 +662,7 @@ test('side panel uses the existing session model endpoint and sends only target 
   assert.equal(run('activeChat().pending'), null);
   await run(`changeModel(modelKey({ provider: 'existing', model: 'text' }));`);
   assert.deepEqual(requests.find((entry) => entry.route === 'model').body, { sessionId: 'session-a', provider: 'existing', model: 'text' });
-  assert.equal(elements.get('screenshot').disabled, true);
-  assert.equal(elements.get('screenshot').checked, false);
-  run('target.tab.active = false; els.input.value = "Read the text"; updateComposer();');
+  run('target.tab.active = true; els.input.value = "Read the text"; updateComposer();');
   assert.equal(elements.get('send').disabled, false);
   await run('send()');
   assert.equal(requests.filter((entry) => entry.route === 'ask').at(-1).body.screenshot, false);
@@ -776,13 +857,6 @@ test('switching Chrome tabs keeps the pinned target visible and tolerates a dela
   assert.equal(elements.get('activate').hidden, false);
   assert.equal(elements.get('send').disabled, false);
 
-  // Screenshot still requires activating the pinned tab explicitly.
-  const screenshot = elements.get('screenshot');
-  screenshot.checked = true;
-  screenshot.trigger('change');
-  assert.equal(elements.get('activateInline').hidden, false);
-  assert.equal(elements.get('send').disabled, true);
-
   // A transient worker failure retains identity on screen while blocking Send until confirmed.
   run('failList = true;');
   await run('refreshTarget()');
@@ -791,21 +865,14 @@ test('switching Chrome tabs keeps the pinned target visible and tolerates a dela
   assert.equal(elements.get('summaryTargetState').textContent, 'Checking target…');
   assert.doesNotMatch(elements.get('summaryTabDot').className, /\bready\b/);
   assert.match(elements.get('targetStatus').textContent, /Couldn’t confirm/);
-  assert.equal(elements.get('screenshot').checked, true);
-  assert.equal(elements.get('screenshot').disabled, true);
   assert.equal(elements.get('activate').hidden, true);
-  assert.equal(elements.get('activateInline').hidden, true);
   assert.equal(elements.get('send').disabled, true);
 
-  // Recovery restores readiness without losing the target or screenshot intent.
+  // Recovery restores readiness without losing the target.
   run('failList = false;');
   await run('refreshTarget()');
   assert.equal(elements.get('summaryTargetState').textContent, 'Pinned · Background');
   assert.match(elements.get('summaryTabDot').className, /\bready\b/);
-  assert.equal(elements.get('screenshot').checked, true);
-  assert.equal(elements.get('screenshot').disabled, false);
-  screenshot.checked = false;
-  screenshot.trigger('change');
   assert.equal(elements.get('send').disabled, false);
 
   // An explicit retarget keeps the newly confirmed tab even if the follow-up list refresh fails.
@@ -820,7 +887,7 @@ test('switching Chrome tabs keeps the pinned target visible and tolerates a dela
   assert.match(elements.get('target').children.find((item) => item.value === '13').textContent, /^Fresh tab \[13\]$/);
 });
 
-test('changing the pinned tab reports failures and requires fresh image opt-in after success', async () => {
+test('changing the pinned tab reports failures and updates selection after success', async () => {
   const { run, elements } = mockPanel();
   await run('refreshBridge()');
   await new Promise(setImmediate);
@@ -837,21 +904,12 @@ test('changing the pinned tab reports failures and requires fresh image opt-in a
       return { ok: true, targetTabId: selectedTab, targetState: 'ready', tab: tabs.find(tab => tab.id === selectedTab), tabs };
     } };
   `);
-  const screenshot = elements.get('screenshot');
-  screenshot.checked = true;
-  screenshot.trigger('change');
   await run('updateTarget("target-set", 12)');
   assert.match(elements.get('targetStatus').textContent, /Pin refused/);
   assert.equal(elements.get('target').value, '11');
-  assert.equal(screenshot.checked, true);
   run('rejectPin = false;');
   await run('updateTarget("target-set", 12)');
   assert.equal(elements.get('target').value, '12');
-  assert.equal(screenshot.checked, false);
-  screenshot.checked = true;
-  screenshot.trigger('change');
-  run('selectSession("session-b");');
-  assert.equal(screenshot.checked, false);
 });
 
 test('explicit new-session action selects exactly the newly returned DSH conversation', async () => {
@@ -984,6 +1042,7 @@ test('unchanged refreshes keep dropdown options and effort buttons mounted', asy
 test('expired commands never reach dispatch, including expiry during awaited target lookup', async () => {
   const { executeCommand, setTarget, called, setGetHook } = mockWorker();
   await setTarget(11);
+  called.scripts.length = 0; // Ignore the passive overlay installed by the pin.
   await assert.rejects(executeCommand('navigate', { tabId: 11, url: 'https://other.test/' }, Date.now() - 1), /expired/);
   const deadlineAt = Date.now() + 100;
   setGetHook(() => new Promise((resolve) => setTimeout(resolve, 120)));
@@ -1201,4 +1260,238 @@ test('mixed Arabic and English keep semantic blocks, isolated code, and original
   assert.equal(content(user), raw);
   assert.equal(user.children[0].attributes.dir, 'auto');
   assert.ok(!walk(user).some((node) => node.tag === 'img'));
+});
+
+test('pageEval executes scripts, traverses open Shadow DOM, and tracks background monitors', async () => {
+  const { globals, pageEval } = mockWorker();
+  const shadowBtn = { tagName: 'SPAN', id: 'shadowRatio', textContent: '1/2' };
+  const shadowRoot = { querySelectorAll: (sel) => sel === '#shadowRatio' ? [shadowBtn] : [] };
+  const hostEl = { shadowRoot };
+  Object.assign(globals, {
+    NodeFilter: { SHOW_ELEMENT: 1 },
+    document: {
+      body: { innerText: 'Main page' },
+      querySelectorAll: () => [],
+      createTreeWalker: (root) => {
+        const items = root === globals.document ? [hostEl] : [];
+        let i = 0;
+        return { nextNode: () => items[i++] ?? null };
+      },
+    },
+    location: { href: 'http://127.0.0.1/lessons' },
+  });
+
+  const evalRes = await pageEval({ code: '({ ratio: dshQuery("#shadowRatio")?.textContent, sum: 2 + 2 })' });
+  assert.deepEqual(plain(evalRes.value), { ratio: '1/2', sum: 4 });
+
+  const started = await pageEval({ mode: 'start_monitor', monitorId: 'm1', taskId: 'task_1', code: 'await new Promise(r => setTimeout(r, 15)); return { done: true };', timeoutMs: 2000 });
+  assert.equal(started.monitorStatus, 'running');
+  await new Promise((r) => setTimeout(r, 40));
+  const polled = await pageEval({ mode: 'poll_monitor', monitorId: 'm1', code: '' });
+  assert.equal(polled.monitorStatus, 'completed');
+  assert.deepEqual(plain(polled.value), { done: true });
+  const stopped = await pageEval({ mode: 'stop_monitor', monitorId: 'm1', code: '' });
+  assert.equal(stopped.monitorStatus, 'stopped');
+  const missing = await pageEval({ mode: 'poll_monitor', monitorId: 'm1', code: '' });
+  assert.equal(missing.monitorStatus, 'missing');
+});
+
+test('background task checks work on inactive tabs, recover tabs by URL after restart, and sync Chrome alarms', async () => {
+  const { entries, alarmsStore, localStore, executeCommand, setTarget, syncTaskAlarms, resolveTaskTab } = mockWorker();
+  await setTarget(11);
+  // Switch active tab away from pinned tab 11 -> tab 12 is active now!
+  entries.get(11).active = false;
+  entries.get(12).active = true;
+
+  // Foreground click still requires active tab, while allowBackground: true works without stealing focus!
+  await assert.rejects(executeCommand('click', { selector: 'button' }), /must stay active/);
+  const bgClick = await executeCommand('click', { selector: 'button', allowBackground: true });
+  assert.equal(bgClick.dispatched, true);
+  assert.equal(entries.get(12).active, true, 'background action never steals focus from the active tab');
+
+  // After Chrome restart, old tabId 999 is gone -> resolveTaskTab matches restored tab 11 by URL!
+  const matched = await resolveTaskTab({ tabId: 999, pageUrl: 'https://example.test/', pageOrigin: 'https://example.test' });
+  assert.equal(matched?.id, 11);
+  const missing = await resolveTaskTab({ tabId: 999, pageUrl: 'https://missing.test/', pageOrigin: 'https://missing.test' });
+  assert.equal(missing, null);
+
+  // Sync alarms creates task alarm when waiting, and clears it immediately when paused!
+  await syncTaskAlarms([{ id: 'task_abc', status: 'waiting', generation: 2, nextCheckAt: Date.now() + 5000, tabId: 11 }]);
+  assert.ok(alarmsStore.has('dsh-task:task_abc:2'));
+  assert.equal(localStore.browserTasks.length, 1);
+  await syncTaskAlarms([{ id: 'task_abc', status: 'paused', generation: 3, nextCheckAt: null, tabId: 11 }]);
+  assert.ok(!alarmsStore.has('dsh-task:task_abc:2'));
+});
+
+test('side panel task card displays step, waitingFor, lastVerified, and Pause/Resume actions', () => {
+  const { run, elements } = mockPanel();
+  run(`sessionId = "session-a"; bridgeReady = true; sessionTasks = [{
+    id: "task_1", sessionId: "session-a", status: "waiting", step: "Lesson 1 video",
+    waitingFor: "بانتظار حفظ التقدّم", lastVerified: "Video ended at 2.2s/2.2s",
+    nextCheckAt: Date.now() + 4000, generation: 2
+  }]; renderTaskCard();`);
+  assert.equal(elements.get('taskCard').hidden, false);
+  assert.equal(elements.get('taskStep').textContent, 'Lesson 1 video');
+  assert.equal(elements.get('taskWaitingFor').textContent, 'بانتظار حفظ التقدّم');
+  assert.equal(elements.get('taskLastVerified').textContent, 'Video ended at 2.2s/2.2s');
+  assert.equal(elements.get('taskPause').hidden, false);
+  assert.equal(elements.get('taskResume').hidden, true);
+
+  run(`sessionTasks[0].status = "paused"; sessionTasks[0].nextCheckAt = null; renderTaskCard();`);
+  assert.equal(elements.get('taskPause').hidden, true);
+  assert.equal(elements.get('taskResume').hidden, false);
+
+  run(`sessionTasks[0].status = "completed"; sessionTasks[0].updatedAt = 12345; renderTaskCard();`);
+  assert.equal(elements.get('taskDismiss').hidden, false);
+  elements.get('taskDismiss').trigger('click');
+  assert.equal(elements.get('taskCard').hidden, true, 'completed task card can be dismissed');
+});
+
+test('cdpEvalInTab evaluates expressions, statement bodies, trailing comments, and Shadow DOM dshDeepText', async () => {
+  const { chrome, cdpEvalInTab } = mockWorker();
+  const calls = [];
+  chrome.debugger.sendCommand = async (_target, method, params) => {
+    assert.equal(method, 'Runtime.evaluate');
+    calls.push(params.expression);
+    try {
+      // Execute the generated expression in a real VM sandbox to prove syntax & Shadow DOM behavior!
+      const shadowRoot = { textContent: 'Shadow inner text', querySelectorAll: () => [] };
+      const host = { shadowRoot };
+      const sandbox = {
+        NodeFilter: { SHOW_ELEMENT: 1 },
+        document: {
+          title: 'CSP Page',
+          body: { innerText: 'Light text' },
+          querySelectorAll: () => [],
+          createTreeWalker: (root) => {
+            const items = root === sandbox.document.body || root === sandbox.document ? [host] : [];
+            let i = 0;
+            return { nextNode: () => items[i++] ?? null };
+          },
+        },
+      };
+      const value = await vm.runInNewContext(params.expression, sandbox);
+      return { result: { value } };
+    } catch (error) {
+      return { exceptionDetails: { exception: { className: error.name, description: `${error.name}: ${error.message}` } } };
+    }
+  };
+
+  // Expression with trailing single-line comment
+  const exprRes = await cdpEvalInTab(11, 'document.title // trailing comment');
+  assert.deepEqual(plain(exprRes), { value: 'CSP Page' });
+
+  // Statement body with trailing comment (expression attempt fails with SyntaxError, falls back cleanly)
+  const stmtRes = await cdpEvalInTab(11, 'const text = dshDeepText(); return text; // done');
+  assert.deepEqual(plain(stmtRes), { value: 'Light text\nShadow inner text' });
+  assert.ok(calls.length >= 3, 'statement body fell back after expression SyntaxError');
+});
+
+test('browser_type searches accessible iframes and pageScroll traverses open Shadow DOM', async () => {
+  const { chrome, setTarget, executeCommand, globals, pageScroll } = mockWorker();
+  await setTarget(11);
+  chrome.webNavigation.getAllFrames = async () => [
+    { frameId: 0, documentId: 'doc-main' },
+    { frameId: 7, documentId: 'doc-iframe' },
+  ];
+  const typedFrames = [];
+  chrome.scripting.executeScript = async ({ target, func, args }) => {
+    const frameId = target.documentIds?.[0] === 'doc-iframe' ? 7 : (target.frameIds?.[0] ?? 0);
+    const docId = frameId === 7 ? 'doc-iframe' : 'doc-main';
+    if (func.name === 'pageType') {
+      if (args[0].phase === 'locate') {
+        return [{ documentId: docId, result: { found: frameId === 7 } }];
+      }
+      typedFrames.push(frameId);
+      return [{ documentId: docId, result: { found: true, target: 'Iframe input' } }];
+    }
+    if (func.name === 'pageRead') return [{ documentId: 'doc-main', result: { url: 'https://example.test/', title: 'Selected', text: 'Done' } }];
+    return [{ documentId: docId, result: undefined }];
+  };
+
+  const res = await executeCommand('type', { ref: 'r9-iframe', text: 'hello' });
+  assert.deepEqual(typedFrames, [7], 'browser_type dispatches into the matched iframe');
+  assert.equal(res.target, 'Iframe input');
+
+  // Verify pageScroll finds a scroll container inside open Shadow DOM
+  let scrollTop = 0;
+  const scrollBox = {
+    isConnected: true,
+    clientWidth: 300,
+    clientHeight: 200,
+    get scrollLeft() { return 0; },
+    get scrollTop() { return scrollTop; },
+    scrollBy({ top }) { scrollTop += top; },
+    getBoundingClientRect: () => ({ left: 10, top: 20, right: 310, bottom: 220 }),
+  };
+  const shadowRoot = { querySelector: (sel) => sel === '#shadow-scroller' ? scrollBox : null };
+  const hostEl = { shadowRoot };
+  Object.assign(globals, {
+    innerWidth: 800,
+    innerHeight: 600,
+    location: { href: 'https://example.test/' },
+    NodeFilter: { SHOW_ELEMENT: 1 },
+    document: {
+      querySelector: () => null,
+      createTreeWalker: (root) => {
+        const list = root === globals.document ? [hostEl] : [];
+        let i = 0;
+        return { nextNode: () => list[i++] ?? null };
+      },
+    },
+  });
+  const scrolled = pageScroll({ direction: 'down', amount: 120, selector: '#shadow-scroller' });
+  assert.equal(scrolled.found, true);
+  assert.equal(scrolled.moved, true);
+  assert.equal(scrolled.after.y, 120);
+  assert.deepEqual(plain(scrolled.point), { x: 160, y: 120 });
+});
+
+test('surgical live updates keep committed nodes and open Thinking intact, render h4 & streaming code copy, and hydrate history', async () => {
+  const { elements, run, setLive, setHistoryRows } = mockPanel({ rich: true });
+  setHistoryRows([
+    { kind: 'user', text: 'Previous question', at: 1000 },
+    { kind: 'assistant', text: 'Previous answer', at: 2000 },
+  ]);
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run('selectSession("session-a")');
+  await new Promise(setImmediate);
+
+  const log = elements.get('log');
+  assert.equal(log.children.length, 3, 'empty + 2 hydrated history messages');
+  const committedUserNode = log.children[1];
+  const committedAssistantNode = log.children[2];
+
+  // Enable thinking and stream a live thinking + assistant chunk with unclosed code fence and h4
+  run('setShowThinking(true)');
+  const committedAfterToggle = log.children[2];
+  setLive([
+    { id: 'live-t', kind: 'thinking', text: 'Step 1...' },
+    { id: 'live-a', kind: 'assistant', text: '#### Details\n```js\nconst a = 1;' },
+  ], 1);
+  await run('pollChat()');
+
+  const liveThinkingNode = log.children.find((node) => node.tag === 'details');
+  assert.ok(liveThinkingNode, 'live thinking details mounted');
+  liveThinkingNode.open = true; // User opens the Thinking block while streaming!
+
+  // Second streaming chunk arrives -> surgical patch preserves committed nodes AND open Thinking!
+  setLive([
+    { id: 'live-t', kind: 'thinking', text: 'Step 1... Step 2!' },
+    { id: 'live-a', kind: 'assistant', text: '#### Details\n```js\nconst a = 1;\nconst b = 2;\n```' },
+  ], 2);
+  await run('pollChat()');
+
+  assert.equal(log.children[2], committedAfterToggle, 'committed message DOM node is untouched during live streaming');
+  const updatedThinking = log.children.find((node) => node.tag === 'details');
+  assert.equal(updatedThinking.open, true, 'open Thinking <details> stays open across streaming updates');
+  const liveMsg = log.children.at(-1);
+  assert.equal(liveMsg.children[0].tag, 'h4');
+  const pre = liveMsg.children[1];
+  assert.equal(pre.tag, 'pre');
+  assert.equal(pre.children[0].tag, 'code');
+  assert.ok(pre.children.some((c) => c.className === 'code-lang' && c.textContent === 'js'));
+  assert.ok(pre.children.some((c) => c.className === 'code-copy'));
+  assert.ok(committedUserNode && committedAssistantNode);
 });

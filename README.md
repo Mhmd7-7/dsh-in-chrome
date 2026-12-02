@@ -67,8 +67,8 @@ Replies are mirrored as they are written: DSH's `assistant/chunk` events reach t
 
 1. **Send time.** [index.js](<index.js>) reads the pinned tab over the bridge (`read`, the same tab binding the tools use) immediately before admission, so the injected block and every later tool call resolve to one tab. A snapshot posted by an older panel is accepted only as a fallback.
 2. **Host side.** The Host clamps that text to 4,000 characters, escapes it, and stores it on the turn — never in the transcript.
-3. **Prompt time.** Two `systemPrompt` sections are registered for panel turns: the [capability guidance](<index.js>) (order 110) and the page block (order 111). DSH assembles both when the turn starts, so the model sees the page before it interprets the request.
-4. **Tool time.** `browser_*` commands travel back through the bridge to the worker, which acts on the selected tab and returns the resulting page in the same round trip.
+3. **Prompt time.** Once DSH claims the panel's exact request ID, the [Host bundle](<index.js>) puts only the bundle's admitted tools in the model request. It uses the panel guidance and page block instead of the general system prompt and starts a new tool declaration series, so adapters cannot restore the old tool schemas. Ordinary turns, including turns opened from DSH in the same conversation, use their original preset. This does not erase conversation history or prior tool results.
+4. **Tool time.** `browser_*` commands travel back through the bridge to the worker, which acts on the selected tab and returns the resulting page in the same round trip. The browser-only request hooks target DSH `0.2.2-rc.5`; restart the Host after updating the linked bundle. No extension reload is needed for this Host-only change.
 
 ### The page context block
 
@@ -105,6 +105,10 @@ clair de lune (orchestra)  98,201 views
 | `browser_screenshot` | Fresh viewport PNG plus a capture ID; needs a model with image input. |
 | `browser_tabs` | List tab titles, URLs and IDs. It does not open, close, or activate tabs. |
 | `browser_navigate` | Load an absolute HTTP(S) URL in the selected tab. |
+| `browser_eval` | Run JavaScript in the selected tab (main frame, a specific iframe, or all accessible frames) with open Shadow DOM helpers (`dshQuery`, `dshQueryAll`, `dshDeepText`) and optional background page monitors. |
+| `task_wait` | Persist a long-running browser task step and schedule asynchronous background checks so the model turn ends cleanly and wakes automatically when the page condition is met. |
+| `task_status` | Inspect persisted browser tasks, their current step, last verified state, pending check time, and recent event log. |
+| `task_complete` | Mark a long-running browser task as `completed`, `failed`, or `needs_user` and cancel pending scheduled checks. |
 | `browser_pairing` | Where the bridge and pairing file live. Never returns the token. |
 | `browser_prompt` | Queue a prompt into a GUI session. Refused inside a panel turn. |
 
@@ -115,11 +119,11 @@ clair de lune (orchestra)  98,201 views
 3. Prefer a DOM ref, selector, or exact text. Snapshots include controls in frames Chrome lets the extension inspect. If the target is visible in a frame the DOM cannot reach, take a fresh `browser_screenshot` with a vision model and click its point. For screenshot-relative CSS pixels, pass `x`, `y`, and `captureId`. For image pixels, add `coordinateSpace: "image"` and pass `imageWidth` and `imageHeight` if you measured on a resized image. For an independently known live CSS viewport point with no screenshot, pass `coordinateSpace: "css"` without a capture ID. Reacquire the point after navigation, scrolling, a resize, or zoom.
 4. A click can be delivered without producing the requested result. Pass `verify: {selector: "…"}` or `{text: "…"}` for newly opened content, or `verify: {playback: true}` for advancing playback or a newly visible Pause control. If the evidence is inaccessible or ambiguous, DSH reports **Click dispatched, outcome unverified.** Inspect the current state before retrying; for an inaccessible frame, use a fresh screenshot to look for visible evidence.
 
-### AI mouse mode
+### AI mouse
 
-In the DSH side panel, choose **AI mouse → Start** on the active pinned tab. This opens one debugger connection for up to 10 minutes, so Chrome’s debugging notice appears before you take a screenshot and the extension no longer attaches again for every move or click. **Stop**, closing or switching away from the tab, repinning, leaving HTTP(S), or Chrome's own **Cancel** ends the session. The AI pointer stays inside the page and does not move the operating-system mouse or catch clicks.
+The AI pointer appears automatically on the pinned HTTP(S) page where Chrome allows extension injection. It stays visible when idle, returns after navigation or reload, and moves to the new target when you repin. There is no AI mouse switch in the panel. The pointer does not move the operating-system mouse or catch clicks.
 
-Take a fresh screenshot after starting or stopping the mode, and again after `browser_move`: hovering can open menus or change what sits under the same point. Chrome's own notice is outside the viewport screenshot. `browser_status` reports the pinned tab's current viewport, scroll, zoom, and mouse-mode state. If the viewport changes while a one-shot input is attaching, the extension sends no input even if only the height changed.
+AI mouse automatically attaches Chrome’s debugger when the pinned tab is active and ready, with no ten-minute timeout. Switching away in the same window releases it; returning to the pin starts it again. Chrome may display its native debugging notice. If you cancel from that notice, the extension does not reattach on that pin until you explicitly pin the tab again. If Chrome blocks debugging, the pin and ordinary DOM tools remain usable. Take a fresh screenshot after `browser_move`: hovering can change what sits under the same point.
 
 The in-page **Stop** control cancels the current browser action and any remaining waits, scrolling, and verification within it. For a panel-owned action on the updated host, it also stops that turn. The side-panel **Stop** cancels the conversation. Neither undoes input already sent.
 
@@ -143,7 +147,7 @@ It reads the plugin's `lib/client.js` plus the DSH token sheet and rewrites the 
 | **Pairing was rejected** | The token belongs to an older run. Use the file the running Host wrote. |
 | *This model does not advertise image input* | Switch to a vision model, or leave **Attach screenshot** off — `browser_read` still works. |
 | *Snapshot ref is stale or missing* | The page changed after the snapshot. Take a fresh `browser_snapshot`. |
-| Old tools or extension version | Restart DSH to load Host changes and press **Reload** on the DSH in Chrome card at `chrome://extensions`. Chrome may ask you to re-enable the extension or accept its new `debugger` and `webNavigation` permissions. Reopen the panel and check `browser_status` for 0.6.1. Upgrading from 0.6.0 adds no new permissions. |
+| Old tools or extension version | Restart DSH to load Host changes and press **Reload** on the DSH in Chrome card at `chrome://extensions`. Chrome may ask you to re-enable the extension or accept its new `debugger` and `webNavigation` permissions. Reopen the panel and check `browser_status` for 0.7.0. Upgrading from 0.6.x adds no new permissions. |
 | Chrome refuses a coordinate click | Close DevTools or another debugger on that tab if one is attached. If Chrome or an administrator blocks debugging, DSH reports the refusal; it does not override the restriction. |
 | Port already in use | The Host walks `45917`–`45926` and rewrites the pairing file. |
 | Replies seem delayed | The panel relays committed replies, not token-by-token output, and retries its reads on its own. |

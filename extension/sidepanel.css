@@ -109,6 +109,18 @@ body {
   margin: 0;
 }
 
+*,
+html,
+body {
+  scrollbar-width: none;
+}
+
+*::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 body {
   display: flex;
   flex-direction: column;
@@ -395,6 +407,7 @@ button.warn-btn:hover:not(:disabled) {
   flex: 1 1 0;
   flex-direction: column;
   min-height: 6rem;
+  overflow: hidden;
 }
 
 .setup-drawers {
@@ -600,37 +613,6 @@ code {
 
 .summary-chevron { transition: transform 0.18s ease; }
 .context-summary[aria-expanded="true"] .summary-chevron { transform: rotate(180deg); }
-
-/* Keep the user’s Stop control available even when the setup drawer is closed. */
-.mouse-mode {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 2px 8px;
-  padding: 5px 1px 0;
-}
-
-.mouse-mode-heading {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 2px 6px;
-  color: var(--fg);
-  font-size: 12px;
-}
-
-.mouse-mode-heading strong { font-weight: 600; }
-.mouse-mode-status { color: var(--fg-soft); font-size: 11px; }
-.mouse-mode-status.active { color: var(--accent); font-weight: 600; }
-.mouse-mode .hint { grid-column: 1 / -1; overflow-wrap: anywhere; }
-.mouse-mode-warning.is-warning { color: var(--warn); }
-.mouse-mode .chip-btn { min-width: 52px; min-height: 28px; }
-.mouse-mode .chip-btn.is-stop {
-  color: var(--danger);
-  background: var(--danger-soft);
-  border-color: var(--danger);
-}
-.mouse-mode .chip-btn[aria-disabled="true"] { opacity: .58; cursor: wait; }
 
 .settings {
   display: grid;
@@ -841,26 +823,6 @@ code {
   outline-offset: -2px;
 }
 
-.log::-webkit-scrollbar {
-  width: 7px;
-}
-
-.log::-webkit-scrollbar-thumb {
-  background: var(--scroll);
-  border-radius: 999px;
-  border: 2px solid transparent;
-  background-clip: padding-box;
-}
-
-.log::-webkit-scrollbar-thumb:hover {
-  background: var(--scroll-hover);
-  background-clip: padding-box;
-}
-
-.log::-webkit-scrollbar-track {
-  background: transparent;
-}
-
 /* Empty state & quick prompts */
 .empty {
   margin: auto;
@@ -991,16 +953,22 @@ code {
 
 .msg.assistant h1,
 .msg.assistant h2,
-.msg.assistant h3 {
+.msg.assistant h3,
+.msg.assistant h4 {
   margin: 8px 0 4px;
   font-size: 14px;
   font-weight: 600;
   line-height: 1.35;
 }
 
+.msg.assistant h4 {
+  font-size: 13px;
+}
+
 .msg.assistant h1:first-child,
 .msg.assistant h2:first-child,
-.msg.assistant h3:first-child {
+.msg.assistant h3:first-child,
+.msg.assistant h4:first-child {
   margin-top: 0;
 }
 
@@ -1027,6 +995,7 @@ code {
 }
 
 .msg.assistant pre {
+  position: relative;
   margin: 6px 0;
   padding: 10px 12px;
   border-radius: var(--radius-md);
@@ -1037,10 +1006,52 @@ code {
   font: 12px/1.65 var(--font-mono);
 }
 
+.msg.assistant pre.has-code-tools {
+  padding-top: 28px;
+}
+
 .msg.assistant pre code {
+  display: block;
   background: transparent;
   border: 0;
   padding: 0;
+}
+
+.msg.assistant pre .code-lang {
+  position: absolute;
+  top: 5px;
+  left: 10px;
+  font: 600 10px/1.4 var(--font-mono);
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--muted);
+  user-select: none;
+  pointer-events: none;
+}
+
+.msg.assistant pre .code-copy {
+  position: absolute;
+  top: 4px;
+  right: 5px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+}
+
+.msg.assistant pre .code-copy:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--fg);
+  border-color: var(--line);
+}
+
+.msg.assistant pre .code-copy.copied {
+  color: var(--ok);
 }
 
 /* Code syntax — the plugin's shiki tokens, applied by the panel highlighter. */
@@ -1549,6 +1560,91 @@ button.stop-btn:hover:not(:disabled) {
   .log { padding: 8px; }
   .empty { padding-block: 10px; }
   .empty-icon { display: none; }
+}
+
+.task-card {
+  margin: 6px 10px 4px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.task-card-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.task-status-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.task-status-badge.is-waiting { background: var(--warn-soft); color: var(--warn); }
+.task-status-badge.is-paused { background: var(--surface-3); color: var(--fg-soft); }
+.task-status-badge.is-completed { background: var(--ok-soft); color: var(--ok); }
+.task-status-badge.is-failed { background: var(--danger-soft); color: var(--danger); }
+
+.task-step {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg);
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+}
+
+.task-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11.5px;
+  color: var(--fg-soft);
+}
+
+.task-meta-row {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.task-meta-label {
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+
+.task-meta-value {
+  color: var(--fg);
+  word-break: break-word;
+}
+
+.msg.task-event {
+  align-self: stretch;
+  max-width: 100%;
+  font-size: 11.5px;
+  color: var(--fg-soft);
+  background: var(--note-bg);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -1,0 +1,334 @@
+{
+  "units": "UTF-8 bytes of exact parsed wire sections; token estimate = ceil(serialized UTF-16 length / 4), fixed fake usage is not a token count",
+  "ordinary": {
+    "before": {
+      "phase": "ordinary",
+      "wireBytes": 52758,
+      "bytes": 52637,
+      "systemBytes": 6164,
+      "toolBytes": 42905,
+      "messageBytesByRole": {
+        "system": 6192,
+        "user": 3519
+      },
+      "nonSystemHistoryBytes": 3519,
+      "toolResultContentBytes": 0,
+      "pageContextTextBytes": 0,
+      "browserGuidanceTextBytes": 0,
+      "wireDensityEstimatedTokens": 13141,
+      "toolDensityEstimatedTokens": 10713,
+      "systemHasPage": false,
+      "systemHasGuide": false,
+      "systemHasMarker": false,
+      "generalSentinels": {
+        "Start independent delegations with": true,
+        "The agent integrating the work must review the final diff": true,
+        "Use the read tool": true,
+        "Use the workflow tool": true,
+        "Only create or modify scheduled tasks": true,
+        "Current working directory": false
+      },
+      "toolCount": 43,
+      "browserToolCount": 12
+    },
+    "after": {
+      "phase": "ordinary",
+      "wireBytes": 52758,
+      "bytes": 52637,
+      "systemBytes": 6164,
+      "toolBytes": 42905,
+      "messageBytesByRole": {
+        "system": 6192,
+        "user": 3519
+      },
+      "nonSystemHistoryBytes": 3519,
+      "toolResultContentBytes": 0,
+      "pageContextTextBytes": 0,
+      "browserGuidanceTextBytes": 0,
+      "wireDensityEstimatedTokens": 13141,
+      "toolDensityEstimatedTokens": 10713,
+      "systemHasPage": false,
+      "systemHasGuide": false,
+      "systemHasMarker": false,
+      "generalSentinels": {
+        "Start independent delegations with": true,
+        "The agent integrating the work must review the final diff": true,
+        "Use the read tool": true,
+        "Use the workflow tool": true,
+        "Only create or modify scheduled tasks": true,
+        "Current working directory": false
+      },
+      "toolCount": 43,
+      "browserToolCount": 12
+    }
+  },
+  "firstPanel": {
+    "before": {
+      "phase": "panel",
+      "wireBytes": 60113,
+      "bytes": 59992,
+      "systemBytes": 13423,
+      "toolBytes": 42905,
+      "messageBytesByRole": {
+        "system": 13451,
+        "user": 3569,
+        "assistant": 47
+      },
+      "nonSystemHistoryBytes": 3615,
+      "toolResultContentBytes": 0,
+      "pageContextTextBytes": 297,
+      "browserGuidanceTextBytes": 6891,
+      "wireDensityEstimatedTokens": 14954,
+      "toolDensityEstimatedTokens": 10713,
+      "systemHasPage": true,
+      "systemHasGuide": true,
+      "systemHasMarker": true,
+      "generalSentinels": {
+        "Start independent delegations with": true,
+        "The agent integrating the work must review the final diff": true,
+        "Use the read tool": true,
+        "Use the workflow tool": true,
+        "Only create or modify scheduled tasks": true,
+        "Current working directory": false
+      },
+      "toolCount": 43,
+      "browserToolCount": 12,
+      "toolNames": [
+        "ask_user_question",
+        "browser_click",
+        "browser_move",
+        "browser_navigate",
+        "browser_pairing",
+        "browser_prompt",
+        "browser_read",
+        "browser_screenshot",
+        "browser_scroll",
+        "browser_snapshot",
+        "browser_status",
+        "browser_tabs",
+        "browser_type",
+        "create_goal",
+        "edit",
+        "get_goal",
+        "glob",
+        "grep",
+        "job_kill",
+        "job_list",
+        "job_output",
+        "list_agents",
+        "list_subagent_models",
+        "plugin_manager",
+        "present",
+        "pwsh",
+        "read",
+        "read_image",
+        "schedule_create",
+        "schedule_edit",
+        "schedule_list",
+        "schedule_view",
+        "send_message",
+        "skill",
+        "subagent",
+        "subagent_fork",
+        "todo_write",
+        "update_goal",
+        "wait_agent",
+        "web_fetch",
+        "workflow",
+        "working_directory",
+        "write"
+      ]
+    },
+    "after": {
+      "phase": "panel",
+      "wireBytes": 19008,
+      "bytes": 18887,
+      "systemBytes": 7285,
+      "toolBytes": 10070,
+      "messageBytesByRole": {
+        "system": 7313,
+        "user": 1437,
+        "assistant": 47
+      },
+      "nonSystemHistoryBytes": 1483,
+      "toolResultContentBytes": 0,
+      "pageContextTextBytes": 297,
+      "browserGuidanceTextBytes": 6917,
+      "wireDensityEstimatedTokens": 4694,
+      "toolDensityEstimatedTokens": 2514,
+      "systemHasPage": true,
+      "systemHasGuide": true,
+      "systemHasMarker": true,
+      "generalSentinels": {
+        "Start independent delegations with": false,
+        "The agent integrating the work must review the final diff": false,
+        "Use the read tool": false,
+        "Use the workflow tool": false,
+        "Only create or modify scheduled tasks": false,
+        "Current working directory": false
+      },
+      "toolCount": 12,
+      "browserToolCount": 12,
+      "toolNames": [
+        "browser_click",
+        "browser_move",
+        "browser_navigate",
+        "browser_pairing",
+        "browser_prompt",
+        "browser_read",
+        "browser_screenshot",
+        "browser_scroll",
+        "browser_snapshot",
+        "browser_status",
+        "browser_tabs",
+        "browser_type"
+      ]
+    }
+  },
+  "finalPanel": {
+    "before": {
+      "phase": "panel",
+      "wireBytes": 61303,
+      "bytes": 61182,
+      "systemBytes": 13423,
+      "toolBytes": 42905,
+      "messageBytesByRole": {
+        "system": 13451,
+        "user": 3569,
+        "assistant": 665,
+        "tool": 573
+      },
+      "nonSystemHistoryBytes": 4805,
+      "toolResultContentBytes": 401,
+      "pageContextTextBytes": 297,
+      "browserGuidanceTextBytes": 6891,
+      "wireDensityEstimatedTokens": 15251,
+      "toolDensityEstimatedTokens": 10713,
+      "systemHasPage": true,
+      "systemHasGuide": true,
+      "systemHasMarker": true,
+      "generalSentinels": {
+        "Start independent delegations with": true,
+        "The agent integrating the work must review the final diff": true,
+        "Use the read tool": true,
+        "Use the workflow tool": true,
+        "Only create or modify scheduled tasks": true,
+        "Current working directory": false
+      },
+      "toolCount": 43,
+      "browserToolCount": 12
+    },
+    "after": {
+      "phase": "panel",
+      "wireBytes": 20198,
+      "bytes": 20077,
+      "systemBytes": 7285,
+      "toolBytes": 10070,
+      "messageBytesByRole": {
+        "system": 7313,
+        "user": 1437,
+        "assistant": 665,
+        "tool": 573
+      },
+      "nonSystemHistoryBytes": 2673,
+      "toolResultContentBytes": 401,
+      "pageContextTextBytes": 297,
+      "browserGuidanceTextBytes": 6917,
+      "wireDensityEstimatedTokens": 4991,
+      "toolDensityEstimatedTokens": 2514,
+      "systemHasPage": true,
+      "systemHasGuide": true,
+      "systemHasMarker": true,
+      "generalSentinels": {
+        "Start independent delegations with": false,
+        "The agent integrating the work must review the final diff": false,
+        "Use the read tool": false,
+        "Use the workflow tool": false,
+        "Only create or modify scheduled tasks": false,
+        "Current working directory": false
+      },
+      "toolCount": 12,
+      "browserToolCount": 12
+    }
+  },
+  "ordinaryAfterPanel": {
+    "before": {
+      "phase": "ordinary-after-panel",
+      "wireBytes": 54155,
+      "bytes": 54034,
+      "systemBytes": 6164,
+      "toolBytes": 42905,
+      "messageBytesByRole": {
+        "system": 6192,
+        "user": 3634,
+        "assistant": 711,
+        "tool": 573
+      },
+      "nonSystemHistoryBytes": 4916,
+      "toolResultContentBytes": 401,
+      "pageContextTextBytes": 0,
+      "browserGuidanceTextBytes": 0,
+      "wireDensityEstimatedTokens": 13489,
+      "toolDensityEstimatedTokens": 10713,
+      "systemHasPage": false,
+      "systemHasGuide": false,
+      "systemHasMarker": false,
+      "generalSentinels": {
+        "Start independent delegations with": true,
+        "The agent integrating the work must review the final diff": true,
+        "Use the read tool": true,
+        "Use the workflow tool": true,
+        "Only create or modify scheduled tasks": true,
+        "Current working directory": false
+      },
+      "toolCount": 43,
+      "browserToolCount": 12
+    },
+    "after": {
+      "phase": "ordinary-after-panel",
+      "wireBytes": 56459,
+      "bytes": 56338,
+      "systemBytes": 6164,
+      "toolBytes": 42905,
+      "messageBytesByRole": {
+        "system": 6192,
+        "user": 5938,
+        "assistant": 711,
+        "tool": 573
+      },
+      "nonSystemHistoryBytes": 7220,
+      "toolResultContentBytes": 401,
+      "pageContextTextBytes": 0,
+      "browserGuidanceTextBytes": 0,
+      "wireDensityEstimatedTokens": 14065,
+      "toolDensityEstimatedTokens": 10713,
+      "systemHasPage": false,
+      "systemHasGuide": false,
+      "systemHasMarker": false,
+      "generalSentinels": {
+        "Start independent delegations with": true,
+        "The agent integrating the work must review the final diff": true,
+        "Use the read tool": true,
+        "Use the workflow tool": true,
+        "Only create or modify scheduled tasks": true,
+        "Current working directory": false
+      },
+      "toolCount": 43,
+      "browserToolCount": 12
+    }
+  },
+  "panelToolCounts": {
+    "before": [
+      43,
+      43,
+      43,
+      43
+    ],
+    "after": [
+      12,
+      12,
+      12,
+      12
+    ]
+  }
+}

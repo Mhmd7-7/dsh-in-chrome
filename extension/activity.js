@@ -1,6 +1,11 @@
 // Chrome serializes this function, so keep all page-side dependencies inside it.
 // Inject in ISOLATED world. The shared DOM holds no action ID or extension credentials.
-export function pageActivity({ actionId, status, point: markerPoint, clear, cursor, cursorDurationMs, clearCursor } = {}) {
+export function pageActivity({ actionId, status, point: markerPoint, clear, cursor, cursorDurationMs, clearCursor, pinnedCursor } = {}) {
+  if (pinnedCursor === "show") {
+    const previous = globalThis[Symbol.for("dsh.browser-control.page-activity")]?.cursor;
+    if (previous?.pinned && previous.host.isConnected) return { cursorShown: true };
+    cursor = { x: Math.max(0, innerWidth - 155), y: Math.max(0, innerHeight - 60), state: "idle" };
+  }
   const hasAction = typeof actionId === "string" && Boolean(actionId);
   const hasCursor = Number.isFinite(cursor?.x) && Number.isFinite(cursor?.y);
   const changesCursor = cursor != null || clearCursor === true;
@@ -262,7 +267,7 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
   }
 
   if (!changesCursor) return;
-  if (clearCursor === true || document.visibilityState === "hidden") {
+  if (clearCursor === true || (document.visibilityState === "hidden" && !pinnedCursor)) {
     remove("cursor", state.cursor);
     return { cursorShown: false };
   }
@@ -387,21 +392,29 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
     state.cursor = entry = current;
     watchPage();
     const hide = () => remove("cursor", current);
-    const hideInBackground = () => { if (document.visibilityState === "hidden") hide(); };
+    const onResize = () => {
+      if (!current.pinned) return hide();
+      if (current.point && !inView(current.point)) {
+        current.travel?.finish(false);
+        current.point = { x: Math.max(0, innerWidth - 155), y: Math.max(0, innerHeight - 60) };
+        current.anchor.style.transform = position(current.point);
+      }
+    };
+    const hideInBackground = () => { if (!current.pinned && document.visibilityState === "hidden") hide(); };
     const onMotionPreference = () => {
       if (!reduced.matches) return;
       for (const clear of current.feedback) clear();
       current.travel?.finish(true);
     };
-    globalThis.addEventListener("resize", hide);
-    viewport?.addEventListener("resize", hide);
+    globalThis.addEventListener("resize", onResize);
+    viewport?.addEventListener("resize", onResize);
     document.addEventListener("visibilitychange", hideInBackground);
     reduced.addEventListener("change", onMotionPreference);
     current.cleanup = () => {
       current.travel?.finish(false);
       for (const clear of current.feedback) clear();
-      globalThis.removeEventListener("resize", hide);
-      viewport?.removeEventListener("resize", hide);
+      globalThis.removeEventListener("resize", onResize);
+      viewport?.removeEventListener("resize", onResize);
       document.removeEventListener("visibilitychange", hideInBackground);
       reduced.removeEventListener("change", onMotionPreference);
     };
@@ -410,6 +423,7 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
   const viewRight = (viewport?.offsetLeft ?? 0) + (viewport?.width ?? innerWidth);
   const viewBottom = (viewport?.offsetTop ?? 0) + (viewport?.height ?? innerHeight);
   entry.anchor.className = `cursor${viewRight - point.x < 130 ? " near-right" : ""}${viewBottom - point.y < 45 ? " near-bottom" : ""}`;
+  if (pinnedCursor) entry.pinned = true;
   entry.anchor.dataset.state = mode;
   entry.badge.hidden = cursor.label === false;
   const words = /^ar\b/i.test(navigator.language)
@@ -419,7 +433,11 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
   if (entry.label.textContent !== label) entry.label.textContent = label;
   clearTimeout(entry.timer);
   const duration = Number.isFinite(cursorDurationMs) ? cursorDurationMs : cursorLifetime;
-  entry.timer = duration > 0 ? setTimeout(() => remove("cursor", entry), Math.min(duration, 60_000)) : null;
+  entry.timer = duration > 0 ? setTimeout(() => {
+    if (!entry.pinned) return remove("cursor", entry);
+    entry.anchor.dataset.state = "idle";
+    entry.label.textContent = words.idle;
+  }, Math.min(duration, 60_000)) : null;
 
   function effect(node, container, frames, duration, delay = 0) {
     node.style.opacity = "0"; // Delayed pulses stay hidden until their own animation starts.

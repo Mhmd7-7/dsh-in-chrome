@@ -3,9 +3,11 @@
 //
 //   node tools/theme-css.mjs [--plugin <dir>] [--palette <file>] [--out <file>]
 //
-// Defaults point at this machine's install. Re-run after the theme plugin or
-// the DSH token sheet changes so the panel never drifts from the GUI.
+// Defaults resolve against your DSH home (`DSH_HOME`, else ~/.dsh). Re-run after
+// the theme plugin or the DSH token sheet changes so the panel never drifts from
+// the GUI.
 import { readFile, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -17,8 +19,9 @@ function arg(name, fallback) {
   return index === -1 ? fallback : process.argv[index + 1];
 }
 
-const pluginDir = resolve(arg('plugin', '<DSH_HOME>/plugins/dsh-theme-black-blue'));
-const palettePath = resolve(arg('palette', '<DSH_HOME>/plugins/_theme-workshop/palette.json'));
+const dshHome = process.env.DSH_HOME?.trim() || resolve(homedir(), '.dsh');
+const pluginDir = resolve(arg('plugin', resolve(dshHome, 'plugins/dsh-theme-black-blue')));
+const palettePath = resolve(arg('palette', resolve(dshHome, 'plugins/_theme-workshop/palette.json')));
 const outPath = resolve(arg('out', resolve(root, 'extension/theme-black-blue.css')));
 
 /** Pull the literal TOKENS map out of the plugin's client bundle. */

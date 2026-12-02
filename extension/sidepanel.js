@@ -11,14 +11,15 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 const els = Object.fromEntries([
   "log", "empty", "input", "send", "stop", "dot", "statusText", "pairForm", "origin", "token", "save", "pairMsg", "togglePair",
-  "target", "targetStatus", "activate", "session", "newSession", "model", "effortRow", "effortPills", "screenshot", "screenshotHint", "sendStatus",
+  "target", "targetStatus", "activate", "session", "newSession", "model", "effortRow", "effortPills", "sendStatus",
   "showThinking", "thinkingHint",
   "refreshAll", "toggleTheme", "copyPairPath", "toggleTokenVis",
   "settingsBody", "toggleSettings", "summaryTabDot", "summaryTabText", "summaryTabHost", "summaryTargetState", "summaryModelText", "pinActive", "visionBadge",
   "chatToolbar", "chatCount", "copyChat", "clearChat", "quickPrompts", "jumpBottom", "syncStatus",
-  "activityBar", "activityText", "activateInline", "charCount", "keyboardHint", "composerHint", "setupAction",
+  "activityBar", "activityText", "charCount", "keyboardHint", "composerHint", "setupAction",
   "composerDestination", "composerSessionTitle",
-  "mouseModeToggle", "mouseModeStatus", "mouseModeHint", "mouseModeWarning",
+  "taskCard", "taskStatusBadge", "taskStep", "taskPause", "taskResume", "taskCancel", "taskDismiss",
+  "taskWaitingRow", "taskWaitingLabel", "taskWaitingFor", "taskVerifiedRow", "taskVerifiedLabel", "taskLastVerified", "taskNextRow", "taskNextLabel", "taskNextCheck",
 ].map((id) => [id, document.getElementById(id)]));
 
 let config = { origin: "", token: "", paired: false };
@@ -42,16 +43,12 @@ let targetPending = false;
 let targetDelayed = false;
 let targetError = "";
 let target = { tab: null, targetTabId: null, targetState: "unselected", tabs: [] };
-let mouseModePending = null;
-let mouseModeRevision = 0;
-let mouseModeError = "";
 let sessions = [];
 let models = [];
 let sessionId = "";
 let modelPending = false;
 let newSessionPending = false;
 let preferredSessionId = "";
-let screenshotPreferred = false;
 let sendPending = false;
 let composingPrompt = false;
 let stopPending = false;
@@ -62,6 +59,12 @@ let settingsCollapsed = true;
 let setupDestination = "";
 let uiTheme = "";
 let showThinking = false;
+let sessionTasks = [];
+let taskActionPending = false;
+const dismissedTasks = new Map();
+let taskCountdownTimer = null;
+const liveElements = new Map();
+const historyLoaded = new Set();
 
 function messageOf(error) {
   return error instanceof Error ? error.message : String(error);
@@ -284,6 +287,7 @@ async function savePair() {
       chatRequest?.abort();
       catalogRequest?.abort();
       chats.clear();
+      historyLoaded.clear();
       stopConfirmations.clear();
       chatCursor = null;
       chatEpoch = null;
@@ -294,7 +298,6 @@ async function savePair() {
       preferredSessionId = "";
       drafts.clear();
       composingPrompt = false;
-      screenshotPreferred = false;
       els.input.value = "";
       autoResizeInput();
       setSendStatus("");
@@ -446,17 +449,10 @@ function renderTarget() {
 async function refreshTarget({ afterUpdate = false, operationError = "" } = {}) {
   if (targetPending && !afterUpdate) return;
   const generation = ++targetRefresh;
-  const modeRevision = mouseModeRevision;
   try {
     const result = await runtime({ type: "target-list" });
     if (generation !== targetRefresh) return;
-    if (target.targetTabId !== result.targetTabId) {
-      screenshotPreferred = false;
-      mouseModeError = "";
-    }
-    // An inventory read begun before a Start/Stop must not overwrite its reply.
-    const mouseMode = modeRevision !== mouseModeRevision || mouseModePending ? target.mouseMode : result.mouseMode;
-    target = { ...result, mouseMode };
+    target = result;
     targetDelayed = false;
     targetError = operationError;
     renderTarget();
@@ -467,88 +463,6 @@ async function refreshTarget({ afterUpdate = false, operationError = "" } = {}) 
     targetError = operationError;
     renderTarget();
   }
-}
-
-function mouseModeControl() {
-  const mode = target.mouseMode;
-  const starting = mouseModePending?.action === "start" || mode?.starting === true;
-  const stopping = mouseModePending?.action === "stop" || mode?.stopping === true;
-  const active = mode?.active === true;
-  const needsStop = mode?.needsStop === true;
-  const stop = active || starting || stopping || needsStop;
-  const tabId = stop ? (mouseModePending?.tabId ?? mode?.tabId ?? target.targetTabId) : target.targetTabId;
-  const hasTabId = Number.isSafeInteger(tabId) && tabId >= 0;
-  return {
-    active, starting, stopping, needsStop, stop, tabId,
-    canStart: !stop && hasTabId && !targetDelayed && !targetPending && !els.save.disabled &&
-      bridgeReady && mode?.active === false && target.targetState === "ready" && target.tab?.active === true,
-    canStop: stop && hasTabId && !stopping,
-  };
-}
-
-function renderMouseMode() {
-  const button = els.mouseModeToggle;
-  if (!button) return;
-  const { active, starting, stopping, needsStop, stop, canStart, canStop } = mouseModeControl();
-  const label = stop ? "Stop" : "Start";
-  const status = stopping ? "Stopping…" : needsStop ? "Stop needed" : starting ? "Starting…" : active ? "On" : target.mouseMode ? "Off" : "Checking…";
-  const hint = stop
-    ? "The in-tab pointer is separate from your system pointer. Chrome’s notice remains visible until the session ends."
-    : !bridgeReady
-      ? "Connect to DSH to start."
-      : targetDelayed || targetPending || !target.mouseMode
-        ? "Wait for the pinned tab and AI mouse status to be confirmed."
-        : target.targetState !== "ready" || target.tab?.active !== true
-          ? "Pin and activate a web tab to start."
-          : "Only affects the pinned tab. Chrome may show its debugging notice in other tabs for up to 10 minutes.";
-  const warning = mouseModeError || target.mouseMode?.warning || "";
-  if (button.textContent !== label) {
-    button.textContent = label;
-    button.setAttribute("aria-label", `${label} AI mouse`);
-  }
-  button.disabled = !canStart && !stop;
-  // Disabled while ending, but keep keyboard focus on the same control.
-  const pending = stop && !canStop;
-  if (pending) button.setAttribute("aria-disabled", "true");
-  else button.removeAttribute?.("aria-disabled");
-  toggleClass(button, "is-stop", stop);
-  if (els.mouseModeStatus.textContent !== status) els.mouseModeStatus.textContent = status;
-  toggleClass(els.mouseModeStatus, "active", active && !stopping);
-  if (els.mouseModeHint.textContent !== hint) els.mouseModeHint.textContent = hint;
-  if (els.mouseModeWarning.textContent !== warning) els.mouseModeWarning.textContent = warning;
-  toggleClass(els.mouseModeWarning, "is-error", Boolean(mouseModeError));
-  toggleClass(els.mouseModeWarning, "is-warning", Boolean(warning && !mouseModeError));
-}
-
-async function changeMouseMode(action, tabId) {
-  const previous = mouseModePending;
-  if (previous && !(previous.action === "start" && action === "stop")) return;
-  const request = { action, tabId };
-  ++mouseModeRevision;
-  mouseModePending = request;
-  mouseModeError = "";
-  renderMouseMode();
-  try {
-    const result = await runtime({ type: `mouse-mode-${action}`, tabId });
-    if (mouseModePending !== request) return;
-    if (typeof result.mouseMode?.active !== "boolean") throw new Error("The extension did not confirm the AI mouse state.");
-    target = { ...target, mouseMode: result.mouseMode };
-  } catch (error) {
-    if (mouseModePending === request) mouseModeError = messageOf(error);
-  } finally {
-    if (mouseModePending === request) {
-      ++mouseModeRevision;
-      mouseModePending = null;
-      renderMouseMode();
-      await refreshTarget();
-    }
-  }
-}
-
-function toggleMouseMode() {
-  const { canStart, canStop, tabId } = mouseModeControl();
-  if (canStop) return changeMouseMode("stop", tabId);
-  if (canStart) return changeMouseMode("start", tabId);
 }
 
 async function pinCurrentActiveTab() {
@@ -591,8 +505,7 @@ async function updateTarget(type, tabId) {
   if (targetPending || sendPending || els.save.disabled || !Number.isSafeInteger(tabId) || tabId < 0) return;
   if (type === "target-set" || type === "target-activate") prepareTargetPanel(tabId);
   const focused = document.activeElement;
-  if (focused === els.activateInline) els.screenshot.focus?.();
-  else if (focused === els.activate || focused === els.pinActive || focused === els.target) els.toggleSettings.focus?.();
+  if (focused === els.activate || focused === els.pinActive || focused === els.target) els.toggleSettings.focus?.();
   ++targetRefresh;
   targetPending = true;
   targetError = "";
@@ -601,7 +514,6 @@ async function updateTarget(type, tabId) {
   try {
     const result = await runtime({ type, tabId });
     if (type === "target-set") {
-      screenshotPreferred = false;
       // Keep the newly confirmed selection even if the following inventory refresh fails.
       target = { ...target, ...result };
     }
@@ -683,6 +595,223 @@ function activeChat(id = sessionId) {
   return chats.get(id);
 }
 
+function taskUiStrings() {
+  const isArabic = /^ar\b/i.test(globalThis.navigator?.language || "");
+  if (isArabic) {
+    return {
+      pause: "إيقاف",
+      resume: "استئناف",
+      cancel: "إلغاء",
+      dismiss: "إخفاء",
+      waitingLabel: "ينتظر:",
+      verifiedLabel: "آخر تحقق:",
+      nextLabel: "الفحص القادم:",
+      waitingForTab: "بانتظار التبويب",
+      statuses: {
+        running: "قيد التنفيذ",
+        waiting: "قيد الانتظار",
+        waiting_for_tab: "بانتظار التبويب",
+        paused: "متوقفة",
+        completed: "مكتملة",
+        failed: "توقفت",
+        cancelled: "ملغاة",
+      },
+    };
+  }
+  return {
+    pause: "Pause",
+    resume: "Resume",
+    cancel: "Cancel",
+    dismiss: "Dismiss",
+    waitingLabel: "Waiting:",
+    verifiedLabel: "Last verified:",
+    nextLabel: "Next check:",
+    waitingForTab: "Waiting for tab",
+    statuses: {
+      running: "Running",
+      waiting: "Waiting",
+      waiting_for_tab: "Waiting for tab",
+      paused: "Paused",
+      completed: "Completed",
+      failed: "Stopped",
+      cancelled: "Cancelled",
+    },
+  };
+}
+
+function stopTaskCountdown() {
+  if (taskCountdownTimer !== null) {
+    clearTimeout(taskCountdownTimer);
+    taskCountdownTimer = null;
+  }
+}
+
+function visibleTask() {
+  const active = sessionTasks.find((t) => ["running", "waiting", "waiting_for_tab", "paused"].includes(t.status));
+  if (active) return active;
+  const recent = sessionTasks[0] ?? null;
+  if (!recent) return null;
+  if (dismissedTasks.get(recent.id) === (recent.updatedAt ?? 0)) return null;
+  return recent;
+}
+
+function updateTaskCountdownText(task) {
+  if (!els.taskNextCheck || !Number.isFinite(task?.nextCheckAt)) return;
+  const remainingSec = Math.max(0, Math.ceil((task.nextCheckAt - Date.now()) / 1000));
+  els.taskNextCheck.textContent = `${formatTime(task.nextCheckAt)} (${remainingSec}s)`;
+}
+
+function renderTaskCard() {
+  if (!els.taskCard) return;
+  stopTaskCountdown();
+  const current = visibleTask();
+  if (!current || !sessionId) {
+    els.taskCard.hidden = true;
+    return;
+  }
+  const ui = taskUiStrings();
+  els.taskCard.hidden = false;
+  const badgeClass = current.status === "waiting" || current.status === "waiting_for_tab" ? "is-waiting"
+    : current.status === "paused" ? "is-paused"
+      : current.status === "completed" ? "is-completed"
+        : current.status === "failed" || current.status === "cancelled" ? "is-failed" : "";
+  if (els.taskStatusBadge) {
+    els.taskStatusBadge.className = `task-status-badge${badgeClass ? ` ${badgeClass}` : ""}`;
+    els.taskStatusBadge.textContent = ui.statuses[current.status] ?? current.status;
+  }
+  if (els.taskStep) {
+    els.taskStep.textContent = current.step || current.id;
+    els.taskStep.title = `${current.id} — ${current.step || ""}`;
+  }
+  if (els.taskWaitingLabel) els.taskWaitingLabel.textContent = ui.waitingLabel;
+  if (els.taskVerifiedLabel) els.taskVerifiedLabel.textContent = ui.verifiedLabel;
+  if (els.taskNextLabel) els.taskNextLabel.textContent = ui.nextLabel;
+  const waitingText = current.status === "waiting_for_tab"
+    ? (current.waitingFor || ui.waitingForTab)
+    : (current.waitingFor || "");
+  if (els.taskWaitingRow && els.taskWaitingFor) {
+    els.taskWaitingRow.hidden = !waitingText;
+    els.taskWaitingFor.textContent = waitingText;
+  }
+  if (els.taskVerifiedRow && els.taskLastVerified) {
+    const verified = current.lastVerified || current.stopReason || "";
+    els.taskVerifiedRow.hidden = !verified;
+    els.taskLastVerified.textContent = verified;
+  }
+  if (els.taskNextRow && els.taskNextCheck) {
+    const hasNext = Number.isFinite(current.nextCheckAt) && ["waiting", "waiting_for_tab"].includes(current.status);
+    els.taskNextRow.hidden = !hasNext;
+    if (hasNext) {
+      updateTaskCountdownText(current);
+      if (isRealDom()) {
+        const tick = () => {
+          const live = visibleTask();
+          if (!live || live.id !== current.id || !["waiting", "waiting_for_tab"].includes(live.status) || !Number.isFinite(live.nextCheckAt)) {
+            stopTaskCountdown();
+            return;
+          }
+          updateTaskCountdownText(live);
+          taskCountdownTimer = setTimeout(tick, 1_000);
+        };
+        taskCountdownTimer = setTimeout(tick, 1_000);
+      }
+    }
+  }
+  const isTerminal = ["completed", "failed", "cancelled"].includes(current.status);
+  const canPause = ["running", "waiting", "waiting_for_tab"].includes(current.status);
+  const canResume = ["paused", "failed", "waiting_for_tab"].includes(current.status);
+  const canCancel = !["completed", "cancelled"].includes(current.status);
+  if (els.taskPause) {
+    els.taskPause.textContent = ui.pause;
+    els.taskPause.hidden = !canPause;
+    els.taskPause.disabled = taskActionPending || !bridgeReady;
+  }
+  if (els.taskResume) {
+    els.taskResume.textContent = ui.resume;
+    els.taskResume.hidden = !canResume;
+    els.taskResume.disabled = taskActionPending || !bridgeReady;
+  }
+  if (els.taskCancel) {
+    els.taskCancel.textContent = ui.cancel;
+    els.taskCancel.hidden = !canCancel;
+    els.taskCancel.disabled = taskActionPending || !bridgeReady;
+  }
+  if (els.taskDismiss) {
+    els.taskDismiss.textContent = ui.dismiss;
+    els.taskDismiss.hidden = !isTerminal;
+    els.taskDismiss.disabled = taskActionPending;
+  }
+}
+
+function dismissTaskCard() {
+  const current = visibleTask();
+  if (!current || !["completed", "failed", "cancelled"].includes(current.status)) return;
+  dismissedTasks.set(current.id, current.updatedAt ?? 0);
+  renderTaskCard();
+}
+
+async function hydrateHistory(id) {
+  if (!bridgeReady || !id || historyLoaded.has(id)) return;
+  const chat = activeChat(id);
+  if (chat.rows.length > 0) {
+    historyLoaded.add(id);
+    return;
+  }
+  const revision = configRevision;
+  try {
+    const result = await api(`/history?sessionId=${encodeURIComponent(id)}&limit=80`, { timeoutMs: STATE_TIMEOUT_MS });
+    if (revision !== configRevision) return;
+    historyLoaded.add(id);
+    if (!Array.isArray(result.rows) || result.rows.length === 0) return;
+    const targetChat = activeChat(id);
+    if (targetChat.rows.length > 0) return;
+    for (const row of result.rows) {
+      if (typeof row?.text !== "string" || !row.text) continue;
+      targetChat.rows.push({
+        kind: row.kind || "assistant",
+        text: row.text,
+        ...(row.screenshot ? { screenshot: true } : {}),
+        at: row.at ?? Date.now(),
+      });
+    }
+    if (id === sessionId) renderChat();
+  } catch {
+    // Older Host or mock without /history; ignore quietly.
+  }
+}
+
+async function refreshTasks() {
+  if (!bridgeReady || !sessionId || !els.taskCard) return;
+  try {
+    const result = await api(`/tasks?sessionId=${encodeURIComponent(sessionId)}`, { timeoutMs: STATE_TIMEOUT_MS });
+    if (Array.isArray(result.tasks)) {
+      sessionTasks = result.tasks;
+      renderTaskCard();
+      void runtime({ type: "tasks-sync", tasks: sessionTasks }).catch(() => {});
+    }
+  } catch {
+    // Older Host or mock panel without /tasks route; ignore quietly.
+  }
+}
+
+async function controlTask(action) {
+  const current = sessionTasks.find((t) => ["running", "waiting", "waiting_for_tab", "paused", "failed"].includes(t.status))
+    ?? sessionTasks[0];
+  if (!current || taskActionPending || !bridgeReady) return;
+  taskActionPending = true;
+  renderTaskCard();
+  try {
+    await api(`/task-${action}`, { body: { taskId: current.id }, timeoutMs: STOP_TIMEOUT_MS });
+    await refreshTasks();
+    void pollChat();
+  } catch (error) {
+    setSendStatus(messageOf(error), true);
+  } finally {
+    taskActionPending = false;
+    renderTaskCard();
+  }
+}
+
 function selectSession(id) {
   if (id === sessionId) return;
   if (sessionId) {
@@ -693,15 +822,18 @@ function selectSession(id) {
   chatRequest = null;
   chatDelayed = false;
   sessionId = id;
+  sessionTasks = [];
   composingPrompt = false;
-  screenshotPreferred = false;
   els.input.value = drafts.get(id) ?? "";
   autoResizeInput();
   setSendStatus("");
   renderChat();
   renderSummary();
+  renderTaskCard();
   updateComposer();
+  void hydrateHistory(id);
   void pollChat();
+  void refreshTasks();
 }
 
 function renderCatalog() {
@@ -837,8 +969,6 @@ async function stopTurn() {
   stopPending = true;
   setSendStatus("");
   updateComposer();
-  const { canStop, tabId } = mouseModeControl();
-  if (canStop) void changeMouseMode("stop", tabId);
   try {
     const { accepted } = await api("/cancel", { body: { sessionId: id }, timeoutMs: STOP_TIMEOUT_MS });
     if (revision !== configRevision) return;
@@ -874,6 +1004,7 @@ async function refreshBridge() {
       chatRequest?.abort();
       catalogRequest?.abort();
       chats.clear();
+      historyLoaded.clear();
       stopConfirmations.clear();
       chatDelayed = catalogDelayed = catalogLoaded = false;
       chatCursor = state.chatSeq;
@@ -892,6 +1023,8 @@ async function refreshBridge() {
     if (pairAwaitingConnection) setPairOpen(false);
     updateComposer();
     void refreshCatalog();
+    void hydrateHistory(sessionId);
+    void refreshTasks();
     void pollChat();
   } catch (error) {
     if (revision === configRevision) bridgeUnavailable("bad", messageOf(error));
@@ -925,7 +1058,7 @@ const COPY_PATHS = ["M5.5 5.5v-2a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-
 const CHECK_PATHS = ["M3.5 8.5 6.5 11.5 12.5 4.5"];
 
 const RULE = /^[ \t]*(?:-\s*){3,}$/;
-const HEADING = /^[ \t]*(#{1,3})[ \t]+(\S.*)$/;
+const HEADING = /^[ \t]*(#{1,4})[ \t]+(\S.*)$/;
 
 function tableCells(line) {
   // Delimiters inside inline code and escaped pipes are literal text.
@@ -960,7 +1093,7 @@ function tableAt(lines, i) {
 }
 
 function hasMarkdown(text) {
-  if (/```|`[^`\n]+`|\*\*[^*\n]+\*\*|(?<!\*)\*[^*\s][^*\n]*\*(?!\*)|^[ \t]*(?:#{1,3}\s+|>\s?|[-*]\s+|\d+\.\s+|-{3,}[ \t]*$)|\[[^\]]+\]\(https?:\/\/[^)\s]+\)/m.test(text)) return true;
+  if (/```|`[^`\n]+`|\*\*[^*\n]+\*\*|(?<!\*)\*[^*\s][^*\n]*\*(?!\*)|^[ \t]*(?:#{1,4}\s+|>\s?|[-*]\s+|\d+\.\s+|-{3,}[ \t]*$)|\[[^\]]+\]\(https?:\/\/[^)\s]+\)/m.test(text)) return true;
   const lines = text.split(/\r?\n/);
   return lines.some((_, i) => tableAt(lines, i));
 }
@@ -1171,12 +1304,54 @@ function highlightSource(source, language) {
   return nodes;
 }
 
+function makeCodeCopyButton(rawCode) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "code-copy";
+  button.title = "Copy code";
+  button.setAttribute("aria-label", "Copy code");
+  button.append(svgIcon(COPY_PATHS));
+  button.addEventListener("click", async () => {
+    if (!await copyText(rawCode)) return;
+    button.replaceChildren(svgIcon(CHECK_PATHS));
+    toggleClass(button, "copied", true);
+    setTimeout(() => {
+      button.replaceChildren(svgIcon(COPY_PATHS));
+      toggleClass(button, "copied", false);
+    }, 1500);
+  });
+  return button;
+}
+
+function splitCodeFences(source) {
+  // Handle both closed fences and an unclosed trailing fence while streaming.
+  const out = [];
+  const normalized = source.replace(/\r\n/g, "\n");
+  let cursor = 0;
+  while (cursor < normalized.length) {
+    const start = normalized.indexOf("```", cursor);
+    if (start === -1) {
+      out.push({ type: "text", content: normalized.slice(cursor) });
+      break;
+    }
+    if (start > cursor) out.push({ type: "text", content: normalized.slice(cursor, start) });
+    const end = normalized.indexOf("```", start + 3);
+    if (end === -1) {
+      out.push({ type: "code", content: normalized.slice(start + 3), closed: false });
+      break;
+    }
+    out.push({ type: "code", content: normalized.slice(start + 3, end), closed: true });
+    cursor = end + 3;
+  }
+  return out;
+}
+
 function renderRichText(container, text) {
-  const segments = text.replace(/\r\n/g, "\n").split(/(```[\s\S]*?```)/g);
+  const segments = splitCodeFences(text);
   for (const segment of segments) {
-    if (!segment) continue;
-    if (segment.startsWith("```") && segment.endsWith("```") && segment.length >= 6) {
-      const body = segment.slice(3, -3);
+    if (!segment.content && segment.type !== "code") continue;
+    if (segment.type === "code") {
+      const body = segment.content;
       const fence = body.match(/^([a-z0-9_+-]*)\n/i);
       const language = fence ? fence[1].toLowerCase() : "";
       const inner = (fence ? body.slice(fence[0].length) : body).replace(/\n$/, "");
@@ -1184,11 +1359,20 @@ function renderRichText(container, text) {
       const code = document.createElement("code");
       code.append(...highlightSource(inner, language));
       pre.setAttribute("dir", "ltr");
+      pre.className = "has-code-tools";
       pre.append(code);
+      if (language) {
+        const label = document.createElement("span");
+        label.className = "code-lang";
+        label.setAttribute("aria-hidden", "true");
+        label.textContent = language;
+        pre.append(label);
+      }
+      pre.append(makeCodeCopyButton(inner));
       container.append(pre);
       continue;
     }
-    const lines = segment.split("\n");
+    const lines = segment.content.split("\n");
     let i = 0;
     while (i < lines.length) {
       const line = lines[i];
@@ -1378,6 +1562,10 @@ function applyLiveRows(chat, live, nextLiveSeq) {
   return true;
 }
 
+function canPatchLiveDom() {
+  return isRealDom() && typeof els.log?.insertBefore === "function";
+}
+
 function addChatRow(id, row) {
   const stamped = row.at ? row : { ...row, at: Date.now() };
   const chat = activeChat(id);
@@ -1385,11 +1573,54 @@ function addChatRow(id, row) {
   if (id !== sessionId) return false;
   const stick = !els.empty.hidden || isNearBottom();
   els.empty.hidden = true;
-  if (visibleRows([stamped]).length) els.log.append(rowElement(stamped));
+  if (visibleRows([stamped]).length) {
+    const node = rowElement(stamped);
+    const firstLive = canPatchLiveDom() ? liveElements.values().next().value : null;
+    if (firstLive && firstLive.parentNode === els.log) els.log.insertBefore(node, firstLive);
+    else els.log.append(node);
+  }
   updateChatToolbar();
   if (stick) scrollLogToBottom();
   else updateJumpButton();
   return true;
+}
+
+function renderLiveRows() {
+  if (!canPatchLiveDom()) {
+    renderChat();
+    return;
+  }
+  const chat = sessionId ? activeChat() : { rows: [], live: [] };
+  const live = showThinking ? chat.live ?? [] : (chat.live ?? []).filter((row) => row.kind !== "thinking");
+  const rows = visibleRows(chat.rows);
+  const stick = els.empty.hidden ? isNearBottom() : true;
+  const desiredIds = new Set(live.map((row) => row.id));
+  for (const [id, node] of [...liveElements.entries()]) {
+    if (!desiredIds.has(id)) {
+      node.remove?.();
+      liveElements.delete(id);
+    }
+  }
+  for (const row of live) {
+    const nextNode = rowElement(row);
+    const prevNode = liveElements.get(row.id);
+    if (prevNode && prevNode.parentNode === els.log) {
+      if (row.kind === "thinking" && prevNode.open) nextNode.open = true;
+      prevNode.replaceWith(nextNode);
+    } else {
+      els.log.append(nextNode);
+    }
+    liveElements.set(row.id, nextNode);
+  }
+  els.empty.hidden = rows.length + live.length > 0;
+  updateChatToolbar();
+  if (rows.length + live.length) {
+    if (stick) scrollLogToBottom();
+    else updateJumpButton();
+  } else {
+    els.log.scrollTop = 0;
+    updateJumpButton();
+  }
 }
 
 function renderChat() {
@@ -1397,8 +1628,19 @@ function renderChat() {
   const live = (showThinking ? chat.live ?? [] : (chat.live ?? []).filter((row) => row.kind !== "thinking"));
   const rows = visibleRows(chat.rows);
   const stick = els.empty.hidden ? isNearBottom() : true;
+  const openLiveThinking = new Set();
+  for (const [id, node] of liveElements) {
+    if (node?.open) openLiveThinking.add(id);
+  }
+  liveElements.clear();
+  const liveNodes = live.map((row) => {
+    const node = rowElement(row);
+    if (row.kind === "thinking" && openLiveThinking.has(row.id)) node.open = true;
+    liveElements.set(row.id, node);
+    return node;
+  });
   els.empty.hidden = rows.length + live.length > 0;
-  els.log.replaceChildren(els.empty, ...rows.map(rowElement), ...live.map(rowElement));
+  els.log.replaceChildren(els.empty, ...rows.map(rowElement), ...liveNodes);
   updateChatToolbar();
   if (rows.length + live.length) {
     if (stick) scrollLogToBottom();
@@ -1431,29 +1673,13 @@ function updateComposer() {
   const awaitingReply = Boolean(sessionId && chats.get(sessionId)?.pending);
   const busy = Boolean(session?.busy || awaitingReply);
   const targetReady = !targetDelayed && target.targetState === "ready";
-  const canAttach = model?.vision === true && targetReady;
-  // Keep image intent through a temporary outage; the send stays blocked until confirmed.
-  const willAttach = model?.vision === true && target.targetState === "ready" && screenshotPreferred;
+  const autoScreenshot = model?.vision === true && targetReady && target.tab?.active === true;
   const length = els.input.value.trim().length;
   const tooLong = length > MAX_PROMPT_CHARS;
-  const needsActivate = targetReady && willAttach && !target.tab?.active;
   const pairing = els.save.disabled;
   const controlsLocked = sendPending || pairing;
   const editingContext = controlsLocked || modelPending || newSessionPending || stopPending;
 
-  els.screenshot.disabled = !canAttach || !bridgeReady || controlsLocked;
-  els.screenshot.checked = willAttach;
-  const screenshotHint = willAttach
-    ? "Only the pinned tab’s viewport is attached. The image may be sent to your model provider."
-    : model && !model.vision
-      ? "This model does not accept images."
-      : !targetReady
-        ? "Confirm a target tab before attaching a screenshot."
-        : "Off by default. Only the pinned tab’s viewport can be attached.";
-  if (els.screenshotHint.textContent !== screenshotHint) els.screenshotHint.textContent = screenshotHint;
-  els.screenshotHint.hidden = !willAttach && !(model && !model.vision);
-  els.activateInline.hidden = !needsActivate;
-  els.activateInline.disabled = controlsLocked || targetPending;
   els.target.disabled = controlsLocked || targetPending || target.tabs.length === 0;
   els.activate.disabled = controlsLocked || targetPending;
   els.pinActive.disabled = controlsLocked || targetPending;
@@ -1486,9 +1712,6 @@ function updateComposer() {
   else if (!catalogDelayed && session && !model) guide = models.length
     ? ["Choose an available model for this conversation.", "model", "Choose model"]
     : ["No models available. Configure a model in DSH to continue."];
-  else if (needsActivate && !busy && !sendPending) guide = targetError
-    ? [`${targetError} Turn off screenshot attachment to send without an image.`, "", "", true]
-    : ["Activate the target tab or turn off screenshot attachment to send."];
   renderComposerGuide(guide[0] ?? "", ...guide.slice(1));
 
   els.send.disabled = Boolean(guide.length || !catalogLoaded || catalogDelayed || preferredSessionId || busy || editingContext || composingPrompt || !length);
@@ -1519,7 +1742,7 @@ function updateComposer() {
   const activity = stopPending ? "Requesting a stop in DSH…"
     : awaitingStop ? "Stop requested. Waiting for DSH…"
     : stopUnconfirmed ? "Stop not confirmed. Check DSH or try Stop again."
-    : sendPending ? (willAttach ? "Capturing the pinned viewport…" : "Sending to DSH…")
+    : sendPending ? (autoScreenshot ? "Capturing the pinned viewport…" : "Sending to DSH…")
     : newSessionPending ? "Creating a DSH conversation…"
     : preferredSessionId ? "Loading the new conversation…"
     : modelPending ? "Updating the model…"
@@ -1530,7 +1753,6 @@ function updateComposer() {
   if (els.activityText.textContent !== activity) els.activityText.textContent = activity;
   renderEffort();
   renderSyncStatus();
-  renderMouseMode();
 }
 
 async function send() {
@@ -1540,7 +1762,7 @@ async function send() {
   const id = sessionId;
   const requestId = crypto.randomUUID();
   const tabId = target.targetTabId;
-  const screenshot = currentModel()?.vision === true && els.screenshot.checked;
+  const screenshot = currentModel()?.vision === true && target.tab?.active === true ? "auto" : false;
   const revision = configRevision;
   const chat = activeChat(id);
   // Suspend the chat poll until the accepted user row is in order.
@@ -1554,7 +1776,6 @@ async function send() {
     if (revision !== configRevision) return;
     chat.pending = result.requestId ?? requestId;
     chat.live = [];
-    screenshotPreferred = false;
     addChatRow(id, { kind: "user", text, screenshot: result.screenshot === true, at: Date.now() });
     els.input.value = "";
     drafts.delete(id);
@@ -1585,7 +1806,8 @@ async function pollChat() {
       return;
     }
     chatDelayed = false;
-    let liveChanged = applyLiveRows(chat, live, liveSeq);
+    const liveChanged = applyLiveRows(chat, live, liveSeq);
+    let rowsAdded = false;
     for (const row of rows) {
       if (!Number.isSafeInteger(row?.seq) || row.seq <= chat.after) continue;
       chat.after = row.seq;
@@ -1599,14 +1821,16 @@ async function pollChat() {
       if (row.kind !== "done" && typeof row.text === "string" && row.text) {
         const kind = row.kind === "error" ? "error"
           : row.kind === "note" ? "note"
-            : row.kind === "thinking" ? "thinking" : "assistant";
-        if (addChatRow(id, { kind, text: row.text, at: row.at ?? Date.now() })) liveChanged = true;
+            : row.kind === "task_event" ? "task-event"
+              : row.kind === "thinking" ? "thinking" : "assistant";
+        if (addChatRow(id, { kind, text: row.text, at: row.at ?? Date.now() })) rowsAdded = true;
+        if (row.kind === "task_event") void refreshTasks();
       }
     }
-    if (liveChanged && id === sessionId) renderChat();
+    if (liveChanged && id === sessionId) renderLiveRows();
     updateComposer();
     // Keep the long poll attached while text is still arriving.
-    if (liveChanged) setTimeout(() => void pollChat(), 60);
+    if (liveChanged || rowsAdded) setTimeout(() => void pollChat(), 60);
   } catch {
     if (!controller.signal.aborted && sessionId === id) {
       chatDelayed = true;
@@ -1686,7 +1910,6 @@ els.showThinking?.addEventListener("change", () => {
 });
 els.target.addEventListener("change", () => els.target.value && void updateTarget("target-set", Number(els.target.value)));
 els.activate.addEventListener("click", () => void updateTarget("target-activate", target.targetTabId));
-els.activateInline?.addEventListener("click", () => void updateTarget("target-activate", target.targetTabId));
 els.session.addEventListener("change", () => { preferredSessionId = ""; selectSession(els.session.value); renderCatalog(); });
 els.newSession.addEventListener("click", () => void createSession());
 els.model.addEventListener("change", () => void changeModel(els.model.value));
@@ -1696,12 +1919,11 @@ els.effortPills?.addEventListener("click", (event) => {
   if (effort) void changeEffort(effort);
 });
 els.stop?.addEventListener("click", () => void stopTurn());
-els.mouseModeToggle?.addEventListener("click", () => void toggleMouseMode());
+els.taskPause?.addEventListener("click", () => void controlTask("pause"));
+els.taskResume?.addEventListener("click", () => void controlTask("resume"));
+els.taskCancel?.addEventListener("click", () => void controlTask("cancel"));
+els.taskDismiss?.addEventListener("click", dismissTaskCard);
 
-els.screenshot.addEventListener("change", () => {
-  screenshotPreferred = els.screenshot.checked;
-  updateComposer();
-});
 els.input.addEventListener("input", () => {
   autoResizeInput();
   updateComposer();
@@ -1773,8 +1995,7 @@ async function start() {
   await autoPinActiveTab();
   setInterval(() => {
     void refreshBridge();
-    // A lease can change in another panel, expire, or detach without a tab event.
-    if (bridgeReady || targetDelayed || mouseModeControl().stop || !target.mouseMode) void refreshTarget();
+    if (bridgeReady || targetDelayed) void refreshTarget();
   }, 4000);
   setInterval(() => void pollChat(), 1000);
 }

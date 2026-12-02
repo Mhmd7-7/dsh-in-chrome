@@ -1,11 +1,12 @@
 {
   "name": "@local/browser-control",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "description": "DSH in Chrome — use a DeepSeek Harness conversation beside a selected Chrome tab.",
   "scripts": {
-    "test": "node --check index.js && node --check extension/background.js && node --check extension/activity.js && node --check extension/sidepanel.js && node --check test/live-panel.mjs && node --check test/browser-workflow-live.mjs && node --check test/cursor-overlay-live.mjs && node test/harness.mjs && node --test test/extension-target-contract.test.mjs test/canvas-smoke.mjs",
+    "test": "node --check index.js && node --check extension/background.js && node --check extension/activity.js && node --check extension/sidepanel.js && node --check test/live-panel.mjs && node --check test/browser-workflow-live.mjs && node --check test/cursor-overlay-live.mjs && node --check test/lessons-fixture.mjs && node --check test/long-task-live.mjs && node test/harness.mjs && node --test test/extension-target-contract.test.mjs test/canvas-smoke.mjs",
+    "test:long-task": "node test/long-task-live.mjs",
     "test:browser-workflow": "node test/browser-workflow-live.mjs",
     "test:cursor-overlay": "node test/cursor-overlay-live.mjs",
     "theme:css": "node tools/theme-css.mjs"

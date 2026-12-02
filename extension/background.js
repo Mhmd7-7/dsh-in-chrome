@@ -9,7 +9,11 @@ import { pageActivity } from "./activity.js";
 const BASE_PATH = "/api/dsh/browser-control";
 const POLL_TIMEOUT_MS = 30_000;
 const RECONNECT_DELAY_MS = 2_000;
+const HELLO_REFRESH_MS = 10_000;
 const TARGET_KEY = "browserTarget";
+const LAST_TARGET_KEY = "browserLastTarget";
+const TASKS_STORAGE_KEY = "browserTasks";
+const TASK_ALARM_PREFIX = "dsh-task:";
 const PANEL_TABS_KEY = "panelTabIds";
 const PANEL_PATH = "sidepanel.html";
 const TARGET_GROUP_STYLE = { title: "DSH", color: "blue" };
@@ -20,15 +24,38 @@ const LOCAL_BRIDGE_ORIGIN = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/;
 let pollLoopActive = false;
 let pollController = null;
 let latestCapture = null;
+let workerRestartPending = true;
+let lastHelloAt = 0;
+let lastHelloKey = "";
+let lastCommandStatus = false;
+let activeTasksCache = [];
 const activationEpochs = new Map();
 const frameEpochs = new Map();
 const navigationEpochs = new Map();
 const browserActions = new Map();
 const ownedDebuggers = new Map();
-const MOUSE_MODE_MS = 10 * 60_000;
 let mouseMode = null;
 let mouseModeWarning = null;
 let mouseModeGeneration = 0;
+const MOUSE_PAUSE_KEY = 'mousePausedPin';
+let pausedMouseRevision;
+let autoMouseUpdates = Promise.resolve();
+
+function pauseAutoMouse(lease) {
+  pausedMouseRevision = lease.bindingRevision;
+  void chrome.storage.session.set({ [MOUSE_PAUSE_KEY]: pausedMouseRevision }).catch(() => {});
+}
+
+function reconcileAutoMouse() {
+  autoMouseUpdates = autoMouseUpdates.then(async () => {
+    const { binding, tab, targetState } = await getTargetStatus();
+    if (!binding || targetState !== 'ready' || !tab.active || tab.status === 'loading' || mouseMode || browserActions.has(tab.id)) return;
+    const paused = (await chrome.storage.session.get(MOUSE_PAUSE_KEY))[MOUSE_PAUSE_KEY];
+    if (binding.revision === paused || binding.revision === pausedMouseRevision) return;
+    await startMouseMode(tab.id, binding.revision);
+  }).catch(() => {}); // A blocked debugger must not break pinning or DOM tools.
+  return autoMouseUpdates;
+}
 let panelUpdates = Promise.resolve();
 
 chrome.debugger?.onDetach.addListener(({ tabId }, reason) => {
@@ -38,6 +65,7 @@ chrome.debugger?.onDetach.addListener(({ tabId }, reason) => {
   ownedDebuggers.delete(tabId);
   if (mouseMode === lease && !lease.releasing) {
     stopBrowserAction(tabId, 'Chrome ended the AI mouse session.');
+    if (reason === 'canceled_by_user') pauseAutoMouse(lease);
     finishMouseMode(lease, reason === 'canceled_by_user' ? 'AI mouse was stopped from Chrome’s debugging notice.' : `Chrome ended AI mouse (${reason}).`);
   }
 });
@@ -47,7 +75,19 @@ function noteNavigation({ tabId, frameId, documentLifecycle }) {
   if (frameId === 0) navigationEpochs.set(tabId, (navigationEpochs.get(tabId) ?? 0) + 1);
   clearCaptureFor(tabId);
 }
-chrome.webNavigation?.onCommitted.addListener(noteNavigation);
+chrome.webNavigation?.onCommitted.addListener((event) => {
+  noteNavigation(event);
+  if (event.frameId === 0 && (!event.documentLifecycle || event.documentLifecycle === 'active')) {
+    void updatePinnedCursor(event.tabId, event.documentId);
+  }
+});
+chrome.webNavigation?.onCompleted?.addListener(({ tabId, frameId, documentId }) => {
+  if (frameId === 0) {
+    void updatePinnedCursor(tabId, documentId);
+    void reconcileAutoMouse();
+    void notifyTaskPageEvent(tabId, "page_event");
+  }
+});
 chrome.webNavigation?.onReferenceFragmentUpdated?.addListener(noteNavigation);
 chrome.webNavigation?.onHistoryStateUpdated?.addListener(noteNavigation);
 chrome.tabs.onZoomChange?.addListener(({ tabId }) => clearCaptureFor(tabId));
@@ -84,11 +124,14 @@ function forgetPanelTab(tabId) {
 
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   activationEpochs.set(windowId, (activationEpochs.get(windowId) ?? 0) + 1);
+  void updatePinnedCursor(tabId);
   if (mouseMode?.windowId === windowId && mouseMode.tabId !== tabId) {
-    void stopMouseMode(mouseMode, 'AI mouse ended when you switched tabs.');
+    void stopMouseMode(mouseMode, 'AI mouse ended when you switched tabs.').then(reconcileAutoMouse);
+  } else {
+    void reconcileAutoMouse();
   }
   for (const [id, action] of browserActions) {
-    if (action.windowId === windowId && id !== tabId) stopBrowserAction(id, "The pinned tab is no longer active.");
+    if (action.windowId === windowId && id !== tabId && !action.allowBackground) stopBrowserAction(id, "The pinned tab is no longer active.");
   }
   void queuePanelUpdate(async () => {
     const [tracked, binding] = await Promise.all([readPanelTabIds(), readTarget()]);
@@ -295,6 +338,22 @@ async function bindPanelToTarget(id, previousId) {
 }
 
 let targetUpdates = Promise.resolve();
+let cursorUpdates = Promise.resolve();
+
+function updatePinnedCursor(tabId, documentId, previousId) {
+  cursorUpdates = cursorUpdates.then(async () => {
+    const binding = await readTarget();
+    if (previousId !== undefined && previousId !== binding?.id) {
+      await inject(previousId, pageActivity, { clearCursor: true }).catch(() => {});
+    }
+    if (!binding || (tabId !== undefined && binding.id !== tabId)) return;
+    const tab = await chrome.tabs.get(binding.id);
+    if (!isWebTab(tab)) return;
+    if ((await readTarget())?.revision !== binding.revision) return;
+    await inject(binding.id, pageActivity, { pinnedCursor: "show", cursorDurationMs: 0 }, { documentId });
+  }).catch(() => {}); // Chrome may block injection on some documents.
+  return cursorUpdates;
+}
 
 function setTarget(id) {
   // Serialize explicit choices from different side panels to avoid stray markers.
@@ -319,7 +378,11 @@ async function applyTarget(id) {
     binding.groupWindowId = previous.groupWindowId;
   }
   await chrome.storage.session.set({ [TARGET_KEY]: binding });
+  let origin = "";
+  try { origin = new URL(tab.url).origin; } catch {}
+  await chrome.storage.local.set?.({ [LAST_TARGET_KEY]: { id, url: tab.url || "", origin, title: tab.title || "", revision: binding.revision, updatedAt: Date.now() } })?.catch?.(() => {});
   latestCapture = null;
+  await updatePinnedCursor(id, undefined, previous?.id);
   if (previous?.id !== id) await releasePreviousGroup(previous);
   if (!isTabId(binding.groupId)) {
     const marker = await markTargetGroup(id);
@@ -342,10 +405,46 @@ function pageSnapshot({ maxElements, selector }) {
   // author a DSH ref, and an old ref cannot resolve in a new document.
   const state = globalThis.__dshBrowserRefs ??= { prefix: crypto.getRandomValues(new Uint32Array(2)).join("-"), next: 0, ids: new WeakMap(), refs: new Map() };
   state.refs.clear();
-  const root = selector ? document.querySelector(selector) : document.body;
+  const deepQueryAll = (scope, sel) => {
+    const out = [];
+    const seen = new Set();
+    const visit = (node) => {
+      if (!node || typeof node.querySelectorAll !== "function") return;
+      if (typeof node.matches === "function" && node.matches(sel) && !seen.has(node)) {
+        seen.add(node);
+        out.push(node);
+      }
+      for (const el of node.querySelectorAll(sel)) {
+        if (!seen.has(el)) {
+          seen.add(el);
+          out.push(el);
+        }
+      }
+      if (typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
+        try {
+          const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+          for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
+            if (cur.shadowRoot) visit(cur.shadowRoot);
+          }
+        } catch { /* ignore mock DOM without full Node interface */ }
+      }
+    };
+    visit(scope);
+    return out;
+  };
+  const deepHit = (x, y) => {
+    let hit = document.elementFromPoint?.(x, y) ?? null;
+    while (hit?.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function") {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  };
+  const root = selector ? (deepQueryAll(document, selector)[0] ?? null) : document.body;
   if (!root) return { url: location.href, title: document.title, viewport: `${innerWidth}x${innerHeight}`, elements: [], truncated: false };
   const interactive = 'a,button,input,textarea,select,summary,[role="button"],[role="link"],[role="checkbox"],[role="tab"],[role="menuitem"],[role="textbox"],[contenteditable="true"],[onclick],[tabindex],iframe';
-  const candidates = root.matches(interactive) ? [root, ...root.querySelectorAll(interactive)] : root.querySelectorAll(interactive);
+  const candidates = deepQueryAll(root, interactive);
   const limit = Math.max(1, Math.min(Number(maxElements) || 120, 300));
   // checkVisibility avoids one full CSSStyleDeclaration per candidate; the
   // getComputedStyle fallback keeps older Chrome behavior.
@@ -372,8 +471,9 @@ function pageSnapshot({ maxElements, selector }) {
       state.ids.set(element, ref);
     }
     state.refs.set(ref, element);
+    const rootNode = typeof element.getRootNode === "function" ? element.getRootNode() : document;
     const labelledBy = (element.getAttribute("aria-labelledby") || "").trim().split(/\s+/).filter(Boolean)
-      .map((id) => document.getElementById(id)?.textContent?.trim() || "").filter(Boolean).join(" ");
+      .map((id) => (rootNode?.getElementById?.(id) ?? document.getElementById?.(id))?.textContent?.trim() || "").filter(Boolean).join(" ");
     const labels = Array.from(element.labels ?? [], (label) => (label.textContent || "").trim()).filter(Boolean).join(" ");
     const raw = labelledBy || element.getAttribute("aria-label") || labels || element.getAttribute("placeholder") || element.textContent ||
       (element instanceof HTMLInputElement && ["submit", "button", "reset"].includes(element.type) ? element.value : "") ||
@@ -386,7 +486,7 @@ function pageSnapshot({ maxElements, selector }) {
       name: String(raw || element.getAttribute("title") || "").replace(/\s+/g, " ").trim().slice(0, 80),
       inViewport: (() => {
         const { left, top, right, bottom } = element.getBoundingClientRect();
-        const hit = document.elementFromPoint?.((Math.max(0, left) + Math.min(innerWidth, right)) / 2,
+        const hit = deepHit((Math.max(0, left) + Math.min(innerWidth, right)) / 2,
           (Math.max(0, top) + Math.min(innerHeight, bottom)) / 2);
         return Boolean(right > 0 && bottom > 0 && left < innerWidth && top < innerHeight && hit && (hit === element || element.contains(hit)));
       })(),
@@ -395,8 +495,37 @@ function pageSnapshot({ maxElements, selector }) {
   return { url: location.href, title: document.title, viewport: `${innerWidth}x${innerHeight}`, elements, truncated: visible.length > elements.length };
 }
 
-function pageClick({ ref, selector, text, phase, key, expectedUrl }) {
+function pageClick({ ref, selector, text, phase, key, expectedUrl, allowBackground }) {
   if (expectedUrl !== undefined && location.href !== expectedUrl) return { found: false };
+  const deepQueryAll = (scope, sel) => {
+    const out = [];
+    const seen = new Set();
+    const visit = (node) => {
+      if (!node || typeof node.querySelectorAll !== "function") return;
+      for (const el of node.querySelectorAll(sel)) {
+        if (!seen.has(el)) { seen.add(el); out.push(el); }
+      }
+      if (typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
+        try {
+          const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+          for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
+            if (cur.shadowRoot) visit(cur.shadowRoot);
+          }
+        } catch {}
+      }
+    };
+    visit(scope);
+    return out;
+  };
+  const deepHit = (x, y) => {
+    let hit = document.elementFromPoint?.(x, y) ?? null;
+    while (hit?.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function") {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  };
   let element;
   const visible = (item) => {
     const rect = item.getBoundingClientRect();
@@ -406,10 +535,10 @@ function pageClick({ ref, selector, text, phase, key, expectedUrl }) {
   const labelOf = (item) => String(item.getAttribute("aria-label") || item.innerText || item.value || item.getAttribute("title") || "").replace(/\s+/g, " ").trim();
   if (phase !== "locate") element = globalThis.__dshClickCandidate?.key === key ? globalThis.__dshClickCandidate.element : null;
   else if (ref) element = globalThis.__dshBrowserRefs?.refs.get(ref);
-  else if (selector) element = [...document.querySelectorAll(selector)].find(visible);
+  else if (selector) element = deepQueryAll(document, selector).find(visible);
   else if (text) {
-    const scope = document.querySelectorAll('a,button,[role="button"],[role="link"],[role="menuitem"],[role="tab"],summary,input[type="submit"],input[type="button"]');
-    element = [...scope].find((item) => visible(item) && labelOf(item) === text);
+    const scope = deepQueryAll(document, 'a,button,[role="button"],[role="link"],[role="menuitem"],[role="tab"],summary,input[type="submit"],input[type="button"]');
+    element = scope.find((item) => visible(item) && labelOf(item) === text);
   }
   if (!element?.isConnected || !visible(element)) return { found: false };
   const target = (labelOf(element) || element.tagName.toLowerCase()).slice(0, 60);
@@ -422,7 +551,7 @@ function pageClick({ ref, selector, text, phase, key, expectedUrl }) {
     const { left, right, top, bottom } = element.getBoundingClientRect();
     const x = (Math.max(0, left) + Math.min(innerWidth, right)) / 2;
     const y = (Math.max(0, top) + Math.min(innerHeight, bottom)) / 2;
-    const hit = document.elementFromPoint(x, y);
+    const hit = deepHit(x, y);
     // A local hit in an iframe does not prove its embedding rectangle is visible.
     if (window !== window.top || (hit !== element && !element.contains(hit))) {
       element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
@@ -433,8 +562,8 @@ function pageClick({ ref, selector, text, phase, key, expectedUrl }) {
   const box = element.getBoundingClientRect();
   const x = (Math.max(0, box.left) + Math.min(innerWidth, box.right)) / 2;
   const y = (Math.max(0, box.top) + Math.min(innerHeight, box.bottom)) / 2;
-  const hit = document.elementFromPoint(x, y);
-  if (hit !== element && !element.contains(hit)) return { found: false, blocked: true };
+  const hit = deepHit(x, y);
+  if (!allowBackground && hit !== element && !element.contains(hit)) return { found: false, blocked: true };
   const options = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y };
   element.dispatchEvent(new PointerEvent("pointerdown", { ...options, pointerId: 1, pointerType: "mouse", isPrimary: true, buttons: 1 }));
   const focus = element.dispatchEvent(new MouseEvent("mousedown", { ...options, buttons: 1 }));
@@ -445,16 +574,40 @@ function pageClick({ ref, selector, text, phase, key, expectedUrl }) {
   return { target, point: { x, y } };
 }
 
-function pageType({ ref, selector, text, submit, clear }) {
+function pageType({ ref, selector, text, submit, clear, phase }) {
+  const deepQuery = (scope, sel) => {
+    const direct = scope?.querySelector?.(sel);
+    if (direct) return direct;
+    if (typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
+      try {
+        const walker = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT);
+        for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
+          if (cur.shadowRoot) {
+            const found = deepQuery(cur.shadowRoot, sel);
+            if (found) return found;
+          }
+        }
+      } catch {}
+    }
+    return null;
+  };
   const element = ref
     ? globalThis.__dshBrowserRefs?.refs.get(ref)
     : selector
-      ? document.querySelector(selector)
+      ? deepQuery(document, selector)
       : document.activeElement;
-  if (!element?.isConnected) return { error: ref ? "Snapshot ref is stale or missing. Take a fresh DOM snapshot." : "element not found" };
+  if (!element?.isConnected) {
+    if (phase === "locate") return { found: false };
+    return { error: ref ? "Snapshot ref is stale or missing. Take a fresh DOM snapshot." : "element not found" };
+  }
   const supportedInput = element instanceof HTMLInputElement && ["email", "number", "password", "search", "tel", "text", "url"].includes(element.type);
-  if (!element.isContentEditable && !supportedInput && !(element instanceof HTMLTextAreaElement)) return { error: "element is not a text input" };
-  if (element.disabled || element.readOnly || element.closest('[aria-disabled="true"],[inert]')) return { error: "element is not editable" };
+  if (!element.isContentEditable && !supportedInput && !(element instanceof HTMLTextAreaElement)) {
+    return phase === "locate" ? { found: true, invalid: "element is not a text input" } : { error: "element is not a text input" };
+  }
+  if (element.disabled || element.readOnly || element.closest('[aria-disabled="true"],[inert]')) {
+    return phase === "locate" ? { found: true, invalid: "element is not editable" } : { error: "element is not editable" };
+  }
+  if (phase === "locate") return { found: true };
   element.scrollIntoView({ block: "center", behavior: "instant" });
   element.focus({ preventScroll: true });
   const value = String(text ?? "");
@@ -482,21 +635,73 @@ function pageType({ ref, selector, text, submit, clear }) {
       element.form.requestSubmit();
     }
   }
+  const box = typeof element.getBoundingClientRect === "function" ? element.getBoundingClientRect() : null;
+  const rect = box && Number.isFinite(box.x) && Number.isFinite(box.y) && box.width > 0 && box.height > 0
+    ? { x: box.x, y: box.y, width: box.width, height: box.height } : undefined;
   const label = String(element.getAttribute("aria-label") || element.getAttribute("placeholder") || element.tagName).replace(/\s+/g, " ").trim().slice(0, 60);
-  return { target: label || element.tagName.toLowerCase() };
+  return { found: true, target: label || element.tagName.toLowerCase(), ...(rect ? { rect } : {}) };
 }
 
 function pageRead({ selector, maxChars }) {
-  const element = selector ? document.querySelector(selector) : document.body;
+  const deepQuery = (scope, sel) => {
+    const direct = scope?.querySelector?.(sel);
+    if (direct) return direct;
+    if (typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
+      try {
+        const walker = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT);
+        for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
+          if (cur.shadowRoot) {
+            const found = deepQuery(cur.shadowRoot, sel);
+            if (found) return found;
+          }
+        }
+      } catch {}
+    }
+    return null;
+  };
+  const collectText = (root) => {
+    const parts = [];
+    const base = String(root?.innerText || "").trim();
+    if (base) parts.push(base);
+    if (typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
+      try {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+        for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
+          if (cur.shadowRoot) {
+            const inner = String(cur.shadowRoot.textContent || "").trim();
+            if (inner && !base.includes(inner)) parts.push(inner);
+          }
+        }
+      } catch {}
+    }
+    return parts.join("\n");
+  };
+  const element = selector ? deepQuery(document, selector) : document.body;
   if (!element) return { url: location.href, title: document.title, text: "(selector not found)" };
   const limit = Math.max(200, Math.min(Number(maxChars) || 8000, 40000));
-  const text = String(element.innerText || "").replace(/\n{3,}/g, "\n\n").trim().slice(0, limit);
+  const text = collectText(element).replace(/\n{3,}/g, "\n\n").trim().slice(0, limit);
   return { url: location.href, title: document.title, text };
 }
 
 function pageScroll({ direction, amount, ref, selector, probe, expectedUrl }) {
   if (expectedUrl !== undefined && location.href !== expectedUrl) return { found: false };
-  const element = ref ? globalThis.__dshBrowserRefs?.refs.get(ref) : selector ? document.querySelector(selector) : document.scrollingElement;
+  const deepQuery = (scope, sel) => {
+    const direct = scope?.querySelector?.(sel);
+    if (direct) return direct;
+    if (typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
+      try {
+        const walker = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT);
+        for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
+          if (cur.shadowRoot) {
+            const found = deepQuery(cur.shadowRoot, sel);
+            if (found) return found;
+          }
+        }
+      } catch {}
+    }
+    return null;
+  };
+  const element = ref ? globalThis.__dshBrowserRefs?.refs.get(ref) : selector ? deepQuery(document, selector) : document.scrollingElement;
   if (!element?.isConnected) return { found: false };
   if (probe) return { found: true, url: location.href };
   const horizontal = direction === "left" || direction === "right";
@@ -505,10 +710,48 @@ function pageScroll({ direction, amount, ref, selector, probe, expectedUrl }) {
   const before = { x: element.scrollLeft, y: element.scrollTop };
   element.scrollBy({ left: horizontal ? delta : 0, top: horizontal ? 0 : delta, behavior: "instant" });
   const after = { x: element.scrollLeft, y: element.scrollTop };
-  return { found: true, before, after, moved: before.x !== after.x || before.y !== after.y };
+  let point;
+  if (element === document.scrollingElement) {
+    point = { x: Math.round(innerWidth / 2), y: Math.round(innerHeight / 2) };
+  } else if (typeof element.getBoundingClientRect === "function") {
+    const box = element.getBoundingClientRect();
+    const x = (Math.max(0, box.left) + Math.min(innerWidth, box.right)) / 2;
+    const y = (Math.max(0, box.top) + Math.min(innerHeight, box.bottom)) / 2;
+    if (Number.isFinite(x) && Number.isFinite(y)) point = { x: Math.round(x), y: Math.round(y) };
+  }
+  return { found: true, before, after, moved: before.x !== after.x || before.y !== after.y, ...(point ? { point } : {}) };
 }
 
 function pageEvidence({ selector, text, playback, requireInView }) {
+  const deepQueryAll = (scope, sel) => {
+    const out = [];
+    const seen = new Set();
+    const visit = (node) => {
+      if (!node || typeof node.querySelectorAll !== "function") return;
+      for (const el of node.querySelectorAll(sel)) {
+        if (!seen.has(el)) { seen.add(el); out.push(el); }
+      }
+      if (typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
+        try {
+          const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+          for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
+            if (cur.shadowRoot) visit(cur.shadowRoot);
+          }
+        } catch {}
+      }
+    };
+    visit(scope);
+    return out;
+  };
+  const deepHit = (x, y) => {
+    let hit = document.elementFromPoint?.(x, y) ?? null;
+    while (hit?.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function") {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  };
   const shown = (node) => {
     const r = node.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && (node.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) ??
@@ -519,13 +762,22 @@ function pageEvidence({ selector, text, playback, requireInView }) {
     const x = (Math.max(0, r.left) + Math.min(innerWidth, r.right)) / 2;
     const y = (Math.max(0, r.top) + Math.min(innerHeight, r.bottom)) / 2;
     if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return false;
-    const hit = document.elementFromPoint(x, y);
+    const hit = deepHit(x, y);
     return hit === node || node.contains(hit);
   };
-  if (selector) return { match: [...document.querySelectorAll(selector)].some((node) => shown(node) && (!requireInView || inView(node))) };
+  if (selector) return { match: deepQueryAll(document, selector).some((node) => shown(node) && (!requireInView || inView(node))) };
   if (text) {
     const body = document.body;
-    if (!String(body?.innerText || "").replace(/\s+/g, " ").includes(text)) return { match: false };
+    const fullText = [String(body?.innerText || "")];
+    if (typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
+      try {
+        const w = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT);
+        for (let cur = w.nextNode(); cur; cur = w.nextNode()) {
+          if (cur.shadowRoot) fullText.push(String(cur.shadowRoot.textContent || ""));
+        }
+      } catch {}
+    }
+    if (!fullText.join(" ").replace(/\s+/g, " ").includes(text)) return { match: false };
     if (!requireInView) return { match: true };
     const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -535,7 +787,7 @@ function pageEvidence({ selector, text, playback, requireInView }) {
         if ([...range.getClientRects()].some((r) => {
           const x = (Math.max(0, r.left) + Math.min(innerWidth, r.right)) / 2;
           const y = (Math.max(0, r.top) + Math.min(innerHeight, r.bottom)) / 2;
-          const hit = document.elementFromPoint(x, y);
+          const hit = deepHit(x, y);
           return hit === node.parentElement || node.parentElement.contains(hit);
         })) return { match: true };
       }
@@ -544,15 +796,185 @@ function pageEvidence({ selector, text, playback, requireInView }) {
   }
   if (!playback) return { match: false };
   const ids = globalThis.__dshMediaIds ??= { items: new WeakMap(), next: 0 };
-  const videos = [...document.querySelectorAll('video,audio')].filter(shown).slice(0, 24).map((media) => {
+  const videos = deepQueryAll(document, 'video,audio').filter(shown).slice(0, 24).map((media) => {
     if (!ids.items.has(media)) ids.items.set(media, ++ids.next);
     return { id: ids.items.get(media), time: media.currentTime, playing: !media.paused && !media.ended };
   });
-  const pause = [...document.querySelectorAll('button,[role="button"],input[type="button"]')].some((node) => {
+  const pause = deepQueryAll(document, 'button,[role="button"],input[type="button"]').some((node) => {
     const name = node.getAttribute("aria-label") || node.getAttribute("title") || node.innerText || node.value || "";
     return /^pause(?:\b|$)/i.test(name.trim()) && shown(node) && inView(node);
   });
   return { pause, videos };
+}
+
+async function pageEval({ code, mode = "eval", timeoutMs = 10000, taskId = "", monitorId = "" }) {
+  const serialize = (value, depth = 0) => {
+    if (value === null || value === undefined || typeof value === "boolean" || typeof value === "number" || typeof value === "string") return value;
+    if (typeof value === "bigint") return value.toString();
+    if (depth > 5) return "[MaxDepth]";
+    if (Array.isArray(value)) return value.slice(0, 200).map((item) => serialize(item, depth + 1));
+    if (value instanceof Error) return { name: value.name, message: value.message };
+    if (typeof Element !== "undefined" && value instanceof Element) {
+      return { tag: value.tagName.toLowerCase(), id: value.id || undefined, text: String(value.textContent || "").trim().slice(0, 120) };
+    }
+    if (typeof value === "object") {
+      const out = {};
+      let count = 0;
+      for (const [k, v] of Object.entries(value)) {
+        if (++count > 100) break;
+        if (typeof v !== "function" && typeof v !== "symbol") out[k] = serialize(v, depth + 1);
+      }
+      return out;
+    }
+    return String(value);
+  };
+  const dshQueryAll = (selector, root = document) => {
+    const out = [];
+    const seen = new Set();
+    const visit = (node) => {
+      if (!node || typeof node.querySelectorAll !== "function") return;
+      for (const el of node.querySelectorAll(selector)) {
+        if (!seen.has(el)) { seen.add(el); out.push(el); }
+      }
+      if (typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
+        try {
+          const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+          for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
+            if (cur.shadowRoot) visit(cur.shadowRoot);
+          }
+        } catch {}
+      }
+    };
+    visit(root);
+    return out;
+  };
+  const dshQuery = (selector, root = document) => dshQueryAll(selector, root)[0] ?? null;
+  const dshDeepText = (root = document.body) => {
+    const parts = [];
+    const base = String(root?.innerText || "").trim();
+    if (base) parts.push(base);
+    if (root && typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
+      try {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+        for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
+          if (cur.shadowRoot) {
+            const inner = String(cur.shadowRoot.textContent || "").trim();
+            if (inner && !base.includes(inner)) parts.push(inner);
+          }
+        }
+      } catch {}
+    }
+    return parts.join("\n");
+  };
+
+  const monitors = globalThis.__dshMonitors ??= new Map();
+  const key = monitorId || (taskId ? `task:${taskId}` : "default");
+
+  if (mode === "poll_monitor") {
+    const entry = monitors.get(key);
+    if (!entry) return { mode, monitorId: key, monitorStatus: "missing", value: { missing: true, monitorId: key } };
+    return {
+      mode,
+      monitorId: key,
+      monitorStatus: entry.status,
+      value: entry.status === "error" ? { error: entry.error } : serialize(entry.value),
+      ...(entry.error ? { error: entry.error } : {}),
+    };
+  }
+  if (mode === "stop_monitor") {
+    const entry = monitors.get(key);
+    if (entry) {
+      entry.controller?.abort();
+      entry.status = "stopped";
+      monitors.delete(key);
+    }
+    return { mode, monitorId: key, monitorStatus: "stopped", value: { stopped: Boolean(entry), monitorId: key } };
+  }
+
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const compile = (source) => {
+    const trimmed = String(source ?? "").trim();
+    try {
+      return new AsyncFunction("dshQuery", "dshQueryAll", "dshDeepText", "signal", `"use strict"; return (\n${trimmed}\n);`);
+    } catch {
+      return new AsyncFunction("dshQuery", "dshQueryAll", "dshDeepText", "signal", `"use strict";\n${trimmed}`);
+    }
+  };
+
+  let fn;
+  try {
+    fn = compile(code);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (/unsafe-eval|Content Security Policy|EvalError/i.test(msg)) {
+      return { cspBlocked: true, error: msg };
+    }
+    return { error: msg };
+  }
+
+  if (mode === "start_monitor") {
+    const previous = monitors.get(key);
+    previous?.controller?.abort();
+    const controller = new AbortController();
+    const entry = {
+      id: key,
+      taskId,
+      status: "running",
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+      value: null,
+      error: null,
+      controller,
+    };
+    monitors.set(key, entry);
+    const timer = setTimeout(() => {
+      if (entry.status !== "running") return;
+      controller.abort();
+      entry.status = "timeout";
+      entry.error = `Monitor "${key}" timed out after ${timeoutMs} ms.`;
+      entry.updatedAt = Date.now();
+    }, timeoutMs);
+    Promise.resolve()
+      .then(() => fn(dshQuery, dshQueryAll, dshDeepText, controller.signal))
+      .then((res) => {
+        clearTimeout(timer);
+        if (entry.status !== "running") return;
+        entry.status = "completed";
+        entry.value = serialize(res);
+        entry.updatedAt = Date.now();
+      })
+      .catch((error) => {
+        clearTimeout(timer);
+        if (entry.status !== "running") return;
+        entry.status = "error";
+        entry.error = error instanceof Error ? error.message : String(error);
+        entry.updatedAt = Date.now();
+      });
+    return { mode, monitorId: key, monitorStatus: "running", value: { started: true, monitorId: key } };
+  }
+
+  const controller = new AbortController();
+  let timer;
+  try {
+    const value = await Promise.race([
+      Promise.resolve().then(() => fn(dshQuery, dshQueryAll, dshDeepText, controller.signal)),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error(`browser_eval timed out after ${timeoutMs} ms.`));
+        }, timeoutMs);
+      }),
+    ]);
+    return { mode, value: serialize(value), url: location.href };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (/unsafe-eval|Content Security Policy|EvalError/i.test(msg)) {
+      return { cspBlocked: true, error: msg };
+    }
+    return { error: msg, url: location.href };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ------------------------------------------------------------------ commands
@@ -842,10 +1264,10 @@ async function takeSnapshot(tabId, args, action) {
   return { ...main, inaccessibleFrames, elements: elements.slice(0, limit), truncated: elements.length > limit || rows.some(({result}) => result?.truncated) };
 }
 
-async function browserAction({ tab, binding }, deadlineAt, remote, work) {
+async function browserAction({ tab, binding }, deadlineAt, remote, work, { allowBackground = false } = {}) {
   if (browserActions.has(tab.id)) throw new Error('Another DSH browser action is already running in this tab.');
   const controller = new AbortController();
-  const action = { actionId: crypto.randomUUID(), windowId: tab.windowId, controller, stopRemote: remote?.stop, check: () => {
+  const action = { actionId: crypto.randomUUID(), windowId: tab.windowId, allowBackground, controller, stopRemote: remote?.stop, check: () => {
     controller.signal.throwIfAborted();
     assertDeadline(deadlineAt);
   } };
@@ -870,9 +1292,10 @@ async function browserAction({ tab, binding }, deadlineAt, remote, work) {
     action.check();
     if (beforeEffect) await probe();
     const live = await chrome.tabs.get(tab.id);
-    await assertSamePin(binding, deadlineAt);
+    if (binding) await assertSamePin(binding, deadlineAt);
+    else assertDeadline(deadlineAt);
     action.check();
-    if (!live.active || live.windowId !== tab.windowId || (activationEpochs.get(tab.windowId) ?? 0) !== epoch) {
+    if (!allowBackground && (!live.active || live.windowId !== tab.windowId || (activationEpochs.get(tab.windowId) ?? 0) !== epoch)) {
       throw new Error('The pinned tab must stay active in its Chrome window. Use Activate target and retry.');
     }
     if (!isWebTab(live)) throw new Error('The pinned tab is not an HTTP(S) page.');
@@ -1114,7 +1537,7 @@ function mouseModeState(tabId) {
   const lease = mouseMode && mouseMode.tabId === tabId ? mouseMode : null;
   return {
     active: Boolean(lease?.ready),
-    ...(lease ? { tabId: lease.tabId, expiresAt: lease.expiresAt, starting: !lease.ready && !lease.stopRequested,
+    ...(lease ? { tabId: lease.tabId, starting: !lease.ready && !lease.stopRequested,
       stopping: Boolean(lease.stopRequested && lease.stopPromise), needsStop: Boolean(lease.stopRequested && !lease.stopPromise) } : {}),
     ...(mouseModeWarning && mouseModeWarning.tabId === tabId ? { warning: mouseModeWarning.message } : {}),
   };
@@ -1125,11 +1548,10 @@ function finishMouseMode(lease, warning) {
   mouseMode = null;
   mouseModeGeneration++;
   mouseModeWarning = warning ? { tabId: lease.tabId, message: warning } : null;
-  clearTimeout(lease.timer);
   clearCaptureFor(lease.tabId);
   // A late overlay from this lease must be removed without clearing a new lease's pointer.
   void Promise.resolve(lease.cursorUpdate).finally(() => {
-    if (!mouseMode || mouseMode === lease) return inject(lease.tabId, pageActivity, { clearCursor: true }, lease.cursorDocument).catch(() => {});
+    if (!mouseMode || mouseMode === lease) return updatePinnedCursor(lease.tabId);
   }).catch(() => {});
 }
 
@@ -1151,15 +1573,16 @@ function stopMouseMode(lease, reason) {
   return lease.stopPromise;
 }
 
-async function startMouseMode(tabId) {
+async function startMouseMode(tabId, expectedRevision) {
   const generation = mouseModeGeneration;
   const { tab, binding } = await requireTarget(tabId);
+  if (expectedRevision !== undefined && binding.revision !== expectedRevision) throw new Error('The pinned target changed before AI mouse started.');
   if (generation !== mouseModeGeneration) throw new Error('AI mouse was stopped before it started.');
   if (!tab.active || tab.status === 'loading') throw new Error('Activate the pinned tab and wait for it to finish loading before starting AI mouse.');
   if (browserActions.has(tabId)) throw new Error('Wait for the current browser action to finish before starting AI mouse.');
   if (mouseMode) throw new Error('Stop the current AI mouse session before starting another.');
   const epoch = activationEpochs.get(tab.windowId) ?? 0;
-  const lease = { tabId, windowId: tab.windowId, bindingRevision: binding.revision, expiresAt: Date.now() + MOUSE_MODE_MS };
+  const lease = { tabId, windowId: tab.windowId, bindingRevision: binding.revision };
   mouseMode = lease;
   mouseModeGeneration++;
   mouseModeWarning = null;
@@ -1174,7 +1597,6 @@ async function startMouseMode(tabId) {
       throw new Error('AI mouse was stopped or the active pinned tab changed.');
     }
     lease.ready = true;
-    lease.timer = setTimeout(() => void stopMouseMode(lease, 'AI mouse ended after 10 minutes.'), Math.max(0, lease.expiresAt - Date.now()));
     return mouseModeState(tabId);
   } catch (error) {
     await stopMouseMode(lease);
@@ -1183,11 +1605,13 @@ async function startMouseMode(tabId) {
 }
 
 async function dispatchCoordinates(tabId, action, coordinate, delivery, moveOnly = false) {
-  const keep = mouseMode?.tabId === tabId ? mouseMode : null;
-  if (keep && Date.now() >= keep.expiresAt) {
-    void stopMouseMode(keep, 'AI mouse ended after 10 minutes.');
-    throw new Error('AI mouse expired. No pointer input was sent.');
+  const binding = await readTarget();
+  const paused = (await chrome.storage.session.get(MOUSE_PAUSE_KEY))[MOUSE_PAUSE_KEY];
+  action.check();
+  if (binding?.id === tabId && (paused === binding.revision || pausedMouseRevision === binding.revision)) {
+    throw new Error('AI mouse was stopped. Pin the tab again before sending pointer input.');
   }
+  const keep = mouseMode?.tabId === tabId ? mouseMode : null;
   if (keep && (!keep.ready || keep.stopRequested)) throw new Error('AI mouse is starting or stopping. Recheck its status before sending input.');
   const lease = keep ?? { tabId };
   if (!keep) await attachDebugger(lease);
@@ -1226,7 +1650,11 @@ async function dispatchCoordinates(tabId, action, coordinate, delivery, moveOnly
     }
   }
   if (!action.controller.signal.aborted && (!keep || mouseMode === keep)) {
-    const cursorUpdate = inject(tabId, pageActivity, { cursor: coordinate.point, cursorDurationMs: keep ? 0 : 1500 }, coordinate.before).catch(() => {});
+    const cursorUpdate = cursorUpdates = cursorUpdates.then(async () => {
+      const binding = await readTarget();
+      if (action.controller.signal.aborted || binding?.id !== tabId) return;
+      await inject(tabId, pageActivity, { cursor: { ...coordinate.point, kind: moveOnly ? 'move' : 'click' }, cursorDurationMs: 1500, pinnedCursor: 'update' }, coordinate.before);
+    }).catch(() => {});
     if (keep) {
       keep.cursorDocument = coordinate.before;
       keep.cursorUpdate = cursorUpdate;
@@ -1247,6 +1675,17 @@ async function moveAction(target, args, action) {
     if (delivery.cleanupWarning) throw new Error(`${error.message} ${delivery.cleanupWarning}`);
     throw error;
   }
+}
+
+function showCursorFeedback(tabId, action, cursor, frame) {
+  if (!cursor || !Number.isFinite(cursor.x) || !Number.isFinite(cursor.y)) return;
+  if (action?.allowBackground || action?.controller?.signal?.aborted) return;
+  if (frame && frame.frameId !== undefined && frame.frameId !== 0) return;
+  cursorUpdates = cursorUpdates.then(async () => {
+    const binding = await readTarget();
+    if (action?.controller?.signal?.aborted || binding?.id !== tabId) return;
+    await inject(tabId, pageActivity, { cursor, cursorDurationMs: 1500, pinnedCursor: "update" }, frame);
+  }).catch(() => {});
 }
 
 async function clickAction(target, args, action) {
@@ -1280,7 +1719,7 @@ async function clickAction(target, args, action) {
       mainDocument = hit.main.documentId;
       await action.guard(true);
       clearCaptureFor(tab.id);
-      const candidate = { key, expectedUrl: row.result.url };
+      const candidate = { key, expectedUrl: row.result.url, allowBackground: action.allowBackground === true };
       await inject(tab.id, pageClick, { ...candidate, phase: 'reveal' }, row);
       delivery.target = row.result.target;
       proceed = async () => {
@@ -1293,6 +1732,7 @@ async function clickAction(target, args, action) {
         }
         delivery.dispatched = true;
         await action.show(null, row, result.point);
+        showCursorFeedback(tab.id, action, { ...result.point, kind: 'click' }, row);
       };
     }
     before = await action.guard();
@@ -1313,6 +1753,289 @@ async function clickAction(target, args, action) {
     if (delivery.outcome !== 'verified') delivery.evidence = `${error.message} Inspect the current state before trying again.`;
   }
   return delivery;
+}
+
+// --------------------------------------------------- eval & durable tasks
+
+async function cdpEvalInTab(tabId, code, timeoutMs = 10_000) {
+  const api = chrome.debugger;
+  if (!api?.attach || !api?.sendCommand) {
+    throw new Error("Page CSP blocked script execution and Chrome debugger fallback is unavailable.");
+  }
+  const existing = ownedDebuggers.get(tabId);
+  const lease = existing ?? { tabId };
+  if (!existing) await attachDebugger(lease);
+  const helpers = `
+    const dshQueryAll = (selector, root = document) => {
+      const out = [], seen = new Set();
+      const visit = (node) => {
+        if (!node || typeof node.querySelectorAll !== "function") return;
+        for (const el of node.querySelectorAll(selector)) { if (!seen.has(el)) { seen.add(el); out.push(el); } }
+        if (typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
+          try {
+            const w = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+            for (let c = w.nextNode(); c; c = w.nextNode()) if (c.shadowRoot) visit(c.shadowRoot);
+          } catch {}
+        }
+      };
+      visit(root); return out;
+    };
+    const dshQuery = (selector, root = document) => dshQueryAll(selector, root)[0] ?? null;
+    const dshDeepText = (root = document.body) => {
+      const parts = [];
+      const base = String(root?.innerText || "").trim();
+      if (base) parts.push(base);
+      if (root && typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
+        try {
+          const w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+          for (let c = w.nextNode(); c; c = w.nextNode()) {
+            if (c.shadowRoot) {
+              const inner = String(c.shadowRoot.textContent || "").trim();
+              if (inner && !base.includes(inner)) parts.push(inner);
+            }
+          }
+        } catch {}
+      }
+      return parts.join("\\n");
+    };`;
+  const source = String(code ?? "").trim();
+  const evaluate = (body) => api.sendCommand({ tabId }, "Runtime.evaluate", {
+    expression: `(async () => {${helpers}\n"use strict";\n${body}\n})()`,
+    awaitPromise: true,
+    returnByValue: true,
+    timeout: timeoutMs,
+  });
+  try {
+    // Try expression form first (matches pageEval), falling back to statement body on SyntaxError.
+    let res = await evaluate(`return (\n${source}\n);`);
+    if (res?.exceptionDetails) {
+      const cls = res.exceptionDetails.exception?.className || "";
+      const desc = res.exceptionDetails.exception?.description || res.exceptionDetails.text || "";
+      if (cls === "SyntaxError" || /SyntaxError/i.test(desc)) {
+        res = await evaluate(`${source}\n`);
+      }
+    }
+    if (res?.exceptionDetails) {
+      const msg = res.exceptionDetails.exception?.description || res.exceptionDetails.text || "CDP evaluation threw an exception.";
+      return { error: msg };
+    }
+    return { value: res?.result?.value };
+  } finally {
+    if (!existing) await releaseDebugger(lease).catch(() => {});
+  }
+}
+
+async function runEvalInFrame(tabId, frame, args) {
+  const world = args.world === "ISOLATED" ? "ISOLATED" : "MAIN";
+  const target = frame?.documentId ? { tabId, documentIds: [frame.documentId] } : { tabId, frameIds: [frame?.frameId ?? 0] };
+  const [entry] = await chrome.scripting.executeScript({
+    target,
+    world,
+    func: pageEval,
+    args: [{
+      code: args.code ?? "",
+      mode: args.mode ?? "eval",
+      timeoutMs: args.timeoutMs ?? 10_000,
+      taskId: args.taskId ?? "",
+      monitorId: args.monitorId ?? "",
+    }],
+  });
+  const result = entry?.result;
+  if (result?.cspBlocked && (frame?.frameId ?? 0) === 0 && world === "MAIN" && (args.mode ?? "eval") === "eval") {
+    const fallback = await cdpEvalInTab(tabId, args.code, args.timeoutMs ?? 10_000);
+    return { frameId: 0, frameUrl: frame?.url || "", mode: "eval", ...fallback };
+  }
+  return {
+    frameId: frame?.frameId ?? 0,
+    frameUrl: frame?.url || result?.url || "",
+    ...(result ?? { error: entry?.error || "Target document unavailable." }),
+  };
+}
+
+async function runEvalCommand(tabId, args) {
+  const inventory = await chrome.webNavigation?.getAllFrames({ tabId }).catch(() => []) ?? [];
+  const activeFrames = inventory.filter((frame) => frame.documentLifecycle !== "prerender" && frame.documentLifecycle !== "cached");
+  if (args.allFrames === true) {
+    const root = activeFrames.find((frame) => frame.frameId === 0) ?? { frameId: 0 };
+    const children = activeFrames.filter((frame) => frame.frameId !== 0);
+    let inaccessibleFrames = Math.max(0, children.length - 32);
+    const frames = [];
+    for (const frame of [root, ...children.slice(0, 32)]) {
+      try {
+        const res = await runEvalInFrame(tabId, frame, args);
+        frames.push({ frameId: res.frameId, url: res.frameUrl || frame.url || "", value: res.value, ...(res.error ? { error: res.error } : {}), ...(res.monitorStatus ? { monitorStatus: res.monitorStatus } : {}) });
+      } catch (error) {
+        if (frame.frameId === 0) throw error;
+        inaccessibleFrames += 1;
+      }
+    }
+    return { mode: args.mode ?? "eval", frames, inaccessibleFrames };
+  }
+  const targetFrameId = Number.isInteger(args.frameId) ? args.frameId : 0;
+  const frame = activeFrames.find((item) => item.frameId === targetFrameId) ?? { frameId: targetFrameId };
+  return await runEvalInFrame(tabId, frame, args);
+}
+
+async function resolveTaskTab({ tabId, pageUrl, pageOrigin }) {
+  if (isTabId(tabId)) {
+    const direct = await chrome.tabs.get(tabId).catch(() => null);
+    if (direct && isWebTab(direct)) return direct;
+  }
+  const allTabs = await chrome.tabs.query({}).catch(() => []);
+  const webTabs = allTabs.filter((tab) => isTabId(tab.id) && isWebTab(tab));
+  if (typeof pageUrl === "string" && pageUrl) {
+    const exact = webTabs.find((tab) => tab.url === pageUrl);
+    if (exact) return exact;
+    const baseNoHash = pageUrl.split("#")[0];
+    const noHash = webTabs.find((tab) => tab.url.split("#")[0] === baseNoHash);
+    if (noHash) return noHash;
+    try {
+      const targetUrl = new URL(pageUrl);
+      const samePath = webTabs.filter((tab) => {
+        try {
+          const candidate = new URL(tab.url);
+          return candidate.origin === targetUrl.origin && candidate.pathname === targetUrl.pathname;
+        } catch {
+          return false;
+        }
+      });
+      if (samePath.length === 1) return samePath[0];
+    } catch {}
+    return null;
+  }
+  if (typeof pageOrigin === "string" && pageOrigin) {
+    const sameOrigin = webTabs.filter((tab) => {
+      try { return new URL(tab.url).origin === pageOrigin; } catch { return false; }
+    });
+    if (sameOrigin.length === 1) return sameOrigin[0];
+  }
+  return null;
+}
+
+async function runTaskCheckCommand(args) {
+  const tab = await resolveTaskTab(args);
+  if (!tab) {
+    return { tabMissing: true, message: "بانتظار التبويب — target page tab is not open yet." };
+  }
+  if (tab.status === "loading") {
+    return { tabId: tab.id, url: tab.url, title: tab.title, value: { ready: false, summary: "Page is still loading.", statusText: "بانتظار تحميل الصفحة" } };
+  }
+  const evalResult = await runEvalCommand(tab.id, {
+    code: args.code ?? "",
+    mode: args.monitorId && !String(args.code ?? "").trim() ? "poll_monitor" : "eval",
+    frameId: args.frameId,
+    allFrames: args.allFrames,
+    world: args.world ?? "MAIN",
+    timeoutMs: args.timeoutMs ?? 10_000,
+    taskId: args.taskId ?? "",
+    monitorId: args.monitorId ?? "",
+  });
+  let monitorStatus = evalResult.monitorStatus;
+  if (args.monitorId && !monitorStatus && String(args.code ?? "").trim()) {
+    const polled = await runEvalCommand(tab.id, {
+      code: "",
+      mode: "poll_monitor",
+      frameId: args.frameId,
+      world: args.world ?? "MAIN",
+      taskId: args.taskId ?? "",
+      monitorId: args.monitorId,
+    }).catch(() => null);
+    if (polled?.monitorStatus) monitorStatus = polled.monitorStatus;
+  }
+  const value = Array.isArray(evalResult.frames)
+    ? { frames: evalResult.frames, ready: evalResult.frames.some((f) => f.value === true || f.value?.ready === true || f.value?.done === true) }
+    : evalResult.value;
+  return {
+    tabId: tab.id,
+    url: tab.url,
+    title: tab.title,
+    value,
+    ...(evalResult.error ? { error: evalResult.error } : {}),
+    ...(monitorStatus ? { monitorStatus } : {}),
+  };
+}
+
+async function syncTaskAlarms(tasks) {
+  if (!Array.isArray(tasks)) return;
+  activeTasksCache = tasks;
+  await chrome.storage.local.set?.({ [TASKS_STORAGE_KEY]: tasks })?.catch?.(() => {});
+  if (!chrome.alarms?.getAll) return;
+  try {
+    const desired = new Map();
+    for (const task of tasks) {
+      if ((task.status === "waiting" || task.status === "waiting_for_tab") && Number.isFinite(task.nextCheckAt)) {
+        desired.set(`${TASK_ALARM_PREFIX}${task.id}:${task.generation}`, Math.max(Date.now() + 1_000, task.nextCheckAt));
+      }
+    }
+    const existing = await chrome.alarms.getAll();
+    for (const alarm of existing) {
+      if (alarm.name.startsWith(TASK_ALARM_PREFIX) && !desired.has(alarm.name)) {
+        await chrome.alarms.clear(alarm.name).catch(() => {});
+      }
+    }
+    for (const [name, when] of desired) {
+      chrome.alarms.create(name, { when });
+    }
+  } catch {
+    // Ignore alarms API unavailability in lightweight mock environments.
+  }
+}
+
+async function loadCachedTasks() {
+  if (activeTasksCache.length > 0) return activeTasksCache;
+  try {
+    const stored = (await chrome.storage.local.get(TASKS_STORAGE_KEY))[TASKS_STORAGE_KEY];
+    if (Array.isArray(stored)) activeTasksCache = stored;
+  } catch {}
+  return activeTasksCache;
+}
+
+async function postTaskWake(taskId, generation, reason = "alarm") {
+  const config = await readConfig();
+  if (!config.paired) return;
+  try {
+    await fetch(`${config.origin}${BASE_PATH}/task-wake`, {
+      method: "POST",
+      redirect: "error",
+      headers: { "content-type": "application/json", "x-dsh-token": config.token },
+      body: JSON.stringify({ taskId, generation, reason }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    // Reconnect loop will reconcile once bridge is reachable.
+  }
+}
+
+async function notifyTaskPageEvent(tabId, reason = "page_event") {
+  const tasks = await loadCachedTasks();
+  for (const task of tasks) {
+    if ((task.status === "waiting" || task.status === "waiting_for_tab") && task.tabId === tabId) {
+      void postTaskWake(task.id, task.generation, reason);
+    }
+  }
+}
+
+async function requireCommandTarget(args, deadlineAt) {
+  if (args?.allowBackground === true && isTabId(args?.tabId)) {
+    const binding = await readTarget();
+    if (binding?.id === args.tabId) {
+      const target = await requireTarget(args.tabId);
+      await assertSamePin(target.binding, deadlineAt);
+      return target;
+    }
+    const tasks = await loadCachedTasks();
+    const ownedByTask = tasks.some((task) => task.tabId === args.tabId);
+    if (ownedByTask) {
+      const tab = await chrome.tabs.get(args.tabId).catch(() => null);
+      if (!tab) throw new Error("The task tab is closed.");
+      if (!isWebTab(tab)) throw new Error("The task tab is not an HTTP(S) page.");
+      assertDeadline(deadlineAt);
+      return { binding: null, targetState: "ready", tab };
+    }
+  }
+  const target = await requireTarget(args?.tabId);
+  await assertSamePin(target.binding, deadlineAt);
+  return target;
 }
 
 async function executeCommand(op, args, deadlineAt, remote) {
@@ -1348,9 +2071,16 @@ async function executeCommand(op, args, deadlineAt, remote) {
     return { tabs: [], note: `closed ${tab.id}` };
   }
 
-  const target = await requireTarget(args.tabId);
-  const { tab, binding } = target;
-  await assertSamePin(binding, deadlineAt);
+  if (op === "task_check") {
+    return await runTaskCheckCommand(args ?? {});
+  }
+
+  const target = await requireCommandTarget(args, deadlineAt);
+  const { tab } = target;
+  const allowBackground = args.allowBackground === true;
+  if (op === "eval") {
+    return await runEvalCommand(tab.id, args);
+  }
   if (op === "navigate") {
     if (!isWebUrl(args.url)) throw new Error("Navigation requires an absolute HTTP(S) URL.");
     validateCondition(args.waitFor);
@@ -1369,7 +2099,7 @@ async function executeCommand(op, args, deadlineAt, remote) {
       }, args.waitFor ? 'the requested content after navigation' : 'navigation to finish');
       const page = await readAfterAction(tab.id, action);
       return { url: loaded.url ?? update.url ?? args.url, title: loaded.title ?? '', page, snapshot: await takeSnapshot(tab.id, {}, action) };
-    });
+    }, { allowBackground });
   }
   if (op === "snapshot") {
     validateCondition(args.waitFor);
@@ -1378,15 +2108,39 @@ async function executeCommand(op, args, deadlineAt, remote) {
     return await browserAction(target, deadlineAt, remote, async (action) => {
       await readiness(tab.id, action, args, async () => (await evidence(tab.id, args.waitFor, action, Boolean(args.scroll))).some(({result}) => result?.match), 'the requested snapshot target');
       return await takeSnapshot(tab.id, { maxElements: args.maxElements, selector: args.selector }, action);
-    });
+    }, { allowBackground });
   }
-  if (op === "click") return await browserAction(target, deadlineAt, remote, (action) => clickAction(target, args, action));
+  if (op === "click") {
+    const pointMode = [args.x, args.y, args.captureId, args.coordinateSpace, args.imageWidth, args.imageHeight].some((v) => v !== undefined);
+    return await browserAction(target, deadlineAt, remote, (action) => clickAction(target, args, action), { allowBackground: allowBackground && !pointMode });
+  }
   if (op === "move") return await browserAction(target, deadlineAt, remote, (action) => moveAction(target, args, action));
   if (op === "type") {
-    clearCaptureFor(tab.id);
-    const payload = await runInPage(tab.id, pageType, { ref: args.ref, selector: args.selector, text: args.text, submit: args.submit === true, clear: args.clear !== false });
-    const after = await settleAfterAction(tab.id, tab.url);
-    return { ...payload, page: after === null ? null : await readAfterAction(tab.id) };
+    return await browserAction(target, deadlineAt, remote, async (action) => {
+      await action.show('Typing…');
+      await action.guard(true);
+      clearCaptureFor(tab.id);
+      const onlyMain = !args.ref && !args.selector;
+      const { rows } = await scanFrames(tab.id, pageType, { ref: args.ref, selector: args.selector, phase: "locate" }, onlyMain, action.check);
+      const matched = rows.find(({ result }) => result?.found === true);
+      if (matched?.result?.invalid) throw new Error(matched.result.invalid);
+      const allMissed = rows.length > 0 && rows.every(({ result }) => result?.found === false);
+      if (!matched && allMissed) {
+        throw new Error(args.ref ? "Snapshot ref is stale or missing. Take a fresh DOM snapshot." : "element not found");
+      }
+      const targetFrame = matched ?? rows[0];
+      await action.guard(true);
+      const { result: payload } = await inject(tab.id, pageType, {
+        ref: args.ref, selector: args.selector, text: args.text, submit: args.submit === true, clear: args.clear !== false,
+      }, targetFrame);
+      if (payload?.rect) {
+        const { x, y, width, height } = payload.rect;
+        showCursorFeedback(tab.id, action, { x: Math.round(x + width / 2), y: Math.round(y + height / 2), kind: "type", rect: payload.rect }, targetFrame);
+      }
+      const after = await settleAfterAction(tab.id, tab.url);
+      action.check();
+      return { ...(payload ?? {}), page: after === null ? null : await readAfterAction(tab.id, action) };
+    }, { allowBackground });
   }
   if (op === "scroll") {
     validateCondition(args.waitFor);
@@ -1394,13 +2148,16 @@ async function executeCommand(op, args, deadlineAt, remote) {
     return await browserAction(target, deadlineAt, remote, async (action) => {
       await action.show('Scrolling…');
       const payload = await readiness(tab.id, action, args, () => scrollOnce(tab.id, args, action, true).then((result) => result.found && result), 'the scroll target');
+      if (payload?.point) {
+        showCursorFeedback(tab.id, action, { ...payload.point, kind: "scroll", direction: args.direction });
+      }
       if (args.waitFor) {
         await readiness(tab.id, action, args, async () => (await evidence(tab.id, args.waitFor, action)).some(({result}) => result?.match), 'the requested content after scrolling');
       } else await sleep(150, action.controller.signal);
       await action.guard();
       const snapshot = await takeSnapshot(tab.id, {}, action);
       return { ...payload, snapshot, page: await readAfterAction(tab.id, action) };
-    });
+    }, { allowBackground });
   }
   if (op === "read") return await runInPage(tab.id, pageRead, { selector: args.selector, maxChars: args.maxChars });
   if (op === "screenshot") return await captureTarget(target, deadlineAt);
@@ -1428,22 +2185,42 @@ async function pollOnce(config) {
   const timer = setTimeout(() => controller.abort(), POLL_TIMEOUT_MS);
   try {
     const target = await getTargetStatus();
-    const windows = await chrome.windows.getAll({ populate: false }).catch(() => []);
-    const hello = await fetch(`${config.origin}${BASE_PATH}/hello`, {
-      method: "POST",
-      redirect: "error",
-      headers: { "content-type": "application/json", "x-dsh-token": config.token },
-      body: JSON.stringify({ ...publicTarget(target), protocol: PROTOCOL, version: chrome.runtime.getManifest().version, windowCount: windows.length }),
-      signal: controller.signal,
-    });
-    if (!hello.ok) throw new Error(`bridge responded ${hello.status}`);
-    const helloData = await hello.json().catch(() => ({}));
+    const targetSummary = publicTarget(target);
+    const targetKey = JSON.stringify([targetSummary.targetTabId, targetSummary.targetState, targetSummary.tab?.url ?? "", targetSummary.tab?.active ?? false]);
+    const needsHello = workerRestartPending || lastHelloAt === 0 || targetKey !== lastHelloKey || (Date.now() - lastHelloAt >= HELLO_REFRESH_MS);
+    if (needsHello) {
+      const windows = await chrome.windows.getAll({ populate: false }).catch(() => []);
+      const hello = await fetch(`${config.origin}${BASE_PATH}/hello`, {
+        method: "POST",
+        redirect: "error",
+        headers: { "content-type": "application/json", "x-dsh-token": config.token },
+        body: JSON.stringify({
+          ...targetSummary,
+          protocol: PROTOCOL,
+          version: chrome.runtime.getManifest().version,
+          windowCount: windows.length,
+          includeTasks: true,
+          ...(workerRestartPending ? { workerRestarted: true } : {}),
+        }),
+        signal: controller.signal,
+      });
+      if (!hello.ok) throw new Error(`bridge responded ${hello.status}`);
+      workerRestartPending = false;
+      lastHelloAt = Date.now();
+      lastHelloKey = targetKey;
+      const helloData = await hello.json().catch(() => ({}));
+      lastCommandStatus = helloData?.commandStatus === true;
+      if (Array.isArray(helloData?.tasks)) void syncTaskAlarms(helloData.tasks);
+    }
     const response = await fetch(`${config.origin}${BASE_PATH}/poll?protocol=${PROTOCOL}`, { redirect: "error", headers: { "x-dsh-token": config.token }, signal: controller.signal });
-    if (!response.ok) throw new Error(`bridge responded ${response.status}`);
+    if (!response.ok) {
+      lastHelloAt = 0;
+      throw new Error(`bridge responded ${response.status}`);
+    }
     const payload = await response.json();
     if (payload.type !== "command" || controller.signal.aborted) return;
     clearTimeout(timer);
-    const remote = helloData?.commandStatus === true ? Object.assign(async () => {
+    const remote = lastCommandStatus ? Object.assign(async () => {
       const response = await fetch(`${config.origin}${BASE_PATH}/command-status?id=${encodeURIComponent(payload.id)}`, {
         redirect: 'error', headers: { 'x-dsh-token': config.token }, signal: AbortSignal.timeout(1000),
       });
@@ -1461,6 +2238,9 @@ async function pollOnce(config) {
     } catch (error) {
       await postResult(config, payload.id, false, undefined, error instanceof Error ? error.message : String(error));
     }
+  } catch (error) {
+    if (error?.name !== "AbortError") lastHelloAt = 0;
+    throw error;
   } finally {
     clearTimeout(timer);
     if (pollController === controller) pollController = null;
@@ -1514,11 +2294,24 @@ chrome.runtime.onInstalled.addListener(async () => {
 
 chrome.runtime.onStartup.addListener(() => {
   configureSidePanel();
+  workerRestartPending = true;
+  void loadCachedTasks().then((tasks) => syncTaskAlarms(tasks));
   void ensurePollLoop();
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "dsh-keepalive") void ensurePollLoop();
+  if (alarm.name === "dsh-keepalive") {
+    void ensurePollLoop();
+    return;
+  }
+  if (alarm.name.startsWith(TASK_ALARM_PREFIX)) {
+    const rest = alarm.name.slice(TASK_ALARM_PREFIX.length);
+    const sep = rest.lastIndexOf(":");
+    const taskId = sep > 0 ? rest.slice(0, sep) : rest;
+    const generation = sep > 0 ? Number.parseInt(rest.slice(sep + 1), 10) : undefined;
+    void ensurePollLoop();
+    void postTaskWake(taskId, Number.isInteger(generation) ? generation : undefined, "alarm");
+  }
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -1531,7 +2324,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     const tabId = sender.tab.id;
     action.controller.abort(new Error('Stopped by the user. Do not continue the browser workflow.'));
-    if (mouseMode?.tabId === tabId) void stopMouseMode(mouseMode);
+    if (mouseMode?.tabId === tabId) {
+      pauseAutoMouse(mouseMode);
+      void stopMouseMode(mouseMode);
+    }
     void action.stopRemote?.().catch(() => {});
     sendResponse({ ok: true });
     return false;
@@ -1545,6 +2341,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const token = String(message.token ?? "").trim();
         if (!LOCAL_BRIDGE_ORIGIN.test(origin) || token.length < 32) throw new Error("Enter the local bridge URL and token from the DSH pairing file.");
         await chrome.storage.local.set({ origin, token });
+        lastHelloAt = 0;
         pollController?.abort();
         void ensurePollLoop();
         sendResponse({ ok: true });
@@ -1552,12 +2349,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       if (message?.type === 'mouse-mode-start') {
         if (!isTabId(message.tabId)) throw new Error('Select the active target tab before starting AI mouse.');
-        sendResponse({ ok: true, mouseMode: await startMouseMode(message.tabId) });
+        await requireTarget(message.tabId);
+        await reconcileAutoMouse();
+        sendResponse({ ok: true, mouseMode: mouseModeState(message.tabId) });
         return;
       }
       if (message?.type === 'mouse-mode-stop') {
         mouseModeGeneration++;
-        if (mouseMode && (message.tabId === undefined || mouseMode.tabId === message.tabId)) await stopMouseMode(mouseMode);
+        if (mouseMode && (message.tabId === undefined || mouseMode.tabId === message.tabId)) {
+          pauseAutoMouse(mouseMode);
+          await stopMouseMode(mouseMode);
+        }
         sendResponse({ ok: true, mouseMode: mouseModeState(message.tabId) });
         return;
       }
@@ -1578,12 +2380,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (message?.type === "target-set") {
         const data = await setTarget(message.tabId);
         // Publish the changed target promptly without creating a second poller.
+        lastHelloAt = 0;
         pollController?.abort();
+        await reconcileAutoMouse();
         sendResponse({ ok: true, ...data });
         return;
       }
       if (message?.type === "target-activate") {
         await executeCommand("tabs", { action: "activate", tabId: message.tabId });
+        sendResponse({ ok: true });
+        return;
+      }
+      if (message?.type === "tasks-sync") {
+        await syncTaskAlarms(Array.isArray(message.tasks) ? message.tasks : []);
         sendResponse({ ok: true });
         return;
       }
@@ -1596,4 +2405,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 configureSidePanel();
+void updatePinnedCursor();
+void reconcileAutoMouse();
 void ensurePollLoop();

@@ -84,6 +84,19 @@ $env:DSH_TEST_PROVIDER = "google-antigravity"; $env:DSH_TEST_MODEL = "antigravit
 node test/live-panel.mjs
 ```
 
+## Model request scope regression (local fixtures)
+
+[request-scope-live.mjs](<../test/request-scope-live.mjs>) starts a disposable DSH `0.2.2-rc.5` Web Host, a real docked extension panel in Chromium, and a synthetic OpenAI-compatible endpoint. For each version it sends an ordinary prompt, then a panel prompt in the same conversation, then another ordinary prompt. The endpoint captures the serialized request bodies and scripts read, click, and navigation; the runner verifies the browser state and the tool results returned to the model. It uses no live user profile or production endpoint.
+
+```powershell
+$env:DSH_TEST_CLI = "$env:LOCALAPPDATA\dsh-0.2.2-rc.5\node_modules\@deepseek-ai\dsh\lib\bin.js"
+$env:DSH_TEST_CHROME = "$env:LOCALAPPDATA\ms-playwright\chromium-1228\chrome-win64\chrome.exe"
+$env:DSH_TEST_PLAYWRIGHT = "$env:APPDATA\npm\node_modules\rea-agents\node_modules\playwright-core"
+node test/request-scope-live.mjs 5785e96
+```
+
+The captured UTF-8 body byte counts are exact; the text-density token estimate is not provider tokenization. Per-role, page, and result byte projections overlap and should not be added to the full body size.
+
 ## Workflow checks in headed Chromium (local fixtures)
 
 Run on 2026-11-30 with Playwright's bundled Chromium `149.0.7827.55`, the production extension worker, two loopback origins (`127.0.0.1` and `localhost`), and disposable profiles. This is real headed Chrome evidence for the extension workflow, but not the user's installed Chrome profile or an authenticated production page.
