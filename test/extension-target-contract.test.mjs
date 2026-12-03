@@ -301,6 +301,8 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
         case 'chat': result = { ok: true, rows, chatEpoch: state.chatEpoch, live, liveSeq }; break;
         case 'history': result = { ok: true, rows: historyRows, chatEpoch: state.chatEpoch, chatSeq: state.chatSeq }; break;
         case 'tasks': result = { ok: true, tasks: [] }; break;
+        case 'task-interval': result = { ok: true, task: { id: body.taskId, currentIntervalMs: body.intervalMs, checkIntervalMs: body.intervalMs } }; break;
+        case 'task-check-now': result = { ok: true, accepted: true, woken: false }; break;
         default: assert.fail(`Unexpected route ${route}`);
       }
       return { ok: true, json: async () => result };
@@ -1494,4 +1496,86 @@ test('surgical live updates keep committed nodes and open Thinking intact, rende
   assert.ok(pre.children.some((c) => c.className === 'code-lang' && c.textContent === 'js'));
   assert.ok(pre.children.some((c) => c.className === 'code-copy'));
   assert.ok(committedUserNode && committedAssistantNode);
+});
+
+test('browser action status appears in the chat panel instead of injecting an in-page activity banner', async () => {
+  const { setTarget, executeCommand, called, chrome } = mockWorker();
+  await setTarget(11);
+  const broadcasts = [];
+  chrome.runtime.sendMessage = async (msg) => { broadcasts.push(msg); };
+  called.scripts.length = 0;
+
+  await executeCommand('click', { selector: 'button' });
+
+  // No pageActivity call may inject an in-page activity status card on the website.
+  assert.equal(
+    called.scripts.some(({ name, args }) => name === 'pageActivity' && typeof args?.[0]?.status === 'string' && args[0].status.length > 0),
+    false,
+    'browser actions must not inject the floating activity banner on the webpage',
+  );
+  // Activity updates are published to the chat panel (with concise status text) and cleared when done.
+  assert.ok(broadcasts.some((m) => m.type === 'browser-action-activity' && m.activity?.active === true && m.activity?.status === 'Waiting for an accessible DOM match…'));
+  assert.deepEqual(plain(broadcasts.at(-1)), { type: 'browser-action-activity', activity: null });
+
+  // Verify the side panel renders the live browser action in #activityBar with its Stop button.
+  const { elements, run } = mockPanel();
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run('selectSession("session-a"); renderCatalog();');
+  run('browserActionActivity = { active: true, actionId: "act-1", tabId: 11, status: "Waiting for an accessible DOM match…" }; updateComposer();');
+  assert.equal(elements.get('activityBar').hidden, false);
+  assert.equal(elements.get('activityText').textContent, 'Waiting for an accessible DOM match…');
+  assert.equal(elements.get('activityStop').hidden, false);
+
+  run('browserActionActivity = null; updateComposer();');
+  assert.equal(elements.get('activityBar').hidden, true);
+  assert.equal(elements.get('activityStop').hidden, true);
+});
+
+test('pageEval and cdpEvalInTab preserve IIFE return values with trailing semicolons and task card controls wait interval', async () => {
+  const { pageEval, cdpEvalInTab, chrome, globals } = mockWorker();
+  globals.document = { body: { innerText: 'Qwen replied!' }, querySelectorAll: () => [] };
+  globals.location = { href: 'https://chat.qwen.ai/' };
+
+  // IIFE with trailing semicolon — previously fell back to statement mode and returned undefined!
+  const iifeCode = `(() => {\n  const text = document.body.innerText;\n  return { ready: text.includes('Qwen'), summary: text };\n})();`;
+  const evalResult = await pageEval({ code: iifeCode, mode: 'eval', timeoutMs: 2000 });
+  assert.deepEqual(plain(evalResult.value), { ready: true, summary: 'Qwen replied!' });
+
+  // Same for cdpEvalInTab CSP fallback
+  chrome.debugger.sendCommand = async (_target, _method, params) => {
+    const value = await vm.runInNewContext(params.expression, {
+      document: { body: { innerText: 'Qwen replied!' }, querySelectorAll: () => [] },
+      NodeFilter: { SHOW_ELEMENT: 1 },
+    });
+    return { result: { value } };
+  };
+  const cdpResult = await cdpEvalInTab(11, iifeCode);
+  assert.deepEqual(plain(cdpResult.value), { ready: true, summary: 'Qwen replied!' });
+
+  // Side panel task card exposes wait-interval controls and Check now button
+  const { elements, requests, run } = mockPanel();
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run(`sessionId = "session-a"; sessionTasks = [{
+    id: "task_qwen", sessionId: "session-a", status: "waiting", step: "Wait for Qwen",
+    waitingFor: "رد Qwen", checkIntervalMs: 3000, currentIntervalMs: 15000,
+    nextCheckAt: Date.now() + 15000, generation: 1
+  }]; renderTaskCard();`);
+  assert.equal(elements.get('taskCheckNow').hidden, false);
+  assert.equal(elements.get('taskIntervalRow').hidden, false);
+
+  elements.get('taskIntervalInput').value = '8';
+  await elements.get('taskIntervalSet').trigger('click');
+  await new Promise(setImmediate);
+  assert.deepEqual(requests.find((r) => r.route === 'task-interval')?.body, { taskId: 'task_qwen', intervalMs: 8000 });
+
+  run(`sessionTasks = [{
+    id: "task_qwen", sessionId: "session-a", status: "waiting", step: "Wait for Qwen",
+    waitingFor: "رد Qwen", checkIntervalMs: 8000, currentIntervalMs: 8000,
+    nextCheckAt: Date.now() + 8000, generation: 2
+  }]; renderTaskCard();`);
+  await elements.get('taskCheckNow').trigger('click');
+  await new Promise(setImmediate);
+  assert.deepEqual(requests.find((r) => r.route === 'task-check-now')?.body, { taskId: 'task_qwen' });
 });

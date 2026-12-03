@@ -12,6 +12,7 @@ const RECONNECT_DELAY_MS = 2_000;
 const HELLO_REFRESH_MS = 10_000;
 const TARGET_KEY = "browserTarget";
 const LAST_TARGET_KEY = "browserLastTarget";
+const ACTION_ACTIVITY_KEY = "browserActionActivity";
 const TASKS_STORAGE_KEY = "browserTasks";
 const TASK_ALARM_PREFIX = "dsh-task:";
 const PANEL_TABS_KEY = "panelTabIds";
@@ -894,11 +895,18 @@ async function pageEval({ code, mode = "eval", timeoutMs = 10000, taskId = "", m
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const compile = (source) => {
     const trimmed = String(source ?? "").trim();
-    try {
-      return new AsyncFunction("dshQuery", "dshQueryAll", "dshDeepText", "signal", `"use strict"; return (\n${trimmed}\n);`);
-    } catch {
-      return new AsyncFunction("dshQuery", "dshQueryAll", "dshDeepText", "signal", `"use strict";\n${trimmed}`);
+    // Strip trailing semicolons before trying expression mode so IIFEs like
+    // `(() => { ... return { ready: true }; })();` return their value instead
+    // of falling back to statement mode and returning `undefined`.
+    const expr = trimmed.replace(/;+\s*$/, "");
+    if (expr) {
+      try {
+        return new AsyncFunction("dshQuery", "dshQueryAll", "dshDeepText", "signal", `"use strict"; return (\n${expr}\n);`);
+      } catch {
+        // Fall through to statement-body compilation.
+      }
     }
+    return new AsyncFunction("dshQuery", "dshQueryAll", "dshDeepText", "signal", `"use strict";\n${trimmed}`);
   };
 
   let fn;
@@ -1264,20 +1272,39 @@ async function takeSnapshot(tabId, args, action) {
   return { ...main, inaccessibleFrames, elements: elements.slice(0, limit), truncated: elements.length > limit || rows.some(({result}) => result?.truncated) };
 }
 
+function currentActionActivity(tabId) {
+  const active = isTabId(tabId) ? browserActions.get(tabId) : browserActions.values().next().value;
+  if (!active || active.controller.signal.aborted || !active.status) return null;
+  return { active: true, actionId: active.actionId, tabId: active.tabId, status: active.status };
+}
+
+function publishActionActivity(activity) {
+  const value = activity ?? null;
+  void chrome.storage?.session?.set?.({ [ACTION_ACTIVITY_KEY]: value }).catch(() => {});
+  try {
+    chrome.runtime?.sendMessage?.({ type: "browser-action-activity", activity: value })?.catch?.(() => {});
+  } catch { /* side panel may be closed */ }
+}
+
 async function browserAction({ tab, binding }, deadlineAt, remote, work, { allowBackground = false } = {}) {
   if (browserActions.has(tab.id)) throw new Error('Another DSH browser action is already running in this tab.');
   const controller = new AbortController();
-  const action = { actionId: crypto.randomUUID(), windowId: tab.windowId, allowBackground, controller, stopRemote: remote?.stop, check: () => {
+  const action = { actionId: crypto.randomUUID(), tabId: tab.id, windowId: tab.windowId, allowBackground, status: '', controller, stopRemote: remote?.stop, check: () => {
     controller.signal.throwIfAborted();
     assertDeadline(deadlineAt);
   } };
-  const overlays = new Map();
   action.show = async (status, frame, point) => {
     if (controller.signal.aborted) return;
-    try {
-      const entry = await inject(tab.id, pageActivity, { actionId: action.actionId, status, point }, frame);
-      if (status) overlays.set(entry.documentId, entry);
-    } catch { /* Chrome/page may not allow an overlay; never use it as verification. */ }
+    if (typeof status === 'string' && status.trim()) {
+      action.status = status.trim();
+      publishActionActivity({ active: true, actionId: action.actionId, tabId: tab.id, status: action.status });
+    }
+    if (point) {
+      // Only show the non-blocking click marker dot on the page; activity status lives in the chat panel.
+      try {
+        await inject(tab.id, pageActivity, { actionId: action.actionId, point }, frame);
+      } catch { /* Chrome/page may not allow an overlay; never use it as verification. */ }
+    }
   };
   const epoch = activationEpochs.get(tab.windowId) ?? 0;
   let pendingProbe;
@@ -1313,11 +1340,11 @@ async function browserAction({ tab, binding }, deadlineAt, remote, work, { allow
     await action.guard();
     return await work(action);
   } finally {
-    // Keep the registry entry until cleanup ends, so an older overlay/probe cannot stop its successor.
+    // Keep the registry entry until cleanup ends, so an older probe cannot stop its successor.
     controller.abort();
     if (heartbeat) await heartbeat;
-    await Promise.all([...overlays.values()].map((frame) => inject(tab.id, pageActivity, { actionId: action.actionId, clear: true }, frame).catch(() => {})));
     browserActions.delete(tab.id);
+    publishActionActivity(currentActionActivity());
   }
 }
 
@@ -1367,7 +1394,8 @@ async function readiness(tabId, action, { timeoutMs, scroll }, check, descriptio
       // An activity attached to a previous document cannot provide Stop on the new one.
       const doc = (navigationEpochs.get(tabId) ?? 0) + ':' + live.url;
       if (doc !== shownDocument) {
-        await action.show('Waiting for ' + description + '…');
+        const shortStatus = String(description ?? '').split(/[.;](?:\s|$)/)[0].trim();
+        await action.show(`Waiting for ${shortStatus || 'page'}…`);
         shownDocument = doc;
       }
       const value = await check(live);
@@ -1799,6 +1827,7 @@ async function cdpEvalInTab(tabId, code, timeoutMs = 10_000) {
       return parts.join("\\n");
     };`;
   const source = String(code ?? "").trim();
+  const expr = source.replace(/;+\s*$/, "");
   const evaluate = (body) => api.sendCommand({ tabId }, "Runtime.evaluate", {
     expression: `(async () => {${helpers}\n"use strict";\n${body}\n})()`,
     awaitPromise: true,
@@ -1806,8 +1835,9 @@ async function cdpEvalInTab(tabId, code, timeoutMs = 10_000) {
     timeout: timeoutMs,
   });
   try {
-    // Try expression form first (matches pageEval), falling back to statement body on SyntaxError.
-    let res = await evaluate(`return (\n${source}\n);`);
+    // Try expression form first (matches pageEval), stripping trailing semicolons
+    // so IIFEs like `(() => ({ ready: true }))();` return their value.
+    let res = await evaluate(`return (\n${expr || source}\n);`);
     if (res?.exceptionDetails) {
       const cls = res.exceptionDetails.exception?.className || "";
       const desc = res.exceptionDetails.exception?.description || res.exceptionDetails.text || "";
@@ -2317,14 +2347,17 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id) return false;
   if (message?.type === 'browser-action-stop') {
-    const action = browserActions.get(sender.tab?.id);
-    if (sender.frameId !== 0 || !action || action.actionId !== message.actionId || action.controller.signal.aborted) {
+    const fromPanel = sender.url === chrome.runtime.getURL("sidepanel.html");
+    const targetId = fromPanel
+      ? (isTabId(message.tabId) ? message.tabId : browserActions.keys().next().value)
+      : sender.tab?.id;
+    const action = isTabId(targetId) ? browserActions.get(targetId) : null;
+    if ((!fromPanel && sender.frameId !== 0) || !action || (message.actionId && action.actionId !== message.actionId) || action.controller.signal.aborted) {
       sendResponse({ ok: false });
       return false;
     }
-    const tabId = sender.tab.id;
     action.controller.abort(new Error('Stopped by the user. Do not continue the browser workflow.'));
-    if (mouseMode?.tabId === tabId) {
+    if (mouseMode?.tabId === targetId) {
       pauseAutoMouse(mouseMode);
       void stopMouseMode(mouseMode);
     }
@@ -2373,7 +2406,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const available = tabs.filter((tab) => isTabId(tab.id) && isWebTab(tab))
           .sort((left, right) => left.windowId - right.windowId || left.index - right.index)
           .map(describeTab);
-        sendResponse({ ok: true, ...publicTarget(state), groupState: targetGroupState(state), tabs: available, mouseMode: mouseModeState(state.tab?.id) });
+        sendResponse({ ok: true, ...publicTarget(state), groupState: targetGroupState(state), tabs: available, mouseMode: mouseModeState(state.tab?.id), actionActivity: currentActionActivity(state.tab?.id) });
         void ensurePollLoop();
         return;
       }

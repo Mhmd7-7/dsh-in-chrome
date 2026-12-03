@@ -227,6 +227,22 @@
           <div class="task-meta-row" id="taskNextRow" hidden>
             <span id="taskNextLabel" class="task-meta-label">Next check:</span>
             <span id="taskNextCheck" class="task-meta-value"></span>
+            <button id="taskCheckNow" class="chip-btn task-check-now" type="button" hidden>Check now</button>
+          </div>
+          <div class="task-meta-row task-interval-row" id="taskIntervalRow" hidden>
+            <span id="taskIntervalLabel" class="task-meta-label">Wait:</span>
+            <div id="taskIntervalPills" class="task-interval-pills" role="group" aria-label="Check wait interval">
+              <button type="button" class="task-interval-pill" data-ms="2000">2s</button>
+              <button type="button" class="task-interval-pill" data-ms="5000">5s</button>
+              <button type="button" class="task-interval-pill" data-ms="10000">10s</button>
+              <button type="button" class="task-interval-pill" data-ms="30000">30s</button>
+              <button type="button" class="task-interval-pill" data-ms="60000">1m</button>
+              <button type="button" class="task-interval-pill" data-ms="300000">5m</button>
+            </div>
+            <div class="task-interval-custom">
+              <input id="taskIntervalInput" type="number" min="1" max="600" step="1" inputmode="numeric" aria-label="Custom wait time in seconds" placeholder="sec" />
+              <button id="taskIntervalSet" class="chip-btn" type="button">Set</button>
+            </div>
           </div>
         </div>
       </section>
@@ -264,7 +280,8 @@
       <div class="composer-feedback" role="status">
         <div id="activityBar" class="activity-bar" hidden>
           <span class="pulse-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-          <span id="activityText"></span>
+          <span id="activityText" class="activity-text"></span>
+          <button id="activityStop" class="chip-btn activity-stop" type="button" hidden title="Stop current browser action">Stop</button>
         </div>
         <p id="sendStatus" class="hint"></p>
       </div>

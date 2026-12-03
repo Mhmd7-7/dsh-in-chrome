@@ -1299,6 +1299,40 @@ code {
   font-weight: 600;
 }
 
+.activity-bar.is-browser-action {
+  padding: 6px 9px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.activity-bar.is-browser-action .pulse-dots {
+  color: var(--accent);
+}
+
+.activity-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.activity-stop {
+  flex: 0 0 auto;
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--line-strong));
+  background: transparent;
+}
+
+.activity-stop:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
 .pulse-dots {
   display: inline-flex;
   gap: 3px;
@@ -1634,6 +1668,76 @@ button.stop-btn:hover:not(:disabled) {
 .task-meta-value {
   color: var(--fg);
   word-break: break-word;
+}
+
+.task-check-now {
+  margin-inline-start: auto;
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.task-interval-row {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.task-interval-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+}
+
+.task-interval-pill {
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 500;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--fg-soft);
+}
+
+.task-interval-pill:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.task-interval-pill.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.task-interval-custom {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-inline-start: auto;
+}
+
+.task-interval-custom input {
+  width: 52px;
+  padding: 2px 6px;
+  font-size: 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--fg);
+  text-align: center;
+}
+
+.task-interval-custom input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.task-interval-custom .chip-btn {
+  padding: 2px 8px;
+  font-size: 11px;
 }
 
 .msg.task-event {

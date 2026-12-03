@@ -16,10 +16,12 @@ const els = Object.fromEntries([
   "refreshAll", "toggleTheme", "copyPairPath", "toggleTokenVis",
   "settingsBody", "toggleSettings", "summaryTabDot", "summaryTabText", "summaryTabHost", "summaryTargetState", "summaryModelText", "pinActive", "visionBadge",
   "chatToolbar", "chatCount", "copyChat", "clearChat", "quickPrompts", "jumpBottom", "syncStatus",
-  "activityBar", "activityText", "charCount", "keyboardHint", "composerHint", "setupAction",
+  "activityBar", "activityText", "activityStop", "charCount", "keyboardHint", "composerHint", "setupAction",
   "composerDestination", "composerSessionTitle",
   "taskCard", "taskStatusBadge", "taskStep", "taskPause", "taskResume", "taskCancel", "taskDismiss",
-  "taskWaitingRow", "taskWaitingLabel", "taskWaitingFor", "taskVerifiedRow", "taskVerifiedLabel", "taskLastVerified", "taskNextRow", "taskNextLabel", "taskNextCheck",
+  "taskWaitingRow", "taskWaitingLabel", "taskWaitingFor", "taskVerifiedRow", "taskVerifiedLabel", "taskLastVerified",
+  "taskNextRow", "taskNextLabel", "taskNextCheck", "taskCheckNow",
+  "taskIntervalRow", "taskIntervalLabel", "taskIntervalPills", "taskIntervalInput", "taskIntervalSet",
 ].map((id) => [id, document.getElementById(id)]));
 
 let config = { origin: "", token: "", paired: false };
@@ -61,6 +63,7 @@ let uiTheme = "";
 let showThinking = false;
 let sessionTasks = [];
 let taskActionPending = false;
+let browserActionActivity = null;
 const dismissedTasks = new Map();
 let taskCountdownTimer = null;
 const liveElements = new Map();
@@ -453,6 +456,7 @@ async function refreshTarget({ afterUpdate = false, operationError = "" } = {}) 
     const result = await runtime({ type: "target-list" });
     if (generation !== targetRefresh) return;
     target = result;
+    if ("actionActivity" in result) browserActionActivity = result.actionActivity ?? null;
     targetDelayed = false;
     targetError = operationError;
     renderTarget();
@@ -603,6 +607,10 @@ function taskUiStrings() {
       resume: "استئناف",
       cancel: "إلغاء",
       dismiss: "إخفاء",
+      checkNow: "افحص الآن",
+      checking: "جارٍ الفحص…",
+      intervalLabel: "مدة الانتظار:",
+      setInterval: "تطبيق",
       waitingLabel: "ينتظر:",
       verifiedLabel: "آخر تحقق:",
       nextLabel: "الفحص القادم:",
@@ -623,6 +631,10 @@ function taskUiStrings() {
     resume: "Resume",
     cancel: "Cancel",
     dismiss: "Dismiss",
+    checkNow: "Check now",
+    checking: "Checking…",
+    intervalLabel: "Wait:",
+    setInterval: "Set",
     waitingLabel: "Waiting:",
     verifiedLabel: "Last verified:",
     nextLabel: "Next check:",
@@ -655,10 +667,13 @@ function visibleTask() {
   return recent;
 }
 
-function updateTaskCountdownText(task) {
-  if (!els.taskNextCheck || !Number.isFinite(task?.nextCheckAt)) return;
+function updateTaskCountdownText(task, ui = taskUiStrings()) {
+  if (!els.taskNextCheck || !Number.isFinite(task?.nextCheckAt)) return 0;
   const remainingSec = Math.max(0, Math.ceil((task.nextCheckAt - Date.now()) / 1000));
-  els.taskNextCheck.textContent = `${formatTime(task.nextCheckAt)} (${remainingSec}s)`;
+  els.taskNextCheck.textContent = remainingSec > 0
+    ? `${formatTime(task.nextCheckAt)} (${remainingSec}s)`
+    : ui.checking;
+  return remainingSec;
 }
 
 function renderTaskCard() {
@@ -698,23 +713,62 @@ function renderTaskCard() {
     els.taskVerifiedRow.hidden = !verified;
     els.taskLastVerified.textContent = verified;
   }
+  const isWaiting = ["waiting", "waiting_for_tab"].includes(current.status);
   if (els.taskNextRow && els.taskNextCheck) {
-    const hasNext = Number.isFinite(current.nextCheckAt) && ["waiting", "waiting_for_tab"].includes(current.status);
+    const hasNext = Number.isFinite(current.nextCheckAt) && isWaiting;
     els.taskNextRow.hidden = !hasNext;
     if (hasNext) {
-      updateTaskCountdownText(current);
+      const remaining = updateTaskCountdownText(current, ui);
       if (isRealDom()) {
+        let refreshedAtZero = false;
         const tick = () => {
           const live = visibleTask();
           if (!live || live.id !== current.id || !["waiting", "waiting_for_tab"].includes(live.status) || !Number.isFinite(live.nextCheckAt)) {
             stopTaskCountdown();
             return;
           }
-          updateTaskCountdownText(live);
+          const left = updateTaskCountdownText(live, ui);
+          if (left <= 0 && !refreshedAtZero) {
+            refreshedAtZero = true;
+            // Refresh shortly after 0s so the card immediately reflects the executed check.
+            taskCountdownTimer = setTimeout(() => {
+              void refreshTasks();
+              void pollChat();
+            }, 700);
+            return;
+          }
           taskCountdownTimer = setTimeout(tick, 1_000);
         };
-        taskCountdownTimer = setTimeout(tick, 1_000);
+        taskCountdownTimer = setTimeout(tick, remaining > 0 ? 1_000 : 700);
       }
+    }
+  }
+  if (els.taskCheckNow) {
+    els.taskCheckNow.textContent = ui.checkNow;
+    els.taskCheckNow.hidden = !isWaiting;
+    els.taskCheckNow.disabled = taskActionPending || !bridgeReady;
+  }
+  const canAdjustWait = ["waiting", "waiting_for_tab", "paused"].includes(current.status);
+  if (els.taskIntervalRow) {
+    els.taskIntervalRow.hidden = !canAdjustWait;
+    if (els.taskIntervalLabel) els.taskIntervalLabel.textContent = ui.intervalLabel;
+    if (els.taskIntervalSet) {
+      els.taskIntervalSet.textContent = ui.setInterval;
+      els.taskIntervalSet.disabled = taskActionPending || !bridgeReady;
+    }
+    const activeMs = Number(current.currentIntervalMs || current.checkIntervalMs || 0);
+    if (els.taskIntervalInput) {
+      els.taskIntervalInput.disabled = taskActionPending || !bridgeReady;
+      if (document.activeElement !== els.taskIntervalInput && activeMs > 0) {
+        els.taskIntervalInput.placeholder = `${Math.round(activeMs / 1000)}s`;
+      }
+    }
+    for (const pill of els.taskIntervalPills?.querySelectorAll?.(".task-interval-pill") ?? []) {
+      const ms = Number(pill.getAttribute?.("data-ms"));
+      const active = ms === activeMs;
+      toggleClass(pill, "active", active);
+      pill.setAttribute?.("aria-pressed", String(active));
+      pill.disabled = taskActionPending || !bridgeReady;
     }
   }
   const isTerminal = ["completed", "failed", "cancelled"].includes(current.status);
@@ -794,14 +848,14 @@ async function refreshTasks() {
   }
 }
 
-async function controlTask(action) {
+async function controlTask(action, extraBody = {}) {
   const current = sessionTasks.find((t) => ["running", "waiting", "waiting_for_tab", "paused", "failed"].includes(t.status))
     ?? sessionTasks[0];
   if (!current || taskActionPending || !bridgeReady) return;
   taskActionPending = true;
   renderTaskCard();
   try {
-    await api(`/task-${action}`, { body: { taskId: current.id }, timeoutMs: STOP_TIMEOUT_MS });
+    await api(`/task-${action}`, { body: { taskId: current.id, ...extraBody }, timeoutMs: STOP_TIMEOUT_MS });
     await refreshTasks();
     void pollChat();
   } catch (error) {
@@ -810,6 +864,17 @@ async function controlTask(action) {
     taskActionPending = false;
     renderTaskCard();
   }
+}
+
+async function setTaskIntervalMs(intervalMs) {
+  const ms = Math.round(Number(intervalMs));
+  if (!Number.isFinite(ms) || ms < 500 || ms > 600_000) {
+    setSendStatus("Enter a wait time between 1 and 600 seconds.", true);
+    return;
+  }
+  setSendStatus("");
+  if (els.taskIntervalInput) els.taskIntervalInput.value = "";
+  await controlTask("interval", { intervalMs: ms });
 }
 
 function selectSession(id) {
@@ -960,6 +1025,14 @@ async function changeEffort(effortId) {
   }
 }
 
+async function stopBrowserActionNow() {
+  const active = browserActionActivity;
+  if (!active?.active) return;
+  try {
+    await runtime({ type: "browser-action-stop", tabId: active.tabId, actionId: active.actionId });
+  } catch { /* action may have already finished */ }
+}
+
 async function stopTurn() {
   const id = sessionId;
   if (!id || els.stop.disabled || els.stop.hidden) return;
@@ -969,6 +1042,7 @@ async function stopTurn() {
   stopPending = true;
   setSendStatus("");
   updateComposer();
+  void stopBrowserActionNow();
   try {
     const { accepted } = await api("/cancel", { body: { sessionId: id }, timeoutMs: STOP_TIMEOUT_MS });
     if (revision !== configRevision) return;
@@ -1739,18 +1813,31 @@ function updateComposer() {
   }
 
   const stopUnconfirmed = stopDeadline !== undefined && !awaitingStop;
+  const activeBrowserAction = browserActionActivity?.active && typeof browserActionActivity.status === "string"
+    && (!target.targetTabId || !browserActionActivity.tabId || browserActionActivity.tabId === target.targetTabId)
+    ? browserActionActivity : null;
   const activity = stopPending ? "Requesting a stop in DSH…"
     : awaitingStop ? "Stop requested. Waiting for DSH…"
     : stopUnconfirmed ? "Stop not confirmed. Check DSH or try Stop again."
     : sendPending ? (autoScreenshot ? "Capturing the pinned viewport…" : "Sending to DSH…")
+    : activeBrowserAction ? activeBrowserAction.status
     : newSessionPending ? "Creating a DSH conversation…"
     : preferredSessionId ? "Loading the new conversation…"
     : modelPending ? "Updating the model…"
     : awaitingReply ? "Waiting for the DSH reply…"
     : busy ? "This DSH conversation is running a turn…"
     : "";
+  const showBrowserAction = Boolean(activeBrowserAction && activity === activeBrowserAction.status);
   els.activityBar.hidden = !activity || Boolean(els.sendStatus.textContent);
-  if (els.activityText.textContent !== activity) els.activityText.textContent = activity;
+  toggleClass(els.activityBar, "is-browser-action", showBrowserAction);
+  if (els.activityText.textContent !== activity) {
+    els.activityText.textContent = activity;
+    els.activityText.title = activity;
+  }
+  if (els.activityStop) {
+    els.activityStop.hidden = !showBrowserAction;
+    els.activityStop.disabled = stopPending;
+  }
   renderEffort();
   renderSyncStatus();
 }
@@ -1919,10 +2006,31 @@ els.effortPills?.addEventListener("click", (event) => {
   if (effort) void changeEffort(effort);
 });
 els.stop?.addEventListener("click", () => void stopTurn());
+els.activityStop?.addEventListener("click", () => {
+  void stopBrowserActionNow();
+  if (bridgeReady && sessionId && !stopPending) void stopTurn();
+});
 els.taskPause?.addEventListener("click", () => void controlTask("pause"));
 els.taskResume?.addEventListener("click", () => void controlTask("resume"));
 els.taskCancel?.addEventListener("click", () => void controlTask("cancel"));
 els.taskDismiss?.addEventListener("click", dismissTaskCard);
+els.taskCheckNow?.addEventListener("click", () => void controlTask("check-now"));
+els.taskIntervalPills?.addEventListener("click", (event) => {
+  const button = event.target?.closest?.(".task-interval-pill");
+  const ms = Number(button?.getAttribute?.("data-ms"));
+  if (Number.isFinite(ms)) void setTaskIntervalMs(ms);
+});
+els.taskIntervalSet?.addEventListener("click", () => {
+  const secs = Number(els.taskIntervalInput?.value);
+  if (Number.isFinite(secs)) void setTaskIntervalMs(secs * 1000);
+});
+els.taskIntervalInput?.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    const secs = Number(els.taskIntervalInput?.value);
+    if (Number.isFinite(secs)) void setTaskIntervalMs(secs * 1000);
+  }
+});
 
 els.input.addEventListener("input", () => {
   autoResizeInput();
@@ -1981,6 +2089,16 @@ for (const event of [chrome.tabs.onCreated, chrome.tabs.onRemoved, chrome.tabs.o
   chrome.tabs.onAttached, chrome.tabs.onDetached, chrome.tabs.onReplaced]) event?.addListener(onTabsChanged);
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "session" && changes.browserTarget) onTabsChanged();
+  if (area === "session" && changes.browserActionActivity) {
+    browserActionActivity = changes.browserActionActivity.newValue ?? null;
+    updateComposer();
+  }
+});
+chrome.runtime?.onMessage?.addListener?.((message) => {
+  if (message?.type === "browser-action-activity") {
+    browserActionActivity = message.activity ?? null;
+    updateComposer();
+  }
 });
 
 async function start() {

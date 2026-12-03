@@ -1358,6 +1358,96 @@ try {
     host.end(main, 59);
   });
 
+  await scenario("conversation titles unwrap DSH sessionTitle snapshot objects, session/title events, and first user messages", async () => {
+    // 1) Real DSH SessionTitleService.get() returns { title, source, ... }, not a plain string.
+    const originalGet = host.ctx.get("sessionTitle").get;
+    try {
+      host.ctx.get("sessionTitle").get = (session) => session === main.session
+        ? { title: "Summarize pricing table", source: { kind: "provider", provider: "llm" } }
+        : undefined;
+      other.session.snapshotEvents = () => [
+        { type: "user/message", time: 1000, data: { source: { kind: "user" }, content: [text("ابيك تروح تشوف وش تقدر تحسن في هذا المشروع")] } },
+        { type: "assistant/message", time: 2000, data: { message: { content: [text("تم فحص المشروع.")] } } },
+      ];
+      const listed = (await sessions()).sessions;
+      assert.equal(listed.find((s) => s.id === main.session.id)?.title, "Summarize pricing table");
+      assert.equal(listed.find((s) => s.id === other.session.id)?.title, "ابيك تروح تشوف وش تقدر تحسن في هذا المشروع");
+
+      // Also verify GET /history reads real DSH user/message events (event.data.content)
+      const hist = expect(await request(`/history?sessionId=${encodeURIComponent(other.session.id)}&limit=10`), 200).body;
+      assert.deepEqual(hist.rows.map(({ kind, text: body }) => ({ kind, body })), [
+        { kind: "user", body: "ابيك تروح تشوف وش تقدر تحسن في هذا المشروع" },
+        { kind: "assistant", body: "تم فحص المشروع." },
+      ]);
+
+      // 2) A committed session/title event overrides the first-message fallback even if sessionTitle.get() returns undefined.
+      other.session.snapshotEvents = () => [
+        { type: "user/message", time: 1000, data: { source: { kind: "user" }, content: [text("First prompt text")] } },
+        { type: "session/title", time: 1500, data: { title: "Project code review" } },
+      ];
+      const listed2 = (await sessions()).sessions;
+      assert.equal(listed2.find((s) => s.id === other.session.id)?.title, "Project code review");
+    } finally {
+      host.ctx.get("sessionTitle").get = originalGet;
+      delete other.session.snapshotEvents;
+    }
+  });
+
+  await scenario("user can update task wait interval via POST /task-interval and trigger immediate check via POST /task-check-now", async () => {
+    const reqId = randomUUID();
+    expect(await chrome.exchange(ask({ requestId: reqId }), ["status", { tabId: TAB.id }], readStep()), 200);
+    host.claim(main, 60);
+    const out = await callTool("task_wait", {
+      step: "Wait for Qwen reply",
+      waitingFor: "Qwen reply",
+      successCondition: "Reply visible",
+      checkCode: "(() => ({ ready: false }))();",
+      checkIntervalMs: 3000,
+      backoffFactor: 2,
+      maxIntervalMs: 30000,
+    });
+    const taskId = out.match(/Task (task_[0-9a-f]+)/)?.[1];
+    host.end(main, 60);
+
+    // User sets fixed wait interval to 12 seconds -> locks cadence (no backoff stretching) and bumps generation
+    const updated = expect(await post("/task-interval", { taskId, intervalMs: 12_000 }), 200).body;
+    assert.equal(updated.task.checkIntervalMs, 12_000);
+    assert.equal(updated.task.currentIntervalMs, 12_000);
+    assert.equal(updated.task.generation, 2);
+
+    // Pending check keeps the user-chosen 12s interval instead of doubling
+    const pending = await chrome.exchange(
+      post("/task-check-now", { taskId }),
+      ["task_check", {
+        taskId, tabId: TAB.id, pageUrl: PAGE.url, pageOrigin: "https://chat.qwen.ai",
+        code: "(() => ({ ready: false }))();", world: "MAIN", allowBackground: true,
+      }, { tabId: TAB.id, url: PAGE.url, title: PAGE.title, value: { ready: false, summary: "Still typing" } }],
+    );
+    expect(pending, 200);
+    assert.equal(pending.body.woken, false);
+    assert.equal(pending.body.task.currentIntervalMs, 12_000, "user-chosen interval stays fixed");
+    assert.equal(pending.body.task.lastVerified, "Still typing");
+
+    // Manual Check now wakes immediately when ready
+    const followups = calls.followup.length;
+    const ready = await chrome.exchange(
+      post("/task-check-now", { taskId }),
+      ["task_check", {
+        taskId, tabId: TAB.id, pageUrl: PAGE.url, pageOrigin: "https://chat.qwen.ai",
+        code: "(() => ({ ready: false }))();", world: "MAIN", allowBackground: true,
+      }, { tabId: TAB.id, url: PAGE.url, title: PAGE.title, value: { ready: true, summary: "Qwen finished" } }],
+      ["read", { tabId: TAB.id, maxChars: 4000, allowBackground: true }, PAGE],
+    );
+    expect(ready, 200);
+    assert.equal(ready.body.woken, true);
+    await delay(20);
+    assert.equal(calls.followup.length, followups + 1);
+    main.inbox.nextTurn.push(calls.followup.at(-1).message);
+    host.claim(main, 61);
+    await callTool("task_complete", { taskId, outcome: "completed", summary: "Done" });
+    host.end(main, 61);
+  });
+
   console.log(`\n${passed} Host contract scenarios passed (isolated loopback; no real Chrome, DSH session, or model call).`);
 } finally {
   try {

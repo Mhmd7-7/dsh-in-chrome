@@ -1663,6 +1663,32 @@ class TaskManager {
     return task;
   }
 
+  updateInterval(taskId, intervalMs) {
+    const task = this.tasks.get(taskId);
+    if (!task) throw new HttpError(404, "Task not found.");
+    if (task.status === "completed" || task.status === "cancelled") {
+      throw new HttpError(409, `Cannot change wait interval on a ${task.status} task.`);
+    }
+    if (!Number.isFinite(intervalMs) || intervalMs < 500 || intervalMs > 600_000) {
+      throw new HttpError(400, "Wait interval must be between 500 ms and 600,000 ms (0.5s–10m).");
+    }
+    const ms = Math.round(intervalMs);
+    this.clearTimer(task.id);
+    task.generation += 1;
+    task.checkIntervalMs = ms;
+    task.currentIntervalMs = ms;
+    task.maxIntervalMs = Math.max(task.maxIntervalMs, ms);
+    // Honor the user's explicit cadence without automatically stretching it back up.
+    task.backoffFactor = 1;
+    if (task.status === "waiting" || task.status === "waiting_for_tab") {
+      task.nextCheckAt = Date.now() + ms;
+      this.armTimer(task);
+    }
+    this.appendEvent(task, "interval_updated", `Wait interval set to ${ms}ms by user.`, { intervalMs: ms, generation: task.generation });
+    this.persist();
+    return task;
+  }
+
   cancelTask(taskId, reason = "Cancelled by user.") {
     const task = this.tasks.get(taskId);
     if (!task) throw new HttpError(404, "Task not found.");
@@ -1886,7 +1912,11 @@ class TaskManager {
         || "";
       if (reportedStatus) task.waitingFor = reportedStatus;
       const summary = (typeof checkVal?.summary === "string" && checkVal.summary.trim())
-        || (result?.error ? `Check error: ${result.error}` : summarizeValue(checkVal));
+        || (result?.error
+          ? `Check error: ${result.error}`
+          : checkVal === undefined
+            ? "Check returned no value (missing return?)"
+            : summarizeValue(checkVal));
       if (summary) task.lastVerified = summary;
 
       if (isTimedOut()) {
@@ -2165,14 +2195,65 @@ export function apply(ctx, config = {}) {
     const matched = bridge.settle(body.id, body.ok === true, body.data, body.error);
     sendJson(res, 200, { ok: true, matched });
   });
+function summarizeTitleText(text, maxChars = 60) {
+  const clean = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  if (clean.length <= maxChars) return clean;
+  const slice = clean.slice(0, maxChars);
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut = lastSpace >= Math.floor(maxChars * 0.5) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.trimEnd()}…`;
+}
+
+function userMessagePayload(event) {
+  if (!event || event.type !== "user/message") return null;
+  const source = event.data?.source ?? event.data?.message?.source;
+  const content = event.data?.content ?? event.data?.message?.content;
+  if (source?.kind && source.kind !== "user") return null;
+  const text = textOfContent(content);
+  if (!text) return null;
+  const screenshot = Array.isArray(content) && content.some((block) => block?.type === "image");
+  return { text, screenshot };
+}
+
+function resolveSessionTitle(agent, titleService) {
+  const id = sessionIdOf(agent);
+  const raw = titleService?.get?.(agent.session);
+  // Real DSH's SessionTitleService.get() returns a snapshot object { title, source, ... },
+  // while older/mock services may return a plain string.
+  const direct = typeof raw === "string" ? raw : typeof raw?.title === "string" ? raw.title : "";
+  if (direct.trim()) return direct.trim();
+  const session = agent?.session;
+  if (typeof session?.snapshotEvents === "function") {
+    try {
+      const events = session.snapshotEvents();
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const event = events[i];
+        if (event?.type === "session/title" && typeof event.data?.title === "string" && event.data.title.trim()) {
+          return event.data.title.trim();
+        }
+      }
+      for (const event of events) {
+        const msg = userMessagePayload(event);
+        if (msg) {
+          const fallback = summarizeTitleText(msg.text);
+          if (fallback) return fallback;
+        }
+      }
+    } catch {
+      // Ignore unreadable session logs and fall through to default label.
+    }
+  }
+  return "DSH conversation · " + id.slice(-8);
+}
+
   route("GET", "/sessions", async (_req, res) => {
     const models = await modelCatalog();
     const agentList = ctx.get("agents")?.list?.() ?? [];
     const titleService = ctx.get("sessionTitle");
     const sessions = agentList.filter(agent => ctx.get("subagents")?.parentOf?.(agent) == null).map(agent => {
       const id = sessionIdOf(agent);
-      const title = titleService?.get?.(agent.session);
-      return { id, title: typeof title === "string" && title.trim() ? title : "DSH conversation · " + id.slice(-8),
+      return { id, title: resolveSessionTitle(agent, titleService),
         selection: agent.model?.current() ?? null, busy: Boolean(isBusy(agent)) };
     });
     sendJson(res, 200, { ok: true, sessions, models });
@@ -2380,12 +2461,8 @@ export function apply(ctx, config = {}) {
           if (!event || typeof event.type !== "string") continue;
           const at = Number.isFinite(event.time) ? event.time : undefined;
           if (event.type === "user/message") {
-            const msg = event.data?.message;
-            const kind = msg?.source?.kind;
-            if (kind && kind !== "user") continue;
-            const text = textOfContent(msg?.content);
-            const screenshot = Array.isArray(msg?.content) && msg.content.some((block) => block?.type === "image");
-            if (text) rows.push({ kind: "user", text, ...(screenshot ? { screenshot: true } : {}), ...(at ? { at } : {}) });
+            const msg = userMessagePayload(event);
+            if (msg) rows.push({ kind: "user", text: msg.text, ...(msg.screenshot ? { screenshot: true } : {}), ...(at ? { at } : {}) });
           } else if (event.type === "assistant/message") {
             const content = event.data?.message?.content;
             const thinking = reasoningOfContent(content);
@@ -2429,6 +2506,20 @@ export function apply(ctx, config = {}) {
     if (typeof body.taskId !== "string" || !body.taskId.trim()) throw new HttpError(400, "Pass a valid taskId.");
     const task = taskManager.resumeTask(body.taskId.trim());
     sendJson(res, 200, { ok: true, task: taskManager.publicTask(task) });
+  });
+  route("POST", "/task-interval", async (req, res) => {
+    const body = await readJsonBody(req, 4096);
+    if (typeof body.taskId !== "string" || !body.taskId.trim()) throw new HttpError(400, "Pass a valid taskId.");
+    const task = taskManager.updateInterval(body.taskId.trim(), Number(body.intervalMs));
+    sendJson(res, 200, { ok: true, task: taskManager.publicTask(task) });
+  });
+  route("POST", "/task-check-now", async (req, res) => {
+    const body = await readJsonBody(req, 4096);
+    if (typeof body.taskId !== "string" || !body.taskId.trim()) throw new HttpError(400, "Pass a valid taskId.");
+    const id = body.taskId.trim();
+    const outcome = await taskManager.runCheck(id, "manual");
+    const task = taskManager.get(id);
+    sendJson(res, 200, { ok: true, ...outcome, task: task ? taskManager.publicTask(task) : null });
   });
   route("POST", "/task-cancel", async (req, res) => {
     const body = await readJsonBody(req, 4096);
