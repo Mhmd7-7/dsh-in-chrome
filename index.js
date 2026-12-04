@@ -240,7 +240,7 @@ function installPanelScope(ctx, native, definitions, panelFor, panelById) {
 }
 
 const BASE = "/api/dsh/browser-control";
-const PLUGIN_VERSION = "0.7.0";
+const PLUGIN_VERSION = "0.7.1";
 const DEFAULT_PORT = 45_917;
 const PORT_ATTEMPTS = 10;
 const COMMAND_TIMEOUT_MS = 25_000;

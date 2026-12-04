@@ -30,6 +30,8 @@ let lastHelloAt = 0;
 let lastHelloKey = "";
 let lastCommandStatus = false;
 let activeTasksCache = [];
+let cursorTheme = "orange";
+const CURSOR_THEMES = new Set(["orange", "blue"]);
 const activationEpochs = new Map();
 const frameEpochs = new Map();
 const navigationEpochs = new Map();
@@ -341,6 +343,18 @@ async function bindPanelToTarget(id, previousId) {
 let targetUpdates = Promise.resolve();
 let cursorUpdates = Promise.resolve();
 
+function normalizeCursorTheme(value) {
+  return CURSOR_THEMES.has(value) ? value : "orange";
+}
+
+async function readCursorTheme() {
+  try {
+    const stored = (await chrome.storage.local.get("cursorTheme"))?.cursorTheme;
+    if (CURSOR_THEMES.has(stored)) cursorTheme = stored;
+  } catch {}
+  return cursorTheme;
+}
+
 function updatePinnedCursor(tabId, documentId, previousId) {
   cursorUpdates = cursorUpdates.then(async () => {
     const binding = await readTarget();
@@ -351,7 +365,7 @@ function updatePinnedCursor(tabId, documentId, previousId) {
     const tab = await chrome.tabs.get(binding.id);
     if (!isWebTab(tab)) return;
     if ((await readTarget())?.revision !== binding.revision) return;
-    await inject(binding.id, pageActivity, { pinnedCursor: "show", cursorDurationMs: 0 }, { documentId });
+    await inject(binding.id, pageActivity, { pinnedCursor: "show", cursorDurationMs: 0, cursorTheme: await readCursorTheme() }, { documentId });
   }).catch(() => {}); // Chrome may block injection on some documents.
   return cursorUpdates;
 }
@@ -1725,7 +1739,7 @@ async function dispatchCoordinates(tabId, action, coordinate, delivery, moveOnly
     const cursorUpdate = cursorUpdates = cursorUpdates.then(async () => {
       const binding = await readTarget();
       if (action.controller.signal.aborted || binding?.id !== tabId) return;
-      await inject(tabId, pageActivity, { cursor: { ...coordinate.point, kind: moveOnly ? 'move' : 'click' }, cursorDurationMs: 1500, pinnedCursor: 'update' }, coordinate.before);
+      await inject(tabId, pageActivity, { cursor: { ...coordinate.point, kind: moveOnly ? 'move' : 'click' }, cursorDurationMs: 1500, pinnedCursor: 'update', cursorTheme: await readCursorTheme() }, coordinate.before);
     }).catch(() => {});
     if (keep) {
       keep.cursorDocument = coordinate.before;
@@ -1756,7 +1770,7 @@ function showCursorFeedback(tabId, action, cursor, frame) {
   cursorUpdates = cursorUpdates.then(async () => {
     const binding = await readTarget();
     if (action?.controller?.signal?.aborted || binding?.id !== tabId) return;
-    await inject(tabId, pageActivity, { cursor, cursorDurationMs: 1500, pinnedCursor: "update" }, frame);
+    await inject(tabId, pageActivity, { cursor, cursorDurationMs: 1500, pinnedCursor: "update", cursorTheme: await readCursorTheme() }, frame);
   }).catch(() => {});
 }
 
@@ -2471,7 +2485,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const available = tabs.filter((tab) => isTabId(tab.id) && isWebTab(tab))
           .sort((left, right) => left.windowId - right.windowId || left.index - right.index)
           .map(describeTab);
-        sendResponse({ ok: true, ...publicTarget(state), groupState: targetGroupState(state), tabs: available, mouseMode: mouseModeState(state.tab?.id), actionActivity: currentActionActivity(state.tab?.id) });
+        sendResponse({ ok: true, ...publicTarget(state), groupState: targetGroupState(state), tabs: available, mouseMode: mouseModeState(state.tab?.id), actionActivity: currentActionActivity(state.tab?.id), cursorTheme: await readCursorTheme() });
         void ensurePollLoop();
         return;
       }
@@ -2494,6 +2508,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sessionId: typeof message.sessionId === "string" && message.sessionId ? message.sessionId : undefined,
         });
         sendResponse({ ok: true });
+        return;
+      }
+      if (message?.type === "cursor-theme") {
+        cursorTheme = normalizeCursorTheme(message.theme);
+        await chrome.storage.local.set({ cursorTheme }).catch(() => {});
+        // Repaint an already-mounted pinned cursor without waiting for the next action.
+        await updatePinnedCursor();
+        sendResponse({ ok: true, cursorTheme });
         return;
       }
       sendResponse({ ok: false, error: "unknown message" });

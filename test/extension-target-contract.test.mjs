@@ -332,6 +332,50 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
   };
 }
 
+test('two AI-mouse cursor themes repaint the pinned plane and persist from the panel', async () => {
+  const { runtime, called, localStore, setTarget } = mockWorker();
+  await setTarget(11);
+  const pinned = () => called.scripts.filter(({ args }) => args?.[0]?.pinnedCursor === 'show').at(-1);
+  assert.equal(pinned().args[0].cursorTheme, 'orange', 'the amber plane is the default look');
+  called.scripts.length = 0;
+
+  const switched = await runtime({ type: 'cursor-theme', theme: 'blue' });
+  assert.equal(switched.cursorTheme, 'blue');
+  assert.equal(localStore.cursorTheme, 'blue');
+  assert.equal(pinned().args[0].cursorTheme, 'blue', 'an already-pinned cursor repaints without a new action');
+
+  // Unknown values fall back instead of leaving the cursor unstyled.
+  const fallback = await runtime({ type: 'cursor-theme', theme: 'chartreuse' });
+  assert.equal(fallback.cursorTheme, 'orange');
+  assert.equal(localStore.cursorTheme, 'orange');
+
+  // The panel reads the worker's stored choice on refresh.
+  const listed = await runtime({ type: 'target-list' });
+  assert.equal(listed.cursorTheme, 'orange');
+});
+
+test('the panel stores the chosen AI-mouse cursor theme and tells the worker', async () => {
+  const storage = {};
+  const { elements, run } = mockPanel({ storage });
+  const pill = (theme) => ({
+    closest: (selector) => selector === '.cursor-theme-pill'
+      ? { getAttribute: (name) => (name === 'data-cursor-theme' ? theme : null) }
+      : null,
+  });
+  elements.get('cursorThemePills').trigger('click', { target: pill('blue') });
+  await new Promise(setImmediate);
+  assert.equal(storage.cursorTheme, 'blue');
+  assert.equal(run('cursorTheme'), 'blue');
+
+  // A saved choice is restored when the panel opens, and bad stored values fall back.
+  storage.cursorTheme = 'orange';
+  await run('loadConfig()');
+  assert.equal(run('cursorTheme'), 'orange');
+  storage.cursorTheme = 'plaid';
+  await run('loadConfig()');
+  assert.equal(run('cursorTheme'), 'orange');
+});
+
 test('pointer appears automatically only on the pinned document and survives reload without debugger', async () => {
   const { setTarget, setDocument, called, chrome, activate } = mockWorker();
   assert.doesNotMatch(html, /mouseModeToggle|mouseModeTime|class="mouse-mode"/);
@@ -1832,6 +1876,7 @@ test('pinned cursor hides after 5s idle and reappears when used', () => {
     return JSON.stringify({
       pinnedHidden: state?.pinnedHidden === true,
       cursor: cursor ? { state: cursor.anchor.dataset.state, label: cursor.label.textContent,
+        theme: cursor.anchor.dataset.theme ?? null, effectsTheme: cursor.effects.dataset.theme ?? null,
         connected: cursor.host.isConnected, pinned: cursor.pinned === true } : null,
     });
   })()`, ctx));
@@ -1850,6 +1895,18 @@ test('pinned cursor hides after 5s idle and reappears when used', () => {
 
   // 2) Passive pinnedCursor: "show" does not pop the hidden cursor back up.
   assert.deepEqual(shown(ctx.pageActivity({ pinnedCursor: 'show', cursorDurationMs: 0 })), { cursorShown: false });
+  assert.equal(inspect().cursor, null);
+
+  // 2b) The plane theme defaults to amber and repaints in place without a new action.
+  ctx.pageActivity({ cursor: { x: 100, y: 100, kind: 'move' }, cursorDurationMs: 0, pinnedCursor: 'update' });
+  assert.equal(inspect().cursor.theme, 'orange');
+  assert.equal(inspect().cursor.effectsTheme, 'orange');
+  assert.deepEqual(shown(ctx.pageActivity({ pinnedCursor: 'show', cursorTheme: 'blue', cursorDurationMs: 0 })), { cursorShown: true });
+  assert.equal(inspect().cursor.theme, 'blue', 'theme change reaches an already-mounted pinned cursor');
+  assert.equal(inspect().cursor.effectsTheme, 'blue');
+  ctx.pageActivity({ cursor: { x: 400, y: 300, kind: 'move' }, cursorDurationMs: 0, pinnedCursor: 'update', cursorTheme: 'orange' });
+  assert.equal(inspect().cursor.theme, 'orange');
+  ctx.pageActivity({ clearCursor: true });
   assert.equal(inspect().cursor, null);
 
   // 3) Using the cursor makes it reappear in active state, then idle after 1.5s, then hidden after 5s idle.

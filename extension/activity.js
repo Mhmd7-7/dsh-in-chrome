@@ -1,9 +1,20 @@
 // Chrome serializes this function, so keep all page-side dependencies inside it.
 // Inject in ISOLATED world. The shared DOM holds no action ID or extension credentials.
-export function pageActivity({ actionId, status, point: markerPoint, clear, cursor, cursorDurationMs, cursorIdleMs, clearCursor, pinnedCursor } = {}) {
+export function pageActivity({ actionId, status, point: markerPoint, clear, cursor, cursorDurationMs, cursorIdleMs, clearCursor, pinnedCursor, cursorTheme } = {}) {
+  const theme = cursorTheme === "orange" || cursorTheme === "blue" ? cursorTheme : "orange";
+  const applyTheme = (entry, value) => {
+    if (!entry) return;
+    entry.theme = value;
+    if (entry.anchor) entry.anchor.dataset.theme = value;
+    if (entry.effects) entry.effects.dataset.theme = value;
+  };
   if (pinnedCursor === "show") {
     const existing = globalThis[Symbol.for("dsh.browser-control.page-activity")];
-    if (existing?.cursor?.pinned && existing.cursor.host.isConnected) return { cursorShown: true };
+    if (existing?.cursor?.pinned && existing.cursor.host.isConnected) {
+      // A theme change must reach an already-mounted pinned cursor.
+      if (existing.cursor.theme !== theme) applyTheme(existing.cursor, theme);
+      return { cursorShown: true };
+    }
     if (existing?.pinnedHidden) return { cursorShown: false };
     cursor = { x: Math.max(0, innerWidth - 155), y: Math.max(0, innerHeight - 60), state: "idle" };
   }
@@ -293,17 +304,18 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
     remove("cursor", entry);
     const { host, root } = layer("cursor", `
       *, *::before, *::after { pointer-events: none !important; user-select: none; }
-      .cursor, .effects { --blue: #35bfff; --ink: #092037; --halo: #f7fbff; }
+      .cursor, .effects { --body: #1e3fd6; --face: #eef3ff; --halo: #fbfdff; --accent: #4f8dff; --badge: #0b1727; }
+      .cursor[data-theme="orange"], .effects[data-theme="orange"] { --body: #f97316; --face: #0b0c0f; --accent: #ff8a3d; }
+      .cursor[data-theme="blue"], .effects[data-theme="blue"] { --body: #1e3fd6; --face: #eef3ff; --accent: #4f8dff; }
       .cursor {
-        --signal: var(--blue);
         position: absolute;
         inset: 0 auto auto 0;
         direction: ltr;
         font: 650 12px/1.25 system-ui, sans-serif;
       }
-      .cursor[data-state="idle"] { --signal: #a9bbcc; opacity: .8; }
-      .cursor[data-state="waiting"] { --signal: #ffd363; }
-      .cursor[data-state="error"] { --signal: #ff8296; }
+      .cursor[data-state="idle"] { opacity: .8; }
+      .cursor[data-state="waiting"] { --face: #ffd75e; }
+      .cursor[data-state="error"] { --face: #ff8a9a; }
       .glyph {
         display: block;
         position: absolute;
@@ -315,22 +327,22 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
         transform-origin: 2px 2px;
         transform: scale(var(--flip-x, 1), var(--flip-y, 1));
       }
-      .shell { fill: var(--ink); stroke: var(--halo); stroke-width: 2; stroke-linejoin: round; }
-      .signal { fill: var(--signal); }
+      .shell { fill: var(--body); stroke: var(--halo); stroke-width: 2; stroke-linejoin: round; }
+      .signal { fill: var(--face); }
       .badge, .direction {
         position: absolute;
         inset: 19px auto auto 23px;
         border: 1px solid var(--halo);
         border-radius: 7px;
-        background: var(--ink);
+        background: var(--badge);
         color: var(--halo);
         box-shadow: 0 2px 5px #07162580;
         white-space: nowrap;
       }
       .badge { display: flex; align-items: center; gap: 5px; padding: 3px 7px; }
       .badge[hidden] { display: none; }
-      .brand { color: var(--signal); font-size: 9px; font-weight: 800; letter-spacing: .04em; }
-      .direction { inset: 0 7px auto auto; padding: 1px 4px; color: var(--signal); }
+      .brand { color: var(--body); font-size: 9px; font-weight: 800; letter-spacing: .04em; }
+      .direction { inset: 0 7px auto auto; padding: 1px 4px; color: var(--accent); }
       .near-right { --flip-x: -1; }
       .near-right .badge { inset-inline: auto 23px; }
       .near-right .direction { inset-inline: 7px auto; }
@@ -342,25 +354,24 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
         inset: -15px auto auto -15px;
         width: 30px;
         height: 30px;
-        border: 2px solid var(--blue);
+        border: 2px solid var(--accent);
         border-radius: 50%;
-        box-shadow: 0 0 0 1px var(--ink), inset 0 0 0 1px var(--halo);
+        box-shadow: 0 0 0 1px var(--badge), inset 0 0 0 1px var(--halo);
       }
       .glow {
-        border: 2px solid var(--blue);
+        border: 2px solid var(--accent);
         border-radius: 7px;
         box-shadow: 0 0 0 1px var(--halo), 0 0 9px #169dff80;
       }
       .trail {
         height: 4px;
         transform-origin: left center;
-        background: var(--blue);
+        background: var(--accent);
         border-radius: 2px;
-        box-shadow: 0 0 0 1px var(--ink), 0 0 0 2px var(--halo);
+        box-shadow: 0 0 0 1px var(--badge), 0 0 0 2px var(--halo);
       }
       @media (forced-colors: active) {
-        .cursor, .effects { --blue: Highlight; --ink: Canvas; --halo: CanvasText; forced-color-adjust: none; }
-        .cursor[data-state] { --signal: Highlight; }
+        .cursor, .effects { --body: Highlight; --face: Canvas; --halo: CanvasText; --accent: Highlight; --badge: Canvas; forced-color-adjust: none; }
       }
     `);
     host.style.setProperty("transition", "none", "important");
@@ -429,6 +440,7 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
   entry.anchor.className = `cursor${viewRight - point.x < 130 ? " near-right" : ""}${viewBottom - point.y < 45 ? " near-bottom" : ""}`;
   if (pinnedCursor) entry.pinned = true;
   state.pinnedHidden = false;
+  applyTheme(entry, theme);
   entry.anchor.dataset.state = mode;
   entry.badge.hidden = cursor.label === false;
   const words = /^ar\b/i.test(navigator.language)

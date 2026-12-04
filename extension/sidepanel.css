@@ -976,6 +976,34 @@ button.chip-btn[aria-expanded="true"] {
   flex: 0 0 auto;
 }
 
+/* Two AI-mouse cursor themes, matching the plane glyph drawn on the page. */
+.cursor-theme-pills {
+  flex-wrap: nowrap;
+  flex: 0 0 auto;
+}
+
+.cursor-theme-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.cursor-swatch {
+  width: 10px;
+  height: 11px;
+  flex: 0 0 auto;
+  clip-path: polygon(4% 0, 100% 44%, 52% 100%);
+  background: linear-gradient(135deg, #f97316 48%, #0b0c10 48%);
+}
+
+.cursor-swatch[data-swatch="blue"] {
+  background: linear-gradient(135deg, #1e3fd6 48%, #eef3ff 48%);
+}
+
+@media (forced-colors: active) {
+  .cursor-swatch { background: Highlight; forced-color-adjust: none; }
+}
+
 .effort-pill {
   font-size: 11.5px;
   font-weight: 500;

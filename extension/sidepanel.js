@@ -13,7 +13,7 @@ const els = Object.fromEntries([
   "log", "empty", "input", "send", "stop", "dot", "statusText", "pairForm", "origin", "token", "save", "pairMsg", "togglePair", "pairStatusBadge", "pairOriginPreview",
   "target", "targetStatus", "activate", "session", "newSession", "model", "effortRow", "effortPills", "sendStatus",
   "showThinking", "thinkingHint",
-  "refreshAll", "themePills", "copyPairPath", "toggleTokenVis",
+  "refreshAll", "themePills", "cursorThemePills", "copyPairPath", "toggleTokenVis",
   "openSettings", "closeSettings", "settingsBody", "toggleSettings", "summaryTabDot", "summaryTabText", "summaryTabHost", "summaryTargetState", "summaryModelText", "pinActive", "visionBadge",
   "chatToolbar", "chatCount", "copyChat", "clearChat", "quickPrompts", "jumpBottom", "syncStatus",
   "activityBar", "activityText", "activityStop", "charCount", "keyboardHint", "composerHint", "setupAction",
@@ -62,6 +62,7 @@ let settingsOpenedForPair = false;
 let settingsOpener = null;
 let setupDestination = "";
 let uiTheme = "";
+let cursorTheme = "orange";
 let showThinking = false;
 let sessionTasks = [];
 let taskActionPending = false;
@@ -258,6 +259,22 @@ function applyTheme(theme) {
   }
 }
 
+function normalizeCursorTheme(value) {
+  return value === "orange" || value === "blue" ? value : "orange";
+}
+
+// Two AI-mouse looks: the amber plane with a black beak, or the blue plane with a
+// pale beak. Only the panel stores this; the worker repaints the live cursor.
+function applyCursorTheme(theme, { save = false } = {}) {
+  cursorTheme = normalizeCursorTheme(theme);
+  for (const button of els.cursorThemePills?.querySelectorAll?.(".cursor-theme-pill") ?? []) {
+    const active = button.getAttribute("data-cursor-theme") === cursorTheme;
+    toggleClass(button, "active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
+  if (save) void chrome.storage?.local?.set?.({ cursorTheme })?.catch?.(() => {});
+}
+
 function tryParseBridgeJson(raw) {
   const text = typeof raw === "string" ? raw.trim() : "";
   if (!text.startsWith("{") || !text.endsWith("}")) return null;
@@ -284,13 +301,14 @@ function applyPastedBridgeJson(raw) {
 
 async function loadConfig() {
   // Direction is fixed to Auto by the panel markup. Ignore legacy manual choices.
-  const { origin, token, uiTheme: savedTheme, settingsCollapsed: savedCollapsed, showThinking: savedThinking } =
-    await chrome.storage.local.get(["origin", "token", "uiTheme", "settingsCollapsed", "showThinking"]);
+  const { origin, token, uiTheme: savedTheme, settingsCollapsed: savedCollapsed, showThinking: savedThinking, cursorTheme: savedCursorTheme } =
+    await chrome.storage.local.get(["origin", "token", "uiTheme", "settingsCollapsed", "showThinking", "cursorTheme"]);
   const nextOrigin = typeof origin === "string" ? origin.replace(/\/+$/, "") : "";
   const nextToken = typeof token === "string" ? token : "";
   config = { origin: nextOrigin, token: nextToken, paired: LOCAL_BRIDGE_ORIGIN.test(nextOrigin) && nextToken.length >= 32 };
   els.origin.value = config.origin || "http://127.0.0.1:45917";
   applyTheme(savedTheme === "dark" || savedTheme === "light" ? savedTheme : "");
+  applyCursorTheme(savedCursorTheme);
   if (typeof savedCollapsed === "boolean") setSettingsCollapsed(savedCollapsed);
   else renderDrawers();
   setShowThinking(savedThinking === true);
@@ -515,6 +533,7 @@ async function refreshTarget({ afterUpdate = false, operationError = "" } = {}) 
     if (generation !== targetRefresh) return;
     target = result;
     if ("actionActivity" in result) browserActionActivity = result.actionActivity ?? null;
+    if ("cursorTheme" in result && normalizeCursorTheme(result.cursorTheme) !== cursorTheme) applyCursorTheme(result.cursorTheme, { save: true });
     targetDelayed = false;
     targetError = operationError;
     renderTarget();
@@ -2233,6 +2252,14 @@ els.themePills?.addEventListener("click", (event) => {
   const choice = button.getAttribute("data-theme-choice") ?? "";
   applyTheme(choice);
   void chrome.storage?.local?.set?.({ uiTheme })?.catch?.(() => {});
+});
+els.cursorThemePills?.addEventListener("click", (event) => {
+  const button = event.target?.closest?.(".cursor-theme-pill");
+  if (!button) return;
+  const choice = button.getAttribute("data-cursor-theme") ?? "";
+  applyCursorTheme(choice, { save: true });
+  // Repaint the pinned cursor now instead of waiting for the next browser action.
+  void runtime({ type: "cursor-theme", theme: cursorTheme }).catch(() => {});
 });
 els.refreshAll?.addEventListener("click", async () => {
   toggleClass(els.refreshAll, "spinning", true);
