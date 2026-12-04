@@ -2,8 +2,6 @@
 
 A **DeepSeek Harness conversation beside the page it can act on**: Chrome's native side panel, bound to the one tab you pick, backed by a loopback bridge into your running DSH session.
 
-![The DSH in Chrome side panel in dark and light mode](docs/preview.png)
-
 - **The page arrives with the message.** Every send reads the pinned tab and attaches a sanitised `<page_context>` block — URL, title, visible text — to that turn, so *"play something good"* already knows you mean the YouTube tab in front of you.
 - **One tab, explicitly chosen.** Tools reach the selected tab only; the agent cannot switch tabs or windows to work around a missing element.
 - **Read, then act.** Visible text, DOM snapshots with stable refs, clicks, typing, scrolling, and viewport screenshots, with the resulting page returned by the same round trip.
