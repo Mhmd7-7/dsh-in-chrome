@@ -240,7 +240,7 @@ function installPanelScope(ctx, native, definitions, panelFor, panelById) {
 }
 
 const BASE = "/api/dsh/browser-control";
-const PLUGIN_VERSION = "0.7.3";
+const PLUGIN_VERSION = "0.7.4";
 const DEFAULT_PORT = 45_917;
 const PORT_ATTEMPTS = 10;
 const COMMAND_TIMEOUT_MS = 25_000;
@@ -261,6 +261,22 @@ const PANEL_GUIDANCE = [
 const sessionIdOf = (agent) => agent?.session?.id ?? agent?.id;
 const validTabId = (value) => Number.isSafeInteger(value) && value >= 0;
 const extensionOrigin = (origin) => typeof origin === "string" && /^chrome-extension:\/\/[a-p]{32}$/.test(origin);
+
+// An unpacked extension keeps running its loaded build until Chrome reloads it.
+// Reporting the on-disk version lets the panel (and the human) notice a stale card.
+let extensionManifestVersion;
+let warnedExtensionVersion = "";
+function extensionVersionOnDisk() {
+  if (extensionManifestVersion !== undefined) return extensionManifestVersion;
+  try {
+    const base = import.meta.dirname;
+    if (typeof base !== "string" || base === "") throw new Error("no module directory");
+    extensionManifestVersion = JSON.parse(readFileSync(join(base, "extension", "manifest.json"), "utf8")).version ?? null;
+  } catch {
+    extensionManifestVersion = null;
+  }
+  return extensionManifestVersion;
+}
 
 function screenshotInput(payload) {
   const candidate = payload?.dataUrl;
@@ -984,7 +1000,11 @@ function makeTools(ctx, bridge, resolveAgent, panelTurns, taskManager) {
             ...mouseModeLines(status?.mouseMode),
             viewportLine(status?.viewport),
             status?.windowCount !== undefined ? `Windows: ${status.windowCount}` : "",
-            status?.version !== undefined ? `Extension version: ${status.version}` : "",
+            status?.version !== undefined
+              ? `Extension version: ${status.version}${extensionVersionOnDisk() && extensionVersionOnDisk() !== status.version
+                ? ` — build ${extensionVersionOnDisk()} is on disk; reload the unpacked extension in chrome://extensions to apply it`
+                : ""}`
+              : "",
           ]
             .filter((line) => line !== "")
             .join("\n");
@@ -2329,6 +2349,11 @@ export function apply(ctx, config = {}) {
   route("POST", "/hello", async (req, res) => {
     const body = await readJsonBody(req);
     const wasConnected = bridge.tabBound;
+    const onDisk = extensionVersionOnDisk();
+    if (typeof body.version === "string" && body.version && onDisk && body.version !== onDisk && warnedExtensionVersion !== body.version) {
+      warnedExtensionVersion = body.version;
+      console.warn(`[browser-control] Extension ${body.version} is loaded but ${onDisk} is on disk. Reload the unpacked extension in chrome://extensions to apply the build.`);
+    }
     if (body.protocol === 2) {
       bridge.helloFrom({ protocol: 2, version: body.version, tab: body.tab ?? null,
         targetTabId: body.targetTabId ?? null, targetState: body.targetState, windowCount: body.windowCount });
@@ -2719,7 +2744,8 @@ function resolveSessionTitle(agent, titleService) {
     const chatKinds = {};
     for (const row of bridge.chat) chatKinds[row.kind ?? ""] = (chatKinds[row.kind ?? ""] ?? 0) + 1;
     sendJson(res, 200, { ok: true, origin: bridge.origin, connected: bridge.tabBound,
-      extension: bridge.hello, pending: bridge.pending.size, queued: bridge.queue.length,
+      extension: bridge.hello, extensionVersionOnDisk: extensionVersionOnDisk(),
+      pending: bridge.pending.size, queued: bridge.queue.length,
       chatEpoch, chatSeq: bridge.chatSeq, systemPrompt: promptSections, lastPageContext,
       version: PLUGIN_VERSION, chatKinds, liveCount: bridge.live.size, liveSeq: bridge.liveSeq,
       activeTaskCount: taskManager.activeTasks().length,

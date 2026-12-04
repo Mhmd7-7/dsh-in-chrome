@@ -330,6 +330,9 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
     stall: (route) => stalledRoutes.add(route),
     recover: (route) => stalledRoutes.delete(route),
     setConnected: (value) => { state = { ...state, connected: value }; },
+    setExtensionVersion: (loaded, onDisk) => {
+      state = { ...state, extension: { ...(state.extension ?? {}), version: loaded }, extensionVersionOnDisk: onDisk };
+    },
     setStateError: (value) => { stateError = value; },
     setSessionBusy: (value) => { sessionBusy = value; },
     setRows: (value) => { rows = value; },
@@ -390,6 +393,25 @@ test('the panel stores the chosen AI-mouse cursor theme and tells the worker', a
   storage.cursorTheme = 'plaid';
   await run('loadConfig()');
   assert.equal(run('cursorTheme'), 'orange');
+});
+
+test('the panel warns when Chrome is still running an older unpacked extension build', async () => {
+  const { elements, run, setExtensionVersion } = mockPanel();
+  setExtensionVersion('0.7.0', '0.7.3');
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  assert.match(elements.get('syncStatus').textContent, /0\.7\.0 is loaded; 0\.7\.3 is installed on disk/);
+  assert.match(elements.get('syncStatus').textContent, /reload it in chrome:\/\/extensions/);
+
+  // Matching versions (or a host that cannot read the manifest) show no warning.
+  setExtensionVersion('0.7.3', '0.7.3');
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  assert.equal(elements.get('syncStatus').textContent, '');
+  setExtensionVersion('0.7.3', '');
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  assert.equal(elements.get('syncStatus').textContent, '');
 });
 
 test('pointer appears automatically only on the pinned document and survives reload without debugger', async () => {

@@ -3,7 +3,7 @@
 // From the bundle root: node test/harness.mjs
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { copyFile, cp, mkdtemp, readFile, rm } from "node:fs/promises";
+import { copyFile, cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 const BASE = "/api/dsh/browser-control";
 const EXTENSION_ORIGIN = `chrome-extension://${"a".repeat(32)}`;
 const SHIMS = fileURLToPath(new URL("node_modules/@deepseek-ai", import.meta.url));
+const REPO = fileURLToPath(new URL("../", import.meta.url));
 const PLUGIN = fileURLToPath(new URL("../index.js", import.meta.url));
 // One opaque RGBA pixel, with valid PNG chunk lengths and checksums.
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGPQi/7/HwAEywKI8Gi0DAAAAABJRU5ErkJggg==";
@@ -289,6 +290,10 @@ try {
   const pluginPath = join(tmp, "runtime-plugin.mjs");
   await Promise.all([
     copyFile(PLUGIN, pluginPath),
+    // A real install keeps the extension next to the plugin; the panel's
+    // stale-build check reads this manifest.
+    mkdir(join(tmp, "extension"), { recursive: true })
+      .then(() => copyFile(join(REPO, "extension", "manifest.json"), join(tmp, "extension", "manifest.json"))),
     cp(SHIMS, join(tmp, "node_modules", "@deepseek-ai"), { recursive: true }),
   ]);
   const plugin = await import(pathToFileURL(pluginPath).href);
@@ -352,7 +357,8 @@ try {
     const initial = await state();
     assert.equal(initial.origin, pairing.origin);
     assert.equal(initial.connected, false);
-    assert.equal(initial.version, "0.7.3");
+    assert.equal(initial.version, "0.7.4");
+    assert.equal(initial.extensionVersionOnDisk, "0.7.4", "the panel can spot a stale unpacked extension build");
     assert.ok(!JSON.stringify(initial).includes(pairing.token));
     const help = await callTool("browser_pairing");
     assert.ok(help.includes(pairing.origin) && help.includes(join(dshHome, "browser-bridge.json")));

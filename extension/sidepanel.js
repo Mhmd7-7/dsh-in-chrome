@@ -67,6 +67,7 @@ let showThinking = false;
 let sessionTasks = [];
 let taskActionPending = false;
 let browserActionActivity = null;
+let extensionUpdate = null;
 const dismissedTasks = new Map();
 let taskCountdownTimer = null;
 const liveElements = new Map();
@@ -124,6 +125,10 @@ function renderSyncStatus() {
     const scope = catalogDelayed && chatDelayed ? "Conversation and model updates" : chatDelayed ? "Reply updates" : "Conversation list and model updates";
     text = `${scope} delayed. Retrying…`;
   }
+  // An unpacked extension keeps running its loaded build until Chrome reloads it.
+  if (!text && extensionUpdate) {
+    text = `Extension ${extensionUpdate.loaded} is loaded; ${extensionUpdate.onDisk} is installed on disk — reload it in chrome://extensions.`;
+  }
   if (els.syncStatus.textContent !== text) els.syncStatus.textContent = text;
 }
 
@@ -139,6 +144,7 @@ function setPairMsg(text, isError = false) {
 
 function bridgeUnavailable(state, text) {
   bridgeReady = false;
+  extensionUpdate = null;
   bridgeIssue = state === "bad" ? text : "";
   setStatus(state, bridgeIssue ? "Disconnected" : text, text);
   if (pairAwaitingConnection) {
@@ -1199,6 +1205,12 @@ async function refreshBridge() {
       return;
     }
     bridgeIssue = "";
+    const loadedExtension = typeof state.extension?.version === "string" ? state.extension.version : "";
+    const diskExtension = typeof state.extensionVersionOnDisk === "string" ? state.extensionVersionOnDisk : "";
+    extensionUpdate = loadedExtension && diskExtension && loadedExtension !== diskExtension
+      ? { loaded: loadedExtension, onDisk: diskExtension }
+      : null;
+    renderSyncStatus();
     setStatus("ok", "Connected");
     if (pairAwaitingConnection) setPairOpen(false, { autoCloseSettings: true });
     updateComposer();
