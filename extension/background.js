@@ -956,7 +956,7 @@ async function pageEval({ code, mode = "eval", timeoutMs = 10000, taskId = "", m
     fn = compile(code);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
-    if (/unsafe-eval|Content Security Policy|EvalError/i.test(msg)) {
+    if (/unsafe-eval|Content Security Policy|EvalError|Trusted Type/i.test(msg)) {
       return { cspBlocked: true, error: msg };
     }
     return { error: msg };
@@ -1020,7 +1020,7 @@ async function pageEval({ code, mode = "eval", timeoutMs = 10000, taskId = "", m
     return { mode, value: serialize(value), url: location.href };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
-    if (/unsafe-eval|Content Security Policy|EvalError/i.test(msg)) {
+    if (/unsafe-eval|Content Security Policy|EvalError|Trusted Type/i.test(msg)) {
       return { cspBlocked: true, error: msg };
     }
     return { error: msg, url: location.href };
@@ -2056,7 +2056,9 @@ async function syncTaskAlarms(tasks, { sessionId } = {}) {
     const desired = new Map();
     for (const task of merged) {
       if ((task.status === "waiting" || task.status === "waiting_for_tab") && Number.isFinite(task.nextCheckAt)) {
-        desired.set(`${TASK_ALARM_PREFIX}${task.id}:${task.generation}`, Math.max(Date.now() + 1_000, task.nextCheckAt));
+        // Schedule the Chrome alarm slightly after the host's primary timer so it
+        // acts as a sleep/restart backup instead of racing every scheduled check.
+        desired.set(`${TASK_ALARM_PREFIX}${task.id}:${task.generation}`, Math.max(Date.now() + 2_500, task.nextCheckAt + 2_500));
       }
     }
     const existing = await chrome.alarms.getAll();

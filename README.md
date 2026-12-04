@@ -102,11 +102,13 @@ Invoke-RestMethod "$($b.origin)/api/dsh/browser-control/context" -Headers @{ 'x-
 | `browser_navigate` | Load an absolute HTTP(S) URL in the selected tab. |
 | `browser_eval` | Run JavaScript in the selected tab, with open Shadow DOM helpers (`dshQuery`, `dshQueryAll`, `dshDeepText`) and background monitors. |
 | `browser_prompt` | Queue a prompt into a live DSH session from the panel. |
-| `task_wait` | Persist a long-running task step and schedule an asynchronous check. |
-| `task_status` | Inspect tracked tasks, their step, last check, and event log. |
+| `task_wait` | Persist a long-running task step and schedule an asynchronous check. Wakes the turn when the check is ready, invalid, or the page stays unchanged for `maxStagnantChecks` (default 4), so a stuck page cannot loop silently. |
+| `task_status` | Inspect tracked tasks, their step, last check, stagnant count, and event log. |
 | `task_complete` | Mark a task `completed`, `failed`, or `needs_user` and stop its checks. |
 
 While an action runs, the panel's activity bar shows it with a **Stop** button. The task card offers a check-interval field, **Check now**, **Pause**, **Resume**, and **Cancel**. **Stop** in the composer cancels the conversation. None of these undo input already sent.
+
+Tasks stop themselves instead of spinning: a deadline (`timeoutMs`) covers every wait and every deferral (busy conversation, missing tab, offline bridge), a `checkCode` that returns `undefined` wakes the turn immediately with `trigger="invalid_check"`, and re-entering an unchanged `task_wait` after a stagnant or invalid wakeup auto-pauses the task.
 
 ## Theme
 

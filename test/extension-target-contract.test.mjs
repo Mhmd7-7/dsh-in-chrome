@@ -1675,7 +1675,8 @@ test('nested Shadow DOM text, circular pageEval serialization, and session-scope
   const circular = await pageEval({ code: 'const a = { ok: true }; a.self = a; return a;' });
   assert.deepEqual(plain(circular.value), { ok: true, self: '[Circular]' });
 
-  // Session-scoped syncTaskAlarms merges instead of clobbering another session's alarms.
+  // Session-scoped syncTaskAlarms merges instead of clobbering another session's alarms,
+  // and schedules the backup alarm after nextCheckAt so it does not race the host timer.
   const future = Date.now() + 30_000;
   await syncTaskAlarms([
     { id: 'task_a', sessionId: 'session-a', status: 'waiting', nextCheckAt: future, generation: 1 },
@@ -1683,10 +1684,17 @@ test('nested Shadow DOM text, circular pageEval serialization, and session-scope
   ]);
   assert.equal(alarmsStore.has('dsh-task:task_a:1'), true);
   assert.equal(alarmsStore.has('dsh-task:task_b:1'), true);
+  assert.ok(alarmsStore.get('dsh-task:task_a:1').when >= future + 2_500, 'backup alarm waits past primary host timer');
 
   await syncTaskAlarms([], { sessionId: 'session-a' });
   assert.equal(alarmsStore.has('dsh-task:task_a:1'), false, 'cleared session-a alarm');
   assert.equal(alarmsStore.has('dsh-task:task_b:1'), true, 'preserved session-b alarm');
+
+  // Trusted Types evaluation blocks throw TypeError and must be flagged as cspBlocked so runEvalInFrame falls back to CDP.
+  const ttError = await pageEval({
+    code: 'throw new TypeError("Evaluating a string as JavaScript violates this document\'s Trusted Type assignment requirements.");',
+  });
+  assert.equal(ttError.cspBlocked, true);
 });
 
 test('panel guards task-card actions, empty interval submit, token aria-label, Markdown h4 after table, and fence trailing whitespace', async () => {

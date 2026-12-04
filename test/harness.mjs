@@ -1515,6 +1515,146 @@ try {
     host.end(main, 63);
   });
 
+  await scenario("task_wait breaks stagnant wait loops, wakes on undefined checkCode return, and enforces deadline on defer paths", async () => {
+    const reqId = randomUUID();
+    expect(await chrome.exchange(ask({ requestId: reqId }), ["status", { tabId: TAB.id }], readStep()), 200);
+    host.claim(main, 64);
+    const out = await callTool("task_wait", {
+      step: "Reload to unlock Assessment 7 (OOP)",
+      waitingFor: "loading",
+      successCondition: "Assessment 7 unlocked",
+      lastVerified: "Open webex window",
+      checkCode: "(() => ({ ready: false, statusText: 'loading', summary: 'Open webex window' }))()",
+      checkIntervalMs: 5000,
+      maxStagnantChecks: 3,
+      timeoutMs: 600_000,
+    });
+    const taskId = out.match(/Task (task_[0-9a-f]+)/)?.[1];
+    host.end(main, 64);
+
+    const checkStep = ["task_check", {
+      taskId, tabId: TAB.id, pageUrl: PAGE.url, pageOrigin: "https://chat.qwen.ai",
+      code: "(() => ({ ready: false, statusText: 'loading', summary: 'Open webex window' }))()",
+      world: "MAIN", allowBackground: true,
+    }, { tabId: TAB.id, url: PAGE.url, title: PAGE.title, value: { ready: false, statusText: "loading", summary: "Open webex window" } }];
+
+    // Checks 1 & 2 stay pending; check 3 hits maxStagnantChecks=3 and wakes agent with trigger="stagnant"
+    const followups0 = calls.followup.length;
+    const c1 = expect(await chrome.exchange(post("/task-check-now", { taskId }), checkStep), 200).body;
+    assert.equal(c1.woken, false);
+    assert.equal(c1.task.stagnantCount, 1);
+
+    const c2 = expect(await chrome.exchange(post("/task-check-now", { taskId }), checkStep), 200).body;
+    assert.equal(c2.woken, false);
+    assert.equal(c2.task.stagnantCount, 2);
+
+    const c3 = expect(await chrome.exchange(
+      post("/task-check-now", { taskId }),
+      checkStep,
+      ["read", { tabId: TAB.id, maxChars: 4000, allowBackground: true }, PAGE],
+    ), 200).body;
+    assert.equal(c3.woken, true);
+    assert.equal(c3.stagnant, true);
+    await delay(20);
+    assert.equal(calls.followup.length, followups0 + 1);
+    const stagnantMsg = calls.followup.at(-1).message.content[0].text;
+    assert.match(stagnantMsg, /trigger="stagnant"/);
+    assert.match(stagnantMsg, /STAGNANT WAIT DETECTED/);
+
+    // First unchanged re-wait after stagnant wakeup is allowed once, second triggers auto-pause loop breaker
+    main.inbox.nextTurn.push(calls.followup.at(-1).message);
+    host.claim(main, 65);
+    const rewait1 = await callTool("task_wait", {
+      taskId,
+      step: "Reload to unlock Assessment 7 (OOP)",
+      waitingFor: "loading",
+      successCondition: "Assessment 7 unlocked",
+      checkCode: "(() => ({ ready: false, statusText: 'loading', summary: 'Open webex window' }))()",
+      checkIntervalMs: 5000,
+      maxStagnantChecks: 2,
+    });
+    assert.match(rewait1, /entered wait state/);
+    host.end(main, 65);
+
+    expect(await chrome.exchange(post("/task-check-now", { taskId }), checkStep), 200);
+    const cStagnant2 = expect(await chrome.exchange(
+      post("/task-check-now", { taskId }),
+      checkStep,
+      ["read", { tabId: TAB.id, maxChars: 4000, allowBackground: true }, PAGE],
+    ), 200).body;
+    assert.equal(cStagnant2.stagnant, true);
+    await delay(20);
+    main.inbox.nextTurn.push(calls.followup.at(-1).message);
+    host.claim(main, 66);
+    const rewait2 = await callTool("task_wait", {
+      taskId,
+      step: "Reload to unlock Assessment 7 (OOP)",
+      waitingFor: "loading",
+      successCondition: "Assessment 7 unlocked",
+      checkCode: "(() => ({ ready: false, statusText: 'loading', summary: 'Open webex window' }))()",
+      checkIntervalMs: 5000,
+      maxStagnantChecks: 2,
+    });
+    assert.match(rewait2, /auto-paused to prevent an infinite wait loop/i);
+    host.end(main, 66);
+    const pausedTask = expect(await request(`/tasks?sessionId=${encodeURIComponent(sessionId)}`), 200).body.tasks.find((t) => t.id === taskId);
+    assert.equal(pausedTask.status, "paused");
+    assert.equal(pausedTask.nextCheckAt, null);
+
+    // 2) checkCode returning undefined wakes immediately with trigger="invalid_check"
+    const reqId2 = randomUUID();
+    expect(await chrome.exchange(ask({ requestId: reqId2 }), ["status", { tabId: TAB.id }], readStep()), 200);
+    host.claim(main, 67);
+    const out2 = await callTool("task_wait", {
+      step: "Missing return check",
+      waitingFor: "Ready",
+      successCondition: "Ready",
+      checkCode: "const x = 1;",
+      checkIntervalMs: 5000,
+    });
+    const taskId2 = out2.match(/Task (task_[0-9a-f]+)/)?.[1];
+    host.end(main, 67);
+
+    const followups2 = calls.followup.length;
+    const invalidRes = expect(await chrome.exchange(
+      post("/task-check-now", { taskId: taskId2 }),
+      ["task_check", {
+        taskId: taskId2, tabId: TAB.id, pageUrl: PAGE.url, pageOrigin: "https://chat.qwen.ai",
+        code: "const x = 1;", world: "MAIN", allowBackground: true,
+      }, { tabId: TAB.id, url: PAGE.url, title: PAGE.title, value: undefined }],
+      ["read", { tabId: TAB.id, maxChars: 4000, allowBackground: true }, PAGE],
+    ), 200).body;
+    assert.equal(invalidRes.woken, true);
+    assert.equal(invalidRes.invalidCheck, true);
+    await delay(20);
+    assert.equal(calls.followup.length, followups2 + 1);
+    assert.match(calls.followup.at(-1).message.content[0].text, /trigger="invalid_check"/);
+    main.inbox.nextTurn.push(calls.followup.at(-1).message);
+    host.claim(main, 68);
+    await callTool("task_complete", { taskId: taskId2, outcome: "failed", summary: "Fixed checkCode" });
+    host.end(main, 68);
+
+    // 3) Defer path (session_busy) enforces deadlineAt instead of deferring forever
+    const reqId3 = randomUUID();
+    expect(await chrome.exchange(ask({ requestId: reqId3 }), ["status", { tabId: TAB.id }], readStep()), 200);
+    host.claim(main, 69);
+    const out3 = await callTool("task_wait", {
+      step: "Busy deadline test",
+      waitingFor: "Done",
+      successCondition: "Done",
+      checkCode: "({ ready: false })",
+      checkIntervalMs: 5000,
+      timeoutMs: 1000,
+    });
+    const taskId3 = out3.match(/Task (task_[0-9a-f]+)/)?.[1];
+    // Keep turn 69 running past deadlineAt so isBusy(main) is true when check runs
+    await delay(1050);
+    const busyExpired = expect(await post("/task-check-now", { taskId: taskId3 }), 200).body;
+    assert.equal(busyExpired.timedOut, true);
+    assert.equal(busyExpired.task.status, "failed");
+    host.end(main, 69);
+  });
+
   console.log(`\n${passed} Host contract scenarios passed (isolated loopback; no real Chrome, DSH session, or model call).`);
 } finally {
   try {
