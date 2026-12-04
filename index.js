@@ -476,12 +476,21 @@ async function readJsonBody(req, limitBytes = 1_000_000) {
   let total = 0;
   for await (const chunk of req) {
     total += chunk.length;
-    if (total > limitBytes) throw new Error("request body too large");
+    if (total > limitBytes) throw new HttpError(413, "Request body too large.");
     chunks.push(chunk);
   }
   if (total === 0) return {};
   const text = Buffer.concat(chunks).toString("utf8");
-  return JSON.parse(text);
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "Invalid JSON request body.");
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new HttpError(400, "Request body must be a JSON object.");
+  }
+  return parsed;
 }
 
 // ------------------------------------------------------------------- bridge
@@ -509,6 +518,7 @@ class Bridge {
     // a settled assistant/message replaces it with the committed row.
     this.live = new Map();
     this.liveSeq = 0;
+    this.sessionLiveSeq = new Map();
     this.eventCounts = new Map();
   }
 
@@ -531,6 +541,16 @@ class Bridge {
     if (this.eventCounts.size > 64) this.eventCounts.clear();
   }
 
+  liveSeqFor(sessionId) {
+    return sessionId === undefined ? this.liveSeq : (this.sessionLiveSeq.get(sessionId) ?? 0);
+  }
+
+  bumpSessionLiveSeq(sessionId) {
+    if (typeof sessionId !== "string" || !sessionId) return;
+    this.sessionLiveSeq.set(sessionId, (this.sessionLiveSeq.get(sessionId) ?? 0) + 1);
+    if (this.sessionLiveSeq.size > 256) this.sessionLiveSeq.delete(this.sessionLiveSeq.keys().next().value);
+  }
+
   // Live rows are keyed so the panel can repaint one row instead of appending.
   writeLive(id, { sessionId, kind, text }) {
     const current = this.live.get(id);
@@ -538,26 +558,32 @@ class Bridge {
     if (current && current.text === text && current.kind === kind) return;
     this.live.set(id, next);
     this.liveSeq += 1;
-    this.wakeChatWaiters();
+    this.bumpSessionLiveSeq(sessionId);
+    this.wakeChatWaiters(sessionId);
   }
 
   dropLive(id) {
-    if (!this.live.delete(id)) return;
+    const existing = this.live.get(id);
+    if (!existing) return;
+    this.live.delete(id);
     this.liveSeq += 1;
-    this.wakeChatWaiters();
+    this.bumpSessionLiveSeq(existing.sessionId);
+    this.wakeChatWaiters(existing.sessionId);
   }
 
   clearLive(sessionId) {
-    let changed = false;
+    const affected = new Set();
     for (const [id, row] of this.live) {
       if (sessionId === undefined || row.sessionId === sessionId) {
         this.live.delete(id);
-        changed = true;
+        affected.add(row.sessionId);
       }
     }
-    if (!changed) return;
+    if (affected.size === 0) return;
     this.liveSeq += 1;
-    this.wakeChatWaiters();
+    for (const sid of affected) this.bumpSessionLiveSeq(sid);
+    if (sessionId !== undefined) this.wakeChatWaiters(sessionId);
+    else this.wakeChatWaiters();
   }
 
   liveFor(sessionId) {
@@ -568,10 +594,15 @@ class Bridge {
     return rows;
   }
 
-  wakeChatWaiters() {
-    const waiters = this.chatWaiters;
-    this.chatWaiters = [];
-    for (const waiter of waiters) waiter(this.chatAfter(waiter.after, waiter.sessionId));
+  wakeChatWaiters(sessionId) {
+    const keep = [];
+    const wake = [];
+    for (const waiter of this.chatWaiters) {
+      if (sessionId === undefined || waiter.sessionId === undefined || waiter.sessionId === sessionId) wake.push(waiter);
+      else keep.push(waiter);
+    }
+    this.chatWaiters = keep;
+    for (const waiter of wake) waiter(this.chatAfter(waiter.after, waiter.sessionId));
   }
 
   close() {
@@ -664,7 +695,7 @@ class Bridge {
     const row = { seq: this.chatSeq, at: Date.now(), ...entry };
     this.chat.push(row);
     if (this.chat.length > CHAT_LIMIT) this.chat.shift();
-    this.wakeChatWaiters();
+    this.wakeChatWaiters(entry.sessionId);
     return row;
   }
 
@@ -674,7 +705,7 @@ class Bridge {
 
   waitChat(after, sessionId, signal, timeoutMs = POLL_TIMEOUT_MS, liveSeq = 0) {
     const immediate = this.chatAfter(after, sessionId);
-    if (immediate.length > 0 || this.liveSeq !== liveSeq || signal?.aborted) return Promise.resolve(immediate);
+    if (immediate.length > 0 || this.liveSeqFor(sessionId) !== liveSeq || signal?.aborted) return Promise.resolve(immediate);
     return new Promise((resolve) => {
       const cancel = () => waiter([]);
       const waiter = (rows) => {
@@ -1538,6 +1569,9 @@ class TaskManager {
 
     const now = Date.now();
     let task = input.taskId ? this.tasks.get(input.taskId) : this.activeTaskForSession(input.sessionId);
+    if (task && input.taskId && task.sessionId !== input.sessionId) {
+      throw new Error("Task does not belong to this conversation.");
+    }
     if (!task) {
       const id = `task_${randomUUID().slice(0, 8)}`;
       task = {
@@ -1562,6 +1596,7 @@ class TaskManager {
         checkIntervalMs,
         maxIntervalMs,
         backoffFactor,
+        timeoutMs,
         currentIntervalMs: checkIntervalMs,
         deadlineAt: now + timeoutMs,
         nextCheckAt: now + checkIntervalMs,
@@ -1598,6 +1633,7 @@ class TaskManager {
     task.checkIntervalMs = checkIntervalMs;
     task.maxIntervalMs = maxIntervalMs;
     task.backoffFactor = backoffFactor;
+    task.timeoutMs = timeoutMs;
     task.currentIntervalMs = checkIntervalMs;
     task.deadlineAt = now + timeoutMs;
     task.nextCheckAt = now + checkIntervalMs;
@@ -1611,7 +1647,7 @@ class TaskManager {
     });
     this.persist();
     this.armTimer(task);
-    this.bridge.wakeChatWaiters();
+    this.bridge.wakeChatWaiters(task.sessionId);
     return task;
   }
 
@@ -1642,12 +1678,17 @@ class TaskManager {
     if (task.status === "completed" || task.status === "cancelled") {
       throw new HttpError(409, `Cannot resume a ${task.status} task.`);
     }
+    const now = Date.now();
     this.clearTimer(task.id);
     task.generation += 1;
     task.status = "waiting";
     task.stopReason = "";
     task.currentIntervalMs = task.checkIntervalMs;
-    task.nextCheckAt = Date.now();
+    if (!Number.isFinite(task.deadlineAt) || task.deadlineAt <= now) {
+      const budget = Number.isFinite(task.timeoutMs) && task.timeoutMs >= 1_000 ? task.timeoutMs : 600_000;
+      task.deadlineAt = now + budget;
+    }
+    task.nextCheckAt = now;
     this.appendEvent(task, "resumed", "Resumed by user; checking live page state before acting.", { generation: task.generation });
     this.persist();
     this.bridge.pushChat({
@@ -1713,6 +1754,9 @@ class TaskManager {
   completeTask({ taskId, sessionId, outcome, summary, lastVerified }) {
     const task = taskId ? this.tasks.get(taskId) : this.activeTaskForSession(sessionId);
     if (!task) throw new Error("No matching browser task found to complete.");
+    if (sessionId && task.sessionId && task.sessionId !== sessionId) {
+      throw new Error("Task does not belong to this conversation.");
+    }
     this.clearTimer(task.id);
     task.generation += 1;
     task.nextCheckAt = null;
@@ -1919,11 +1963,6 @@ class TaskManager {
             : summarizeValue(checkVal));
       if (summary) task.lastVerified = summary;
 
-      if (isTimedOut()) {
-        this.failTimedOutTask(task, task.lastVerified);
-        return { accepted: true, woken: false, timedOut: true };
-      }
-
       const monitorTerminal = ["completed", "error", "timeout"].includes(result?.monitorStatus);
       const conditionReady = Boolean(
         result?.error
@@ -1933,6 +1972,11 @@ class TaskManager {
         || checkVal?.done === true
         || checkVal?.wake === true,
       );
+      if (!conditionReady && isTimedOut()) {
+        this.failTimedOutTask(task, task.lastVerified);
+        return { accepted: true, woken: false, timedOut: true };
+      }
+
       // page_event triggers an immediate live check, but only wakes the LLM
       // when the condition is actually ready (or wakeOnEveryCheck is enabled).
       const shouldWake = conditionReady
@@ -1950,18 +1994,15 @@ class TaskManager {
         return { accepted: true, woken: false };
       }
 
-      this.appendEvent(task, "woke_agent", `Trigger=${reason}; evidence=${task.lastVerified || summarizeValue(result)}`, {
-        trigger: reason,
-        ready: conditionReady,
-      });
-      await this.wakeAgent(task, agent, reason, result);
+      const woken = await this.wakeAgent(task, agent, reason, result, checkGeneration);
+      if (!woken) return { accepted: false, reason: "changed_during_check" };
       return { accepted: true, woken: true };
     } finally {
       this.inFlight.delete(task.id);
     }
   }
 
-  async wakeAgent(task, agent, reason, checkPayload) {
+  async wakeAgent(task, agent, reason, checkPayload, expectedGeneration) {
     const wakeId = randomUUID();
     const abort = new AbortController();
     const turn = {
@@ -1981,9 +2022,24 @@ class TaskManager {
       taskId: task.id,
     };
     const captured = await this.captureContext(this.bridge, task.tabId, null, turn, true);
+    if (this.disposed
+      || (expectedGeneration !== undefined && task.generation !== expectedGeneration)
+      || !ACTIVE_TASK_STATUSES.has(task.status)) {
+      return false;
+    }
+    if (this.isBusy(agent)) {
+      task.nextCheckAt = Date.now() + 1_500;
+      this.persist();
+      this.armTimer(task);
+      return false;
+    }
     turn.context = captured.context;
+    const prevStatus = task.status;
     task.status = "running";
     task.nextCheckAt = null;
+    this.appendEvent(task, "woke_agent", `Trigger=${reason}; evidence=${task.lastVerified || summarizeValue(checkPayload)}`, {
+      trigger: reason,
+    });
     this.persist();
 
     const safe = (value) => neutralizeClosingTag(value, "browser_task_event");
@@ -2007,6 +2063,21 @@ class TaskManager {
 
     this.panelTurns.set(task.sessionId, turn);
     this.bridge.clearLive(task.sessionId);
+    const message = createUserMessage({
+      content: [{ type: "text", text: wakeupText }],
+      source: { kind: "browser-task-wakeup", taskId: task.id, wakeId, rpcId: wakeId },
+    });
+    try {
+      await agent.followup(message);
+    } catch (error) {
+      if (this.panelTurns.get(task.sessionId) === turn) this.panelTurns.delete(task.sessionId);
+      task.status = prevStatus === "waiting_for_tab" ? "waiting_for_tab" : "waiting";
+      task.nextCheckAt = Date.now() + Math.min(task.currentIntervalMs, 5_000);
+      this.appendEvent(task, "wake_failed", `Could not deliver wakeup to DSH: ${error instanceof Error ? error.message : String(error)}`);
+      this.persist();
+      this.armTimer(task);
+      return false;
+    }
     this.bridge.pushChat({
       sessionId: task.sessionId,
       requestId: wakeId,
@@ -2017,11 +2088,7 @@ class TaskManager {
       silent: true,
       text: `[Task ${task.id} · ${reason}] ${task.step} — ${task.lastVerified || task.waitingFor}`,
     });
-    const message = createUserMessage({
-      content: [{ type: "text", text: wakeupText }],
-      source: { kind: "browser-task-wakeup", taskId: task.id, wakeId, rpcId: wakeId },
-    });
-    agent.followup(message);
+    return true;
   }
 
   dispose() {
@@ -2441,7 +2508,7 @@ function resolveSessionTitle(agent, titleService) {
       const rows = url.searchParams.get("epoch") && url.searchParams.get("epoch") !== chatEpoch
         ? [] : await bridge.waitChat(after, sessionId, controller.signal, undefined, liveSeq);
       sendJson(res, 200, { ok: true, connected: bridge.tabBound, chatEpoch, chatSeq: bridge.chatSeq, rows,
-        live: bridge.liveFor(sessionId), liveSeq: bridge.liveSeq });
+        live: bridge.liveFor(sessionId), liveSeq: bridge.liveSeqFor(sessionId) });
     } finally {
       res.off("close", closed);
     }
@@ -2459,7 +2526,8 @@ function resolveSessionTitle(agent, titleService) {
         const events = session.snapshotEvents();
         for (const event of events) {
           if (!event || typeof event.type !== "string") continue;
-          const at = Number.isFinite(event.time) ? event.time : undefined;
+          const parsedTime = typeof event.time === "string" ? Date.parse(event.time) : NaN;
+          const at = Number.isFinite(event.time) ? event.time : (Number.isFinite(parsedTime) ? parsedTime : undefined);
           if (event.type === "user/message") {
             const msg = userMessagePayload(event);
             if (msg) rows.push({ kind: "user", text: msg.text, ...(msg.screenshot ? { screenshot: true } : {}), ...(at ? { at } : {}) });
@@ -2517,6 +2585,7 @@ function resolveSessionTitle(agent, titleService) {
     const body = await readJsonBody(req, 4096);
     if (typeof body.taskId !== "string" || !body.taskId.trim()) throw new HttpError(400, "Pass a valid taskId.");
     const id = body.taskId.trim();
+    if (!taskManager.get(id)) throw new HttpError(404, "Task not found.");
     const outcome = await taskManager.runCheck(id, "manual");
     const task = taskManager.get(id);
     sendJson(res, 200, { ok: true, ...outcome, task: task ? taskManager.publicTask(task) : null });
@@ -2619,7 +2688,15 @@ function resolveSessionTitle(agent, titleService) {
     const sessionId = sessionIdOf(agent);
     const pending = panelTurns.get(sessionId);
     if (pending && message.source?.rpcId === pending.requestId) {
+      clearLiveTimers(pending);
       panelTurns.delete(sessionId);
+      bridge.clearLive(sessionId);
+      if (pending.isTaskWakeup && pending.taskId) {
+        const task = taskManager.get(pending.taskId);
+        if (task && task.status === "running") {
+          taskManager.pauseTask(task.id, "Queued task wakeup was discarded by DSH.");
+        }
+      }
       bridge.pushChat({ sessionId, requestId: pending.requestId, kind: "error", text: "DSH cancelled the queued message." });
     }
   }), "browser-control: queued prompt cancellation");

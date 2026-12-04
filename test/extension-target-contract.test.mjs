@@ -137,7 +137,7 @@ function mockWorker() {
       clear: async (name) => alarmsStore.delete(name),
     },
   };
-  const code = `${activity}\n${worker}\n;globalThis.commands = { executeCommand, setTarget, pageClick, pageSnapshot, pageEval, pageType, pageScroll, cdpEvalInTab, syncTaskAlarms, resolveTaskTab };`;
+  const code = `${activity}\n${worker}\n;globalThis.commands = { executeCommand, setTarget, pageClick, pageSnapshot, pageRead, pageEval, pageType, pageScroll, cdpEvalInTab, syncTaskAlarms, resolveTaskTab };`;
   const globals = {
     chrome, crypto: webcrypto, atob, URL, AbortController,
     setTimeout: (callback, ms) => setTimeout(callback, ms === 600 ? 0 : ms), clearTimeout,
@@ -671,17 +671,34 @@ test('side panel removes manual screenshot toggle and requests automatic screens
   assert.ok(requests.filter((entry) => entry.route === 'chat').every((entry) => entry.query.get('sessionId') === 'session-a' && Number(entry.query.get('after')) >= 9));
 });
 
-test('setup shortcuts open only the relevant drawer and never select a tab or conversation', async () => {
+test('unified settings button and setup shortcuts open the right section without selecting a tab or conversation', async () => {
+  assert.match(html, /id="openSettings"[^>]*aria-controls="settingsBody"/);
+  assert.match(html, /<section\b[^>]*id="settingsBody"[\s\S]*id="themePills"[\s\S]*id="pairForm"[\s\S]*<\/section>/);
+
   const { elements, run, requests } = mockPanel();
   const el = id => elements.get(id);
   run(`config.paired = false; updateComposer();`);
   assert.equal(el('setupAction').textContent, 'Connect to DSH');
   el('setupAction').trigger('click');
+  assert.equal(el('settingsBody').hidden, false);
   assert.equal(el('pairForm').hidden, false);
-  assert.equal(el('settingsBody').hidden, true);
+  assert.equal(el('openSettings').attributes['aria-expanded'], 'true');
+  assert.equal(el('toggleSettings').attributes['aria-expanded'], 'true');
   assert.equal(run('document.activeElement'), el('token'));
-  el('toggleSettings').trigger('click');
+
+  el('openSettings').trigger('click');
+  assert.equal(el('settingsBody').hidden, true);
   assert.equal(el('pairForm').hidden, true);
+  assert.equal(el('openSettings').attributes['aria-expanded'], 'false');
+
+  el('openSettings').trigger('click');
+  assert.equal(el('settingsBody').hidden, false);
+  assert.equal(el('openSettings').attributes['aria-expanded'], 'true');
+  el('settingsBody').trigger('keydown', { key: 'Escape', preventDefault() {} });
+  assert.equal(el('settingsBody').hidden, true);
+  assert.equal(run('document.activeElement'), el('openSettings'));
+
+  el('toggleSettings').trigger('click');
   assert.equal(el('settingsBody').hidden, false);
   assert.equal(el('toggleSettings').attributes['aria-expanded'], 'true');
   el('settingsBody').trigger('keydown', { key: 'Escape', preventDefault() {} });
@@ -696,6 +713,7 @@ test('setup shortcuts open only the relevant drawer and never select a tab or co
   assert.equal(el('setupAction').textContent, 'Choose tab');
   assert.equal(el('quickPrompts').hidden, true);
   el('setupAction').trigger('click');
+  assert.equal(el('settingsBody').hidden, false);
   assert.equal(run('document.activeElement'), el('target'));
   assert.equal(run('target.targetTabId'), null);
   run(`target = { targetState: 'ready', targetTabId: 11, tab, tabs: [tab] }; renderTarget();`);
@@ -721,6 +739,7 @@ test('pairing keeps recovery inline until the configured bridge is confirmed con
     chrome.runtime = { sendMessage: async ({ type }) => ({ ok: type === 'pair' }) };`);
   await run('savePair()');
   await new Promise(setImmediate);
+  assert.equal(elements.get('settingsBody').hidden, false);
   assert.equal(elements.get('pairForm').hidden, false);
   assert.match(elements.get('pairMsg').textContent, /Settings saved.*Waiting/);
   assert.equal(elements.get('token').value, '');
@@ -729,6 +748,7 @@ test('pairing keeps recovery inline until the configured bridge is confirmed con
   setStateError('Pairing was rejected. Check the local bridge URL and token.');
   await run('refreshBridge()');
   assert.equal(elements.get('statusText').textContent, 'Disconnected');
+  assert.equal(elements.get('pairStatusBadge').textContent, 'Disconnected');
   assert.match(elements.get('pairMsg').textContent, /Pairing was rejected/);
   assert.equal(elements.get('pairForm').hidden, false);
 
@@ -736,7 +756,9 @@ test('pairing keeps recovery inline until the configured bridge is confirmed con
   setStateError('');
   await run('refreshBridge()');
   assert.equal(elements.get('statusText').textContent, 'Connected');
+  assert.equal(elements.get('pairStatusBadge').textContent, 'Connected');
   assert.equal(elements.get('pairForm').hidden, true);
+  assert.equal(elements.get('settingsBody').hidden, true);
   assert.equal(elements.get('pairMsg').textContent, '');
 });
 
@@ -1179,6 +1201,48 @@ test('thinking rows stay hidden until the panel setting is on, and Copy chat fol
   assert.ok(requests.every(({ route }) => route !== 'ask'), 'toggling never sends to DSH');
 });
 
+test('consecutive thinking rows collapse into one group with separated inner steps', async () => {
+  const { run, elements, setRows, setLive } = mockPanel({ rich: true });
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run('selectSession("session-a"); setShowThinking(true);');
+  await new Promise(setImmediate);
+
+  setRows([
+    { seq: 10, kind: 'thinking', text: 'First thought', at: 1_700_000_000_000 },
+    { seq: 11, kind: 'thinking', text: 'Second thought', at: 1_700_000_060_000 },
+    { seq: 12, kind: 'thinking', text: 'Third thought', at: 1_700_000_120_000 },
+    { seq: 13, kind: 'assistant', text: 'Final answer' },
+    { seq: 14, kind: 'thinking', text: 'Standalone follow-up' },
+  ]);
+  await run('pollChat()');
+
+  const logItems = elements.get('log').children.slice(1);
+  assert.equal(logItems.length, 3, '3 consecutive thinking rows collapse into 1 group + assistant + 1 standalone thinking');
+  const [group, reply, standalone] = logItems;
+  assert.equal(group.tag, 'details');
+  assert.match(group.className, /\bthinking-group\b/);
+  assert.equal(group.open, false, 'grouped thinking starts collapsed');
+  const [summary, stepsWrap] = group.children;
+  assert.equal(summary.children[1].textContent, '3');
+  assert.equal(stepsWrap.className, 'thinking-steps');
+  assert.equal(stepsWrap.children.length, 3, 'each thinking block stays separated inside the group');
+  assert.deepEqual(
+    stepsWrap.children.map((step) => step.children[0].children[0].textContent),
+    ['Step 1', 'Step 2', 'Step 3'],
+  );
+  assert.equal(reply.className, 'msg assistant');
+  assert.equal(standalone.className, 'msg thinking', 'single standalone thinking row is not wrapped in a group');
+
+  // Streaming a new live thinking row right after the standalone tail thinking merges into that tail group.
+  setLive([{ id: 'live-t2', kind: 'thinking', text: 'Streaming second thought' }], 1);
+  await run('pollChat()');
+  const afterLive = elements.get('log').children.slice(1);
+  assert.equal(afterLive.length, 3, 'live thinking merges with adjacent committed thinking instead of spamming');
+  assert.match(afterLive[2].className, /\bthinking-group\b.*\blive\b/);
+  assert.equal(afterLive[2].children[0].children[1].textContent, '2');
+});
+
 test('the hidden direction card leaves both chat surfaces on Auto despite a saved manual mode', async () => {
   const card = html.match(/<details\b[^>]*class="[^"]*\bdirection-settings\b[^"]*"[^>]*>/)?.[0];
   assert.match(card ?? '', /\shidden(?=\s|>)/);
@@ -1578,4 +1642,94 @@ test('pageEval and cdpEvalInTab preserve IIFE return values with trailing semico
   await elements.get('taskCheckNow').trigger('click');
   await new Promise(setImmediate);
   assert.deepEqual(requests.find((r) => r.route === 'task-check-now')?.body, { taskId: 'task_qwen' });
+});
+
+test('nested Shadow DOM text, circular pageEval serialization, and session-scoped syncTaskAlarms preserve other sessions', async () => {
+  const { pageRead, pageEval, syncTaskAlarms, alarmsStore, globals } = mockWorker();
+  const deepShadow = { textContent: 'Deep nested shadow text' };
+  const innerHost = { shadowRoot: deepShadow };
+  const outerShadow = { textContent: 'Outer shadow text' };
+  const outerHost = { shadowRoot: outerShadow };
+  Object.assign(globals, {
+    NodeFilter: { SHOW_ELEMENT: 1 },
+    location: { href: 'https://example.test/app' },
+    document: {
+      title: 'Shadow App',
+      body: { innerText: 'Top light text' },
+      querySelectorAll: () => [],
+      createTreeWalker: (root) => {
+        const list = root === globals.document.body ? [outerHost]
+          : root === outerShadow ? [innerHost] : [];
+        let i = 0;
+        return { nextNode: () => list[i++] ?? null };
+      },
+    },
+  });
+
+  const readRes = pageRead({ maxChars: 2000 });
+  assert.equal(readRes.text, 'Top light text\nOuter shadow text\nDeep nested shadow text');
+
+  const evalDeep = await pageEval({ code: 'dshDeepText()' });
+  assert.equal(evalDeep.value, 'Top light text\nOuter shadow text\nDeep nested shadow text');
+
+  const circular = await pageEval({ code: 'const a = { ok: true }; a.self = a; return a;' });
+  assert.deepEqual(plain(circular.value), { ok: true, self: '[Circular]' });
+
+  // Session-scoped syncTaskAlarms merges instead of clobbering another session's alarms.
+  const future = Date.now() + 30_000;
+  await syncTaskAlarms([
+    { id: 'task_a', sessionId: 'session-a', status: 'waiting', nextCheckAt: future, generation: 1 },
+    { id: 'task_b', sessionId: 'session-b', status: 'waiting', nextCheckAt: future, generation: 1 },
+  ]);
+  assert.equal(alarmsStore.has('dsh-task:task_a:1'), true);
+  assert.equal(alarmsStore.has('dsh-task:task_b:1'), true);
+
+  await syncTaskAlarms([], { sessionId: 'session-a' });
+  assert.equal(alarmsStore.has('dsh-task:task_a:1'), false, 'cleared session-a alarm');
+  assert.equal(alarmsStore.has('dsh-task:task_b:1'), true, 'preserved session-b alarm');
+});
+
+test('panel guards task-card actions, empty interval submit, token aria-label, Markdown h4 after table, and fence trailing whitespace', async () => {
+  const { elements, requests, run } = mockPanel({ rich: true });
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+
+  // 1) toggleTokenVis updates both aria-pressed and aria-label
+  run('setTokenVisible(true)');
+  assert.equal(elements.get('toggleTokenVis').attributes['aria-pressed'], 'true');
+  assert.equal(elements.get('toggleTokenVis').attributes['aria-label'], 'Hide token');
+  run('setTokenVisible(false)');
+  assert.equal(elements.get('toggleTokenVis').attributes['aria-label'], 'Show token');
+
+  // 2) Empty custom task interval does not emit an error or request
+  run(`sessionId = "session-a"; sessionTasks = [{
+    id: "task_1", sessionId: "session-a", status: "waiting", step: "Step 1",
+    waitingFor: "Done", checkIntervalMs: 5000, currentIntervalMs: 5000, nextCheckAt: Date.now() + 5000, generation: 1
+  }]; renderTaskCard();`);
+  elements.get('taskIntervalInput').value = '   ';
+  await elements.get('taskIntervalSet').trigger('click');
+  await new Promise(setImmediate);
+  assert.equal(elements.get('sendStatus').textContent, '');
+  assert.equal(requests.some((r) => r.route === 'task-interval'), false);
+
+  // 3) controlTask targets visibleTask() (the displayed recent task), not a hidden older failed task
+  run(`sessionTasks = [
+    { id: "task_new", sessionId: "session-a", status: "completed", step: "Newest", updatedAt: 200 },
+    { id: "task_old", sessionId: "session-a", status: "failed", step: "Old failed", updatedAt: 100 },
+  ]; renderTaskCard();`);
+  await run('controlTask("resume")');
+  assert.equal(requests.find((r) => r.route === 'task-resume')?.body?.taskId, 'task_new');
+
+  // 4) Markdown h4 terminates table and code fence strips trailing spaces on language tag
+  const rendered = run(`rowElement(${JSON.stringify({
+    kind: 'assistant',
+    text: '| A | B |\n| --- | --- |\n| 1 | 2 |\n#### After Table\n```js   \nconst x = 1;\n```',
+  })})`);
+  assert.equal(rendered.children[0].className, 'message-table-scroll');
+  assert.equal(rendered.children[1].tag, 'h4');
+  assert.equal(rendered.children[1].children[0].textContent, 'After Table');
+  assert.equal(rendered.children[2].tag, 'pre');
+  assert.ok(rendered.children[2].children.some((c) => c.className === 'code-lang' && c.textContent === 'js'));
+  const codeText = rendered.children[2].children[0].children.map((n) => n.textContent).join('');
+  assert.equal(codeText, 'const x = 1;');
 });

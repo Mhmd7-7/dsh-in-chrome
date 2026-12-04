@@ -444,7 +444,7 @@ function pageSnapshot({ maxElements, selector }) {
   };
   const root = selector ? (deepQueryAll(document, selector)[0] ?? null) : document.body;
   if (!root) return { url: location.href, title: document.title, viewport: `${innerWidth}x${innerHeight}`, elements: [], truncated: false };
-  const interactive = 'a,button,input,textarea,select,summary,[role="button"],[role="link"],[role="checkbox"],[role="tab"],[role="menuitem"],[role="textbox"],[contenteditable="true"],[onclick],[tabindex],iframe';
+  const interactive = 'a,button,input,textarea,select,summary,[role="button"],[role="link"],[role="checkbox"],[role="tab"],[role="menuitem"],[role="textbox"],[contenteditable="true"],[onclick],[tabindex]:not([tabindex="-1"]),iframe';
   const candidates = deepQueryAll(root, interactive);
   const limit = Math.max(1, Math.min(Number(maxElements) || 120, 300));
   // checkVisibility avoids one full CSSStyleDeclaration per candidate; the
@@ -662,19 +662,32 @@ function pageRead({ selector, maxChars }) {
   };
   const collectText = (root) => {
     const parts = [];
-    const base = String(root?.innerText || "").trim();
-    if (base) parts.push(base);
-    if (typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
-      try {
-        const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-        for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
-          if (cur.shadowRoot) {
-            const inner = String(cur.shadowRoot.textContent || "").trim();
-            if (inner && !base.includes(inner)) parts.push(inner);
+    const seen = new Set();
+    const add = (value) => {
+      const t = String(value || "").trim();
+      if (t && !parts.some((p) => p.includes(t))) parts.push(t);
+    };
+    const walk = (node) => {
+      if (!node || seen.has(node)) return;
+      seen.add(node);
+      if (node.shadowRoot && !seen.has(node.shadowRoot)) {
+        add(node.shadowRoot.textContent);
+        walk(node.shadowRoot);
+      }
+      if (typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
+        try {
+          const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+          for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
+            if (cur.shadowRoot && !seen.has(cur.shadowRoot)) {
+              add(cur.shadowRoot.textContent);
+              walk(cur.shadowRoot);
+            }
           }
-        }
-      } catch {}
-    }
+        } catch {}
+      }
+    };
+    add(root?.innerText);
+    walk(root);
     return parts.join("\n");
   };
   const element = selector ? deepQuery(document, selector) : document.body;
@@ -770,14 +783,23 @@ function pageEvidence({ selector, text, playback, requireInView }) {
   if (text) {
     const body = document.body;
     const fullText = [String(body?.innerText || "")];
-    if (typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
-      try {
-        const w = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT);
-        for (let cur = w.nextNode(); cur; cur = w.nextNode()) {
-          if (cur.shadowRoot) fullText.push(String(cur.shadowRoot.textContent || ""));
-        }
-      } catch {}
-    }
+    const seenShadow = new Set();
+    const walkShadowText = (node) => {
+      if (!node || seenShadow.has(node)) return;
+      seenShadow.add(node);
+      if (typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
+        try {
+          const w = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+          for (let cur = w.nextNode(); cur; cur = w.nextNode()) {
+            if (cur.shadowRoot && !seenShadow.has(cur.shadowRoot)) {
+              fullText.push(String(cur.shadowRoot.textContent || ""));
+              walkShadowText(cur.shadowRoot);
+            }
+          }
+        } catch {}
+      }
+    };
+    walkShadowText(body);
     if (!fullText.join(" ").replace(/\s+/g, " ").includes(text)) return { match: false };
     if (!requireInView) return { match: true };
     const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
@@ -809,23 +831,29 @@ function pageEvidence({ selector, text, playback, requireInView }) {
 }
 
 async function pageEval({ code, mode = "eval", timeoutMs = 10000, taskId = "", monitorId = "" }) {
-  const serialize = (value, depth = 0) => {
+  const serialize = (value, depth = 0, seen = new Set()) => {
     if (value === null || value === undefined || typeof value === "boolean" || typeof value === "number" || typeof value === "string") return value;
     if (typeof value === "bigint") return value.toString();
     if (depth > 5) return "[MaxDepth]";
-    if (Array.isArray(value)) return value.slice(0, 200).map((item) => serialize(item, depth + 1));
     if (value instanceof Error) return { name: value.name, message: value.message };
     if (typeof Element !== "undefined" && value instanceof Element) {
       return { tag: value.tagName.toLowerCase(), id: value.id || undefined, text: String(value.textContent || "").trim().slice(0, 120) };
     }
     if (typeof value === "object") {
-      const out = {};
-      let count = 0;
-      for (const [k, v] of Object.entries(value)) {
-        if (++count > 100) break;
-        if (typeof v !== "function" && typeof v !== "symbol") out[k] = serialize(v, depth + 1);
+      if (seen.has(value)) return "[Circular]";
+      seen.add(value);
+      try {
+        if (Array.isArray(value)) return value.slice(0, 200).map((item) => serialize(item, depth + 1, seen));
+        const out = {};
+        let count = 0;
+        for (const [k, v] of Object.entries(value)) {
+          if (++count > 100) break;
+          if (typeof v !== "function" && typeof v !== "symbol") out[k] = serialize(v, depth + 1, seen);
+        }
+        return out;
+      } finally {
+        seen.delete(value);
       }
-      return out;
     }
     return String(value);
   };
@@ -852,19 +880,32 @@ async function pageEval({ code, mode = "eval", timeoutMs = 10000, taskId = "", m
   const dshQuery = (selector, root = document) => dshQueryAll(selector, root)[0] ?? null;
   const dshDeepText = (root = document.body) => {
     const parts = [];
-    const base = String(root?.innerText || "").trim();
-    if (base) parts.push(base);
-    if (root && typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
-      try {
-        const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-        for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
-          if (cur.shadowRoot) {
-            const inner = String(cur.shadowRoot.textContent || "").trim();
-            if (inner && !base.includes(inner)) parts.push(inner);
+    const seen = new Set();
+    const add = (value) => {
+      const t = String(value || "").trim();
+      if (t && !parts.some((p) => p.includes(t))) parts.push(t);
+    };
+    const walk = (node) => {
+      if (!node || seen.has(node)) return;
+      seen.add(node);
+      if (node.shadowRoot && !seen.has(node.shadowRoot)) {
+        add(node.shadowRoot.textContent);
+        walk(node.shadowRoot);
+      }
+      if (typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
+        try {
+          const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+          for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
+            if (cur.shadowRoot && !seen.has(cur.shadowRoot)) {
+              add(cur.shadowRoot.textContent);
+              walk(cur.shadowRoot);
+            }
           }
-        }
-      } catch {}
-    }
+        } catch {}
+      }
+    };
+    add(root?.innerText);
+    walk(root);
     return parts.join("\n");
   };
 
@@ -885,6 +926,7 @@ async function pageEval({ code, mode = "eval", timeoutMs = 10000, taskId = "", m
   if (mode === "stop_monitor") {
     const entry = monitors.get(key);
     if (entry) {
+      clearTimeout(entry.timer);
       entry.controller?.abort();
       entry.status = "stopped";
       monitors.delete(key);
@@ -922,6 +964,7 @@ async function pageEval({ code, mode = "eval", timeoutMs = 10000, taskId = "", m
 
   if (mode === "start_monitor") {
     const previous = monitors.get(key);
+    clearTimeout(previous?.timer);
     previous?.controller?.abort();
     const controller = new AbortController();
     const entry = {
@@ -933,9 +976,10 @@ async function pageEval({ code, mode = "eval", timeoutMs = 10000, taskId = "", m
       value: null,
       error: null,
       controller,
+      timer: null,
     };
     monitors.set(key, entry);
-    const timer = setTimeout(() => {
+    entry.timer = setTimeout(() => {
       if (entry.status !== "running") return;
       controller.abort();
       entry.status = "timeout";
@@ -945,14 +989,14 @@ async function pageEval({ code, mode = "eval", timeoutMs = 10000, taskId = "", m
     Promise.resolve()
       .then(() => fn(dshQuery, dshQueryAll, dshDeepText, controller.signal))
       .then((res) => {
-        clearTimeout(timer);
+        clearTimeout(entry.timer);
         if (entry.status !== "running") return;
         entry.status = "completed";
         entry.value = serialize(res);
         entry.updatedAt = Date.now();
       })
       .catch((error) => {
-        clearTimeout(timer);
+        clearTimeout(entry.timer);
         if (entry.status !== "running") return;
         entry.status = "error";
         entry.error = error instanceof Error ? error.message : String(error);
@@ -1810,20 +1854,32 @@ async function cdpEvalInTab(tabId, code, timeoutMs = 10_000) {
     };
     const dshQuery = (selector, root = document) => dshQueryAll(selector, root)[0] ?? null;
     const dshDeepText = (root = document.body) => {
-      const parts = [];
-      const base = String(root?.innerText || "").trim();
-      if (base) parts.push(base);
-      if (root && typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
-        try {
-          const w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-          for (let c = w.nextNode(); c; c = w.nextNode()) {
-            if (c.shadowRoot) {
-              const inner = String(c.shadowRoot.textContent || "").trim();
-              if (inner && !base.includes(inner)) parts.push(inner);
+      const parts = [], seen = new Set();
+      const add = (value) => {
+        const t = String(value || "").trim();
+        if (t && !parts.some((p) => p.includes(t))) parts.push(t);
+      };
+      const walk = (node) => {
+        if (!node || seen.has(node)) return;
+        seen.add(node);
+        if (node.shadowRoot && !seen.has(node.shadowRoot)) {
+          add(node.shadowRoot.textContent);
+          walk(node.shadowRoot);
+        }
+        if (typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
+          try {
+            const w = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+            for (let c = w.nextNode(); c; c = w.nextNode()) {
+              if (c.shadowRoot && !seen.has(c.shadowRoot)) {
+                add(c.shadowRoot.textContent);
+                walk(c.shadowRoot);
+              }
             }
-          }
-        } catch {}
-      }
+          } catch {}
+        }
+      };
+      add(root?.innerText);
+      walk(root);
       return parts.join("\\n");
     };`;
   const source = String(code ?? "").trim();
@@ -1985,14 +2041,20 @@ async function runTaskCheckCommand(args) {
   };
 }
 
-async function syncTaskAlarms(tasks) {
+async function syncTaskAlarms(tasks, { sessionId } = {}) {
   if (!Array.isArray(tasks)) return;
-  activeTasksCache = tasks;
-  await chrome.storage.local.set?.({ [TASKS_STORAGE_KEY]: tasks })?.catch?.(() => {});
+  let merged = tasks;
+  if (typeof sessionId === "string" && sessionId) {
+    const existing = await loadCachedTasks();
+    const otherSessions = existing.filter((task) => task?.sessionId !== sessionId);
+    merged = [...otherSessions, ...tasks];
+  }
+  activeTasksCache = merged;
+  await chrome.storage.local.set?.({ [TASKS_STORAGE_KEY]: merged })?.catch?.(() => {});
   if (!chrome.alarms?.getAll) return;
   try {
     const desired = new Map();
-    for (const task of tasks) {
+    for (const task of merged) {
       if ((task.status === "waiting" || task.status === "waiting_for_tab") && Number.isFinite(task.nextCheckAt)) {
         desired.set(`${TASK_ALARM_PREFIX}${task.id}:${task.generation}`, Math.max(Date.now() + 1_000, task.nextCheckAt));
       }
@@ -2203,6 +2265,7 @@ async function postResult(config, id, ok, data, error) {
       redirect: "error",
       headers: { "content-type": "application/json", "x-dsh-token": config.token },
       body: JSON.stringify({ id, ok, data, error }),
+      signal: AbortSignal.timeout(10_000),
     });
   } catch {
     /* the next poll reports the disconnect */
@@ -2425,7 +2488,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
       if (message?.type === "tasks-sync") {
-        await syncTaskAlarms(Array.isArray(message.tasks) ? message.tasks : []);
+        await syncTaskAlarms(Array.isArray(message.tasks) ? message.tasks : [], {
+          sessionId: typeof message.sessionId === "string" && message.sessionId ? message.sessionId : undefined,
+        });
         sendResponse({ ok: true });
         return;
       }

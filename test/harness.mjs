@@ -1448,6 +1448,73 @@ try {
     host.end(main, 61);
   });
 
+  await scenario("resuming a timed-out task refreshes its deadline, ready checks beat timeout, and HTTP errors/session liveSeq stay isolated", async () => {
+    // 1) Unknown taskId on /task-check-now returns 404; oversized body returns 413
+    expect(await post("/task-check-now", { taskId: "task_missing_999" }), 404);
+    expect(await post("/task-pause", { taskId: "x".repeat(5000) }), 413);
+
+    // 2) Per-session liveSeq isolation: streaming chunks on main do not bump other's liveSeq
+    const seq = (await state()).chatSeq;
+    const otherBefore = expect(await request(`/chat?after=${seq}&sessionId=${encodeURIComponent(other.session.id)}&liveSeq=999`), 200).body;
+    const reqId = randomUUID();
+    expect(await chrome.exchange(ask({ requestId: reqId }), ["status", { tabId: TAB.id }], readStep()), 200);
+    host.claim(main, 62);
+    host.commit(main, "assistant/chunk", { turn: 62, step: 0, chunk: { type: "text-delta", index: 0, text: "Streaming on main" } });
+    const mainChat = expect(await request(`/chat?after=${seq}&sessionId=${encodeURIComponent(main.session.id)}&liveSeq=0`), 200).body;
+    assert.ok(mainChat.liveSeq > 0, "main session liveSeq advances");
+    const otherAfter = expect(await request(`/chat?after=${seq}&sessionId=${encodeURIComponent(other.session.id)}&liveSeq=${otherBefore.liveSeq + 99}`), 200).body;
+    assert.equal(otherAfter.liveSeq, otherBefore.liveSeq, "other session liveSeq stays untouched");
+
+    // 3) Create a short-timeout task, let it time out, then resume it and verify deadline refreshes
+    const out = await callTool("task_wait", {
+      step: "Short wait",
+      waitingFor: "Completion flag",
+      successCondition: "Flag true",
+      checkCode: "(() => ({ ready: false }))();",
+      checkIntervalMs: 5_000,
+      timeoutMs: 1_000,
+    });
+    const taskId = out.match(/Task (task_[0-9a-f]+)/)?.[1];
+    host.end(main, 62);
+
+    // Cross-session completion is rejected
+    await assert.rejects(
+      () => host.tools.get("task_complete").execute({ taskId, outcome: "completed", summary: "hijack" }, { agent: other }),
+      /does not belong/i,
+    );
+
+    await delay(1050);
+    const timedOut = await chrome.exchange(
+      post("/task-check-now", { taskId }),
+      ["task_check", {
+        taskId, tabId: TAB.id, pageUrl: PAGE.url, pageOrigin: "https://chat.qwen.ai",
+        code: "(() => ({ ready: false }))();", world: "MAIN", allowBackground: true,
+      }, { tabId: TAB.id, url: PAGE.url, title: PAGE.title, value: { ready: false, summary: "Still pending" } }],
+    );
+    expect(timedOut, 200);
+    assert.equal(timedOut.body.timedOut, true);
+    assert.equal(timedOut.body.task.status, "failed");
+
+    // Resume the timed-out task -> deadline refreshes so the resume check wakes instead of failing immediately
+    const followups = calls.followup.length;
+    const resumed = await chrome.exchange(
+      post("/task-resume", { taskId }),
+      ["task_check", {
+        taskId, tabId: TAB.id, pageUrl: PAGE.url, pageOrigin: "https://chat.qwen.ai",
+        code: "(() => ({ ready: false }))();", world: "MAIN", allowBackground: true,
+      }, { tabId: TAB.id, url: PAGE.url, title: PAGE.title, value: { ready: false, summary: "Rechecking after resume" } }],
+      ["read", { tabId: TAB.id, maxChars: 4000, allowBackground: true }, PAGE],
+    );
+    expect(resumed, 200);
+    assert.ok(resumed.body.task.deadlineAt > Date.now(), "resume refreshes expired deadline");
+    await delay(30);
+    assert.equal(calls.followup.length, followups + 1, "resumed task wakes agent instead of re-timing out");
+    main.inbox.nextTurn.push(calls.followup.at(-1).message);
+    host.claim(main, 63);
+    await callTool("task_complete", { taskId, outcome: "completed", summary: "Recovered after resume" });
+    host.end(main, 63);
+  });
+
   console.log(`\n${passed} Host contract scenarios passed (isolated loopback; no real Chrome, DSH session, or model call).`);
 } finally {
   try {

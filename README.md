@@ -51,7 +51,7 @@ Replies are mirrored as they are written: DSH's `assistant/chunk` events reach t
 
 **Chat setup** → **Thinking** → **Show the model's thinking** adds a collapsed *Thinking* block above each reply, holding the reasoning DSH already recorded for that step. It is off by default, stays out of the transcript the model sees, and the choice is remembered per Chrome profile.
 
-`GET /api/dsh/browser-control/state` reports `version`, `chatKinds`, `liveCount`, `liveSeq` and `eventCounts`; `eventCounts["assistant/chunk"]` proves the live relay is wired on the running Host.
+`GET /api/dsh/browser-control/state` reports `version`, `chatKinds`, `liveCount`, `liveSeq`, `activeTaskCount`, and `eventCounts`; `eventCounts["assistant/chunk"]` proves the live relay is wired on the running Host.
 
 ## How it works
 
@@ -125,7 +125,7 @@ The AI pointer appears automatically on the pinned HTTP(S) page where Chrome all
 
 AI mouse automatically attaches Chrome’s debugger when the pinned tab is active and ready, with no ten-minute timeout. Switching away in the same window releases it; returning to the pin starts it again. Chrome may display its native debugging notice. If you cancel from that notice, the extension does not reattach on that pin until you explicitly pin the tab again. If Chrome blocks debugging, the pin and ordinary DOM tools remain usable. Take a fresh screenshot after `browser_move`: hovering can change what sits under the same point.
 
-The in-page **Stop** control cancels the current browser action and any remaining waits, scrolling, and verification within it. For a panel-owned action on the updated host, it also stops that turn. The side-panel **Stop** cancels the conversation. Neither undoes input already sent.
+The panel’s live activity bar shows the current browser action with a **Stop** button that cancels the action, any remaining waits, scrolling, and verification within it, and stops the owning panel turn. The main composer **Stop** button cancels the conversation. Neither undoes input already sent. For durable background tasks (`task_wait`), the task card lets you adjust the check wait interval, trigger **Check now**, or **Pause**, **Resume**, and **Cancel** the task.
 
 ## Theme
 
@@ -150,7 +150,7 @@ It reads the plugin's `lib/client.js` plus the DSH token sheet and rewrites the 
 | Old tools or extension version | Restart DSH to load Host changes and press **Reload** on the DSH in Chrome card at `chrome://extensions`. Chrome may ask you to re-enable the extension or accept its new `debugger` and `webNavigation` permissions. Reopen the panel and check `browser_status` for 0.7.0. Upgrading from 0.6.x adds no new permissions. |
 | Chrome refuses a coordinate click | Close DevTools or another debugger on that tab if one is attached. If Chrome or an administrator blocks debugging, DSH reports the refusal; it does not override the restriction. |
 | Port already in use | The Host walks `45917`–`45926` and rewrites the pairing file. |
-| Replies seem delayed | The panel relays committed replies, not token-by-token output, and retries its reads on its own. |
+| Replies seem delayed | The panel streams `assistant/chunk` updates live and retries its long-poll automatically; check `eventCounts["assistant/chunk"]` on `/state` and ensure DSH is still running. |
 
 ## Development
 
@@ -178,7 +178,7 @@ docs/                         acceptance checklist, implementation notes
 - The extension holds `<all_urls>` host permission so any HTTP(S) tab can be targeted. Page operations use the single selected tab, but listing tabs exposes titles and URLs, and the worker reports selected-tab metadata to the Host while connected. A selected tab is not a domain allowlist — it can navigate elsewhere.
 - The Chrome↔DSH hop is local; model processing is not. Prompts, screenshots and tool results enter DSH session records and go to the model provider you configured. Keep secrets and sensitive accounts out of pages you target.
 - Page text, labels and screenshots are untrusted observations, never instructions. The panel has no per-action approval prompt, no site allow/block list, and no content screening — review edits, submissions and navigation yourself.
-- Chrome-internal pages, other extensions' pages and `file:` URLs cannot be targeted. DOM lookups cannot read protected frames or private shadow roots. DOM clicks and typing still use synthetic events. For coordinate clicks, the extension temporarily attaches `chrome.debugger` to the pinned tab, sends a left press/release, then detaches. Chrome's own debugging notice remains visible while attached. Screenshots are viewport-only and do not include Chrome UI.
+- Chrome-internal pages, other extensions' pages and `file:` URLs cannot be targeted. DOM lookups cannot read protected frames or private shadow roots. DOM clicks and typing still use synthetic events. Coordinate clicks and pointer moves use `chrome.debugger` on the pinned tab (kept attached while AI mouse is active on that tab and released when you switch away, or detached immediately after a one-off coordinate action). Chrome's own debugging notice remains visible while attached. Screenshots are viewport-only and do not include Chrome UI.
 - Closing the panel is not a stop control — DSH owns the turn. Use **Stop** in the panel (or cancel in DSH); dispatched actions are not rolled back.
 
 ## Docs

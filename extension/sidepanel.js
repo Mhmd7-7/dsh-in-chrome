@@ -10,11 +10,11 @@ const CHAT_TIMEOUT_MS = 32_000; // The Host normally holds a chat poll for up to
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 const els = Object.fromEntries([
-  "log", "empty", "input", "send", "stop", "dot", "statusText", "pairForm", "origin", "token", "save", "pairMsg", "togglePair",
+  "log", "empty", "input", "send", "stop", "dot", "statusText", "pairForm", "origin", "token", "save", "pairMsg", "togglePair", "pairStatusBadge", "pairOriginPreview",
   "target", "targetStatus", "activate", "session", "newSession", "model", "effortRow", "effortPills", "sendStatus",
   "showThinking", "thinkingHint",
-  "refreshAll", "toggleTheme", "copyPairPath", "toggleTokenVis",
-  "settingsBody", "toggleSettings", "summaryTabDot", "summaryTabText", "summaryTabHost", "summaryTargetState", "summaryModelText", "pinActive", "visionBadge",
+  "refreshAll", "themePills", "copyPairPath", "toggleTokenVis",
+  "openSettings", "closeSettings", "settingsBody", "toggleSettings", "summaryTabDot", "summaryTabText", "summaryTabHost", "summaryTargetState", "summaryModelText", "pinActive", "visionBadge",
   "chatToolbar", "chatCount", "copyChat", "clearChat", "quickPrompts", "jumpBottom", "syncStatus",
   "activityBar", "activityText", "activityStop", "charCount", "keyboardHint", "composerHint", "setupAction",
   "composerDestination", "composerSessionTitle",
@@ -58,6 +58,8 @@ const stopConfirmations = new Map();
 let pairAwaitingConnection = false;
 let statusPending = false;
 let settingsCollapsed = true;
+let settingsOpenedForPair = false;
+let settingsOpener = null;
 let setupDestination = "";
 let uiTheme = "";
 let showThinking = false;
@@ -67,6 +69,9 @@ let browserActionActivity = null;
 const dismissedTasks = new Map();
 let taskCountdownTimer = null;
 const liveElements = new Map();
+let tailThinkingEl = null;
+let tailThinkingRows = [];
+let tailThinkingHasLive = false;
 const historyLoaded = new Set();
 
 function messageOf(error) {
@@ -105,6 +110,11 @@ function setStatus(state, text, detail = text) {
   els.dot.className = `dot ${state === "ok" ? "ok" : state === "bad" ? "bad" : ""}`;
   if (els.statusText.textContent !== text) els.statusText.textContent = text;
   els.statusText.title = detail;
+  if (els.pairStatusBadge) {
+    if (els.pairStatusBadge.textContent !== text) els.pairStatusBadge.textContent = text;
+    els.pairStatusBadge.className = `badge ${state === "ok" ? "is-ok" : state === "bad" ? "is-bad" : "text-only"}`;
+    els.pairStatusBadge.title = detail;
+  }
 }
 
 function renderSyncStatus() {
@@ -136,35 +146,70 @@ function bridgeUnavailable(state, text) {
   updateComposer();
 }
 
+function renderPairToggleLabel() {
+  if (els.pairOriginPreview) {
+    const preview = config.paired && config.origin
+      ? config.origin.replace(/^https?:\/\//, "")
+      : "Local bridge not configured";
+    if (els.pairOriginPreview.textContent !== preview) els.pairOriginPreview.textContent = preview;
+  }
+  if (!els.togglePair) return;
+  const open = !els.pairForm.hidden;
+  const label = open ? "Hide" : (config.paired ? "Edit" : "Configure");
+  if (els.togglePair.textContent !== label) els.togglePair.textContent = label;
+  els.togglePair.setAttribute("aria-expanded", String(open));
+}
+
 function renderDrawers() {
-  const settingsOpen = els.pairForm.hidden && !settingsCollapsed;
+  const settingsOpen = !settingsCollapsed;
   els.settingsBody.hidden = !settingsOpen;
-  els.toggleSettings.setAttribute("aria-expanded", String(settingsOpen));
+  els.toggleSettings?.setAttribute("aria-expanded", String(settingsOpen));
+  els.openSettings?.setAttribute("aria-expanded", String(settingsOpen));
+  renderPairToggleLabel();
 }
 
 function setTokenVisible(visible) {
   els.token.type = visible ? "text" : "password";
   els.toggleTokenVis.setAttribute("aria-pressed", String(visible));
+  els.toggleTokenVis.setAttribute("aria-label", visible ? "Hide token" : "Show token");
 }
 
-function setPairOpen(open) {
-  const returnFocus = !open && els.pairForm.contains?.(document.activeElement);
+function setPairOpen(open, { focusToggle = true, autoCloseSettings = false } = {}) {
+  const returnFocus = !open && focusToggle && els.pairForm.contains?.(document.activeElement);
   els.pairForm.hidden = !open;
-  els.togglePair.setAttribute("aria-expanded", String(open));
   if (open) {
+    if (settingsCollapsed) {
+      settingsCollapsed = false;
+      settingsOpenedForPair = true;
+    }
     els.token.placeholder = config.paired ? "Paste a new token to replace the saved one" : "Paste hex token or bridge JSON";
   } else {
     els.token.value = "";
     setTokenVisible(false);
     pairAwaitingConnection = false;
     setPairMsg("");
+    if (autoCloseSettings && settingsOpenedForPair) {
+      settingsCollapsed = true;
+      settingsOpenedForPair = false;
+    }
   }
   renderDrawers();
-  if (returnFocus) els.togglePair.focus?.();
+  if (open) els.pairForm.scrollIntoView?.({ block: "nearest" });
+  if (returnFocus && !els.settingsBody.hidden) els.togglePair?.focus?.();
 }
 
 function setSettingsCollapsed(collapsed) {
   settingsCollapsed = collapsed;
+  if (collapsed) {
+    settingsOpenedForPair = false;
+    if (!els.pairForm.hidden) {
+      els.pairForm.hidden = true;
+      els.token.value = "";
+      setTokenVisible(false);
+      pairAwaitingConnection = false;
+      setPairMsg("");
+    }
+  }
   renderDrawers();
 }
 
@@ -191,23 +236,26 @@ function openSetupDestination() {
     els.token.focus?.();
     return;
   }
-  if (!els.pairForm.hidden) setPairOpen(false);
+  settingsOpenedForPair = false;
   setSettingsCollapsed(false);
   const field = els[setupDestination];
-  (field.disabled ? els.toggleSettings : field).focus?.();
+  const fallback = els.openSettings || els.toggleSettings;
+  (field.disabled ? fallback : field).focus?.();
 }
 
 function applyTheme(theme) {
   uiTheme = theme === "dark" || theme === "light" ? theme : "";
   const root = document.documentElement;
-  if (!root) return;
-  if (uiTheme) root.setAttribute("data-theme", uiTheme);
-  else root.removeAttribute?.("data-theme");
-}
-
-function currentEffectiveTheme() {
-  if (uiTheme === "dark" || uiTheme === "light") return uiTheme;
-  return globalThis.matchMedia?.("(prefers-color-scheme: dark)")?.matches ? "dark" : "light";
+  if (root) {
+    if (uiTheme) root.setAttribute("data-theme", uiTheme);
+    else root.removeAttribute?.("data-theme");
+  }
+  for (const button of els.themePills?.querySelectorAll?.(".theme-pill") ?? []) {
+    const choice = button.getAttribute("data-theme-choice") ?? "";
+    const active = choice === uiTheme;
+    toggleClass(button, "active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
 }
 
 function tryParseBridgeJson(raw) {
@@ -242,8 +290,9 @@ async function loadConfig() {
   const nextToken = typeof token === "string" ? token : "";
   config = { origin: nextOrigin, token: nextToken, paired: LOCAL_BRIDGE_ORIGIN.test(nextOrigin) && nextToken.length >= 32 };
   els.origin.value = config.origin || "http://127.0.0.1:45917";
-  if (savedTheme === "dark" || savedTheme === "light") applyTheme(savedTheme);
+  applyTheme(savedTheme === "dark" || savedTheme === "light" ? savedTheme : "");
   if (typeof savedCollapsed === "boolean") setSettingsCollapsed(savedCollapsed);
+  else renderDrawers();
   setShowThinking(savedThinking === true);
 }
 
@@ -290,13 +339,20 @@ async function savePair() {
       chatRequest?.abort();
       catalogRequest?.abort();
       chats.clear();
+      liveElements.clear();
+      tailThinkingEl = null;
+      tailThinkingRows = [];
+      tailThinkingHasLive = false;
       historyLoaded.clear();
       stopConfirmations.clear();
+      dismissedTasks.clear();
       chatCursor = null;
       chatEpoch = null;
       chatDelayed = catalogDelayed = catalogLoaded = false;
       sessions = [];
       models = [];
+      sessionTasks = [];
+      browserActionActivity = null;
       sessionId = "";
       preferredSessionId = "";
       drafts.clear();
@@ -306,9 +362,11 @@ async function savePair() {
       setSendStatus("");
       bridgeUnavailable("idle", "Connecting…");
       renderChat();
+      renderTaskCard();
       renderCatalog();
     }
     config = { origin, token, paired: true };
+    renderPairToggleLabel();
     els.origin.value = origin;
     els.token.value = "";
     setTokenVisible(false);
@@ -720,7 +778,7 @@ function renderTaskCard() {
     if (hasNext) {
       const remaining = updateTaskCountdownText(current, ui);
       if (isRealDom()) {
-        let refreshedAtZero = false;
+        let zeroRetries = 0;
         const tick = () => {
           const live = visibleTask();
           if (!live || live.id !== current.id || !["waiting", "waiting_for_tab"].includes(live.status) || !Number.isFinite(live.nextCheckAt)) {
@@ -728,15 +786,18 @@ function renderTaskCard() {
             return;
           }
           const left = updateTaskCountdownText(live, ui);
-          if (left <= 0 && !refreshedAtZero) {
-            refreshedAtZero = true;
-            // Refresh shortly after 0s so the card immediately reflects the executed check.
+          if (left <= 0) {
+            // Refresh shortly after 0s, then re-poll with gentle backoff while the check finishes.
+            const delay = zeroRetries === 0 ? 700 : Math.min(5_000, 1_500 * zeroRetries);
+            zeroRetries += 1;
             taskCountdownTimer = setTimeout(() => {
               void refreshTasks();
               void pollChat();
-            }, 700);
+              if (zeroRetries < 6) tick();
+            }, delay);
             return;
           }
+          zeroRetries = 0;
           taskCountdownTimer = setTimeout(tick, 1_000);
         };
         taskCountdownTimer = setTimeout(tick, remaining > 0 ? 1_000 : 700);
@@ -818,15 +879,31 @@ async function hydrateHistory(id) {
     historyLoaded.add(id);
     if (!Array.isArray(result.rows) || result.rows.length === 0) return;
     const targetChat = activeChat(id);
-    if (targetChat.rows.length > 0) return;
+    const hydrated = [];
     for (const row of result.rows) {
       if (typeof row?.text !== "string" || !row.text) continue;
-      targetChat.rows.push({
+      hydrated.push({
         kind: row.kind || "assistant",
         text: row.text,
         ...(row.screenshot ? { screenshot: true } : {}),
         at: row.at ?? Date.now(),
       });
+    }
+    if (!hydrated.length) return;
+    if (targetChat.rows.length === 0) {
+      targetChat.rows.push(...hydrated);
+    } else {
+      // If pollChat() appended a live turn while /history was in flight, prepend only earlier history.
+      const firstExisting = targetChat.rows[0];
+      let cut = hydrated.length;
+      for (let i = hydrated.length - 1; i >= 0; i -= 1) {
+        if (hydrated[i].kind === firstExisting.kind && hydrated[i].text === firstExisting.text) {
+          cut = i;
+          break;
+        }
+      }
+      if (cut === 0) return;
+      targetChat.rows.unshift(...hydrated.slice(0, cut));
     }
     if (id === sessionId) renderChat();
   } catch {
@@ -836,12 +913,15 @@ async function hydrateHistory(id) {
 
 async function refreshTasks() {
   if (!bridgeReady || !sessionId || !els.taskCard) return;
+  const targetSessionId = sessionId;
+  const revision = configRevision;
   try {
-    const result = await api(`/tasks?sessionId=${encodeURIComponent(sessionId)}`, { timeoutMs: STATE_TIMEOUT_MS });
+    const result = await api(`/tasks?sessionId=${encodeURIComponent(targetSessionId)}`, { timeoutMs: STATE_TIMEOUT_MS });
+    if (revision !== configRevision || sessionId !== targetSessionId) return;
     if (Array.isArray(result.tasks)) {
       sessionTasks = result.tasks;
       renderTaskCard();
-      void runtime({ type: "tasks-sync", tasks: sessionTasks }).catch(() => {});
+      void runtime({ type: "tasks-sync", sessionId: targetSessionId, tasks: sessionTasks }).catch(() => {});
     }
   } catch {
     // Older Host or mock panel without /tasks route; ignore quietly.
@@ -849,8 +929,7 @@ async function refreshTasks() {
 }
 
 async function controlTask(action, extraBody = {}) {
-  const current = sessionTasks.find((t) => ["running", "waiting", "waiting_for_tab", "paused", "failed"].includes(t.status))
-    ?? sessionTasks[0];
+  const current = visibleTask();
   if (!current || taskActionPending || !bridgeReady) return;
   taskActionPending = true;
   renderTaskCard();
@@ -867,6 +946,7 @@ async function controlTask(action, extraBody = {}) {
 }
 
 async function setTaskIntervalMs(intervalMs) {
+  if (taskActionPending || !bridgeReady) return;
   const ms = Math.round(Number(intervalMs));
   if (!Number.isFinite(ms) || ms < 500 || ms > 600_000) {
     setSendStatus("Enter a wait time between 1 and 600 seconds.", true);
@@ -1078,12 +1158,19 @@ async function refreshBridge() {
       chatRequest?.abort();
       catalogRequest?.abort();
       chats.clear();
+      liveElements.clear();
+      tailThinkingEl = null;
+      tailThinkingRows = [];
+      tailThinkingHasLive = false;
       historyLoaded.clear();
       stopConfirmations.clear();
+      dismissedTasks.clear();
+      sessionTasks = [];
       chatDelayed = catalogDelayed = catalogLoaded = false;
       chatCursor = state.chatSeq;
       setSendStatus("DSH restarted. The panel’s conversation view was reset.");
       renderChat();
+      renderTaskCard();
     }
     chatEpoch = state.chatEpoch;
     chatCursor = state.chatSeq;
@@ -1094,7 +1181,7 @@ async function refreshBridge() {
     }
     bridgeIssue = "";
     setStatus("ok", "Connected");
-    if (pairAwaitingConnection) setPairOpen(false);
+    if (pairAwaitingConnection) setPairOpen(false, { autoCloseSettings: true });
     updateComposer();
     void refreshCatalog();
     void hydrateHistory(sessionId);
@@ -1283,7 +1370,7 @@ function appendTable(parent, spec, lines, start) {
 
   addRow(thead, spec.headers, true);
   let i = start + 2;
-  while (i < lines.length && !/^[ \t]*(?:#{1,3}\s+|>|[-*]\s+|\d+\.\s+)/.test(lines[i]) && !RULE.test(lines[i]) && !tableAt(lines, i)) {
+  while (i < lines.length && !/^[ \t]*(?:#{1,4}\s+|>|[-*]\s+|\d+\.\s+)/.test(lines[i]) && !RULE.test(lines[i]) && !tableAt(lines, i)) {
     const cells = tableCells(lines[i]);
     if (!cells) break;
     addRow(tbody, cells, false);
@@ -1385,11 +1472,14 @@ function makeCodeCopyButton(rawCode) {
   button.title = "Copy code";
   button.setAttribute("aria-label", "Copy code");
   button.append(svgIcon(COPY_PATHS));
+  let resetTimer = null;
   button.addEventListener("click", async () => {
     if (!await copyText(rawCode)) return;
+    clearTimeout(resetTimer);
     button.replaceChildren(svgIcon(CHECK_PATHS));
     toggleClass(button, "copied", true);
-    setTimeout(() => {
+    resetTimer = setTimeout(() => {
+      resetTimer = null;
       button.replaceChildren(svgIcon(COPY_PATHS));
       toggleClass(button, "copied", false);
     }, 1500);
@@ -1426,7 +1516,7 @@ function renderRichText(container, text) {
     if (!segment.content && segment.type !== "code") continue;
     if (segment.type === "code") {
       const body = segment.content;
-      const fence = body.match(/^([a-z0-9_+-]*)\n/i);
+      const fence = body.match(/^([a-z0-9_+-]*)[ \t]*\n/i);
       const language = fence ? fence[1].toLowerCase() : "";
       const inner = (fence ? body.slice(fence[0].length) : body).replace(/\n$/, "");
       const pre = document.createElement("pre");
@@ -1527,11 +1617,14 @@ function makeCopyButton(rawText) {
   button.title = "Copy message";
   button.setAttribute("aria-label", "Copy message");
   button.append(svgIcon(COPY_PATHS));
+  let resetTimer = null;
   button.addEventListener("click", async () => {
     if (!await copyText(rawText)) return;
+    clearTimeout(resetTimer);
     button.replaceChildren(svgIcon(CHECK_PATHS));
     toggleClass(button, "copied", true);
-    setTimeout(() => {
+    resetTimer = setTimeout(() => {
+      resetTimer = null;
       button.replaceChildren(svgIcon(COPY_PATHS));
       toggleClass(button, "copied", false);
     }, 1500);
@@ -1569,25 +1662,110 @@ function rowElement(row) {
   return element;
 }
 
+function thinkingBodyElement(text) {
+  if (isRealDom()) {
+    const body = bidiBlock("div");
+    body.className = "thinking-text";
+    appendProse(body, text);
+    return body;
+  }
+  const body = document.createElement("div");
+  body.textContent = text;
+  return body;
+}
+
 function thinkingElement(row) {
   const element = document.createElement("details");
   element.className = `msg thinking${row.live ? " live" : ""}`;
   const summary = document.createElement("summary");
   summary.textContent = row.live ? "Thinking…" : "Thinking";
-  element.append(summary);
-  if (isRealDom()) {
-    const body = bidiBlock("div");
-    body.className = "thinking-text";
-    appendProse(body, row.text);
-    element.append(body);
-  } else {
-    const body = document.createElement("div");
-    body.textContent = row.text;
-    element.append(body);
-  }
+  element.append(summary, thinkingBodyElement(row.text));
   const timeLabel = formatTime(row.at);
   if (timeLabel) element.setAttribute("data-time", timeLabel);
   return element;
+}
+
+function thinkingGroupElement(items) {
+  if (items.length === 1) return thinkingElement(items[0]);
+  const element = document.createElement("details");
+  const hasLive = items.some((row) => row.live);
+  element.className = `msg thinking thinking-group${hasLive ? " live" : ""}`;
+  const summary = document.createElement("summary");
+  const label = document.createElement("span");
+  label.className = "thinking-group-label";
+  label.textContent = hasLive ? "Thinking…" : "Thinking";
+  const count = document.createElement("span");
+  count.className = "thinking-group-count";
+  count.textContent = String(items.length);
+  summary.append(label, count);
+  element.append(summary);
+
+  const list = document.createElement("div");
+  list.className = "thinking-steps";
+  items.forEach((row, index) => {
+    const step = document.createElement("details");
+    step.className = `thinking-step${row.live ? " live" : ""}`;
+    step.open = true;
+    const stepSummary = document.createElement("summary");
+    const stepTitle = document.createElement("span");
+    stepTitle.className = "thinking-step-title";
+    stepTitle.textContent = row.live ? `Step ${index + 1}…` : `Step ${index + 1}`;
+    stepSummary.append(stepTitle);
+    const stepTime = formatTime(row.at);
+    if (stepTime) {
+      const timeEl = document.createElement("span");
+      timeEl.className = "thinking-step-time";
+      timeEl.textContent = stepTime;
+      stepSummary.append(timeEl);
+    }
+    step.append(stepSummary, thinkingBodyElement(row.text));
+    list.append(step);
+  });
+  element.append(list);
+
+  const lastAt = [...items].reverse().find((row) => Number.isFinite(row.at))?.at;
+  const timeLabel = formatTime(lastAt);
+  if (timeLabel) element.setAttribute("data-time", timeLabel);
+  return element;
+}
+
+function buildRowNodes(rows) {
+  const nodes = [];
+  let lastThinkingEl = null;
+  let lastThinkingRun = [];
+  let run = [];
+  const flushRun = (isTail) => {
+    if (!run.length) return;
+    const node = thinkingGroupElement(run);
+    nodes.push(node);
+    if (isTail) {
+      lastThinkingEl = node;
+      lastThinkingRun = [...run];
+    }
+    run = [];
+  };
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (row.kind === "thinking") {
+      run.push(row);
+    } else {
+      flushRun(false);
+      nodes.push(rowElement(row));
+    }
+  }
+  flushRun(true);
+  return { nodes, lastThinkingEl, lastThinkingRun };
+}
+
+function preserveGroupOpenState(prevNode, nextNode) {
+  if (!prevNode || !nextNode) return;
+  if (prevNode.open) nextNode.open = true;
+  if (typeof prevNode.querySelectorAll !== "function" || typeof nextNode.querySelectorAll !== "function") return;
+  const prevSteps = [...prevNode.querySelectorAll(".thinking-step")];
+  const nextSteps = [...nextNode.querySelectorAll(".thinking-step")];
+  for (let i = 0; i < prevSteps.length && i < nextSteps.length; i++) {
+    nextSteps[i].open = prevSteps[i].open;
+  }
 }
 
 function isNearBottom() {
@@ -1648,10 +1826,36 @@ function addChatRow(id, row) {
   const stick = !els.empty.hidden || isNearBottom();
   els.empty.hidden = true;
   if (visibleRows([stamped]).length) {
-    const node = rowElement(stamped);
     const firstLive = canPatchLiveDom() ? liveElements.values().next().value : null;
-    if (firstLive && firstLive.parentNode === els.log) els.log.insertBefore(node, firstLive);
-    else els.log.append(node);
+    if (stamped.kind === "thinking" && tailThinkingEl) {
+      if (tailThinkingEl.parentNode === els.log && typeof tailThinkingEl.replaceWith === "function") {
+        tailThinkingRows = [...tailThinkingRows, stamped];
+        const nextNode = thinkingGroupElement(tailThinkingRows);
+        preserveGroupOpenState(tailThinkingEl, nextNode);
+        tailThinkingEl.replaceWith(nextNode);
+        tailThinkingEl = nextNode;
+        tailThinkingHasLive = false;
+      } else {
+        renderChat();
+        return true;
+      }
+    } else {
+      const node = rowElement(stamped);
+      if (stamped.kind === "thinking" && (firstLive?.tagName === "DETAILS" || firstLive?.tag === "details") && firstLive.open) {
+        node.open = true;
+      }
+      if (firstLive && firstLive.parentNode === els.log) els.log.insertBefore(node, firstLive);
+      else els.log.append(node);
+      if (stamped.kind === "thinking") {
+        tailThinkingEl = node;
+        tailThinkingRows = [stamped];
+        tailThinkingHasLive = false;
+      } else {
+        tailThinkingEl = null;
+        tailThinkingRows = [];
+        tailThinkingHasLive = false;
+      }
+    }
   }
   updateChatToolbar();
   if (stick) scrollLogToBottom();
@@ -1668,23 +1872,32 @@ function renderLiveRows() {
   const live = showThinking ? chat.live ?? [] : (chat.live ?? []).filter((row) => row.kind !== "thinking");
   const rows = visibleRows(chat.rows);
   const stick = els.empty.hidden ? isNearBottom() : true;
-  const desiredIds = new Set(live.map((row) => row.id));
-  for (const [id, node] of [...liveElements.entries()]) {
-    if (!desiredIds.has(id)) {
+  const { entries: liveEntries, tailMergedCount } = buildLiveEntries(live, tailThinkingRows);
+  const desiredKeys = new Set(liveEntries.map((entry) => entry.key));
+  for (const [key, node] of [...liveElements.entries()]) {
+    if (!desiredKeys.has(key)) {
       node.remove?.();
-      liveElements.delete(id);
+      liveElements.delete(key);
     }
   }
-  for (const row of live) {
-    const nextNode = rowElement(row);
-    const prevNode = liveElements.get(row.id);
+  if ((tailMergedCount > 0 || tailThinkingHasLive) && tailThinkingEl && tailThinkingEl.parentNode === els.log && typeof tailThinkingEl.replaceWith === "function") {
+    const combinedTail = tailMergedCount > 0 ? [...tailThinkingRows, ...live.slice(0, tailMergedCount)] : tailThinkingRows;
+    const nextTail = thinkingGroupElement(combinedTail);
+    preserveGroupOpenState(tailThinkingEl, nextTail);
+    tailThinkingEl.replaceWith(nextTail);
+    tailThinkingEl = nextTail;
+    tailThinkingHasLive = tailMergedCount > 0;
+  }
+  for (const entry of liveEntries) {
+    const nextNode = entry.build();
+    const prevNode = liveElements.get(entry.key);
     if (prevNode && prevNode.parentNode === els.log) {
-      if (row.kind === "thinking" && prevNode.open) nextNode.open = true;
+      if (entry.isThinking) preserveGroupOpenState(prevNode, nextNode);
       prevNode.replaceWith(nextNode);
     } else {
       els.log.append(nextNode);
     }
-    liveElements.set(row.id, nextNode);
+    liveElements.set(entry.key, nextNode);
   }
   els.empty.hidden = rows.length + live.length > 0;
   updateChatToolbar();
@@ -1697,24 +1910,58 @@ function renderLiveRows() {
   }
 }
 
+function buildLiveEntries(live, committedTailThinking) {
+  let start = 0;
+  if (committedTailThinking.length > 0) {
+    while (start < live.length && live[start].kind === "thinking") start++;
+  }
+  const entries = [];
+  let i = start;
+  while (i < live.length) {
+    if (live[i].kind === "thinking") {
+      const run = [];
+      while (i < live.length && live[i].kind === "thinking") run.push(live[i++]);
+      const key = run.length === 1 ? run[0].id : `thinking-live:${run[0].id}`;
+      entries.push({ key, isThinking: true, build: () => thinkingGroupElement(run) });
+    } else {
+      const row = live[i++];
+      entries.push({ key: row.id, isThinking: false, build: () => rowElement(row) });
+    }
+  }
+  return { entries, tailMergedCount: start };
+}
+
 function renderChat() {
   const chat = sessionId ? activeChat() : { rows: [], live: [] };
   const live = (showThinking ? chat.live ?? [] : (chat.live ?? []).filter((row) => row.kind !== "thinking"));
   const rows = visibleRows(chat.rows);
   const stick = els.empty.hidden ? isNearBottom() : true;
-  const openLiveThinking = new Set();
-  for (const [id, node] of liveElements) {
-    if (node?.open) openLiveThinking.add(id);
+  const prevLiveStates = new Map();
+  for (const [key, node] of liveElements) {
+    if (node) prevLiveStates.set(key, node);
   }
+  const prevTail = tailThinkingEl;
   liveElements.clear();
-  const liveNodes = live.map((row) => {
-    const node = rowElement(row);
-    if (row.kind === "thinking" && openLiveThinking.has(row.id)) node.open = true;
-    liveElements.set(row.id, node);
+  const { nodes: rowNodes, lastThinkingEl, lastThinkingRun } = buildRowNodes(rows);
+  tailThinkingEl = lastThinkingEl;
+  tailThinkingRows = lastThinkingRun;
+  const { entries: liveEntries, tailMergedCount } = buildLiveEntries(live, tailThinkingRows);
+  tailThinkingHasLive = tailMergedCount > 0 && Boolean(tailThinkingEl);
+  if (tailThinkingHasLive) {
+    const mergedNode = thinkingGroupElement([...tailThinkingRows, ...live.slice(0, tailMergedCount)]);
+    preserveGroupOpenState(prevTail, mergedNode);
+    rowNodes[rowNodes.length - 1] = mergedNode;
+    tailThinkingEl = mergedNode;
+  }
+  const liveNodes = liveEntries.map((entry) => {
+    const node = entry.build();
+    const prevNode = prevLiveStates.get(entry.key);
+    if (entry.isThinking && prevNode) preserveGroupOpenState(prevNode, node);
+    liveElements.set(entry.key, node);
     return node;
   });
   els.empty.hidden = rows.length + live.length > 0;
-  els.log.replaceChildren(els.empty, ...rows.map(rowElement), ...liveNodes);
+  els.log.replaceChildren(els.empty, ...rowNodes, ...liveNodes);
   updateChatToolbar();
   if (rows.length + live.length) {
     if (stick) scrollLogToBottom();
@@ -1943,16 +2190,21 @@ for (const field of [els.origin, els.token]) {
     setPairMsg("");
   });
 }
-function closeDrawerOnEscape(drawer, close, opener) {
+function closeDrawerOnEscape(drawer, close, opener, { stopPropagation = false } = {}) {
   drawer.addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
     event.preventDefault();
+    if (stopPropagation) event.stopPropagation?.();
     close();
-    opener.focus?.();
+    const target = typeof opener === "function" ? opener() : opener;
+    target?.focus?.();
   });
 }
-closeDrawerOnEscape(els.pairForm, () => setPairOpen(false), els.togglePair);
-closeDrawerOnEscape(els.settingsBody, () => setSettingsCollapsed(true), els.toggleSettings);
+closeDrawerOnEscape(els.pairForm, () => setPairOpen(false), () => els.togglePair, { stopPropagation: true });
+closeDrawerOnEscape(els.settingsBody, () => {
+  setSettingsCollapsed(true);
+  void chrome.storage?.local?.set?.({ settingsCollapsed: true })?.catch?.(() => {});
+}, () => settingsOpener || els.openSettings || els.toggleSettings);
 els.origin.addEventListener("paste", (event) => {
   const pasted = event.clipboardData?.getData("text");
   if (pasted && applyPastedBridgeJson(pasted)) event.preventDefault();
@@ -1962,19 +2214,25 @@ els.token.addEventListener("paste", (event) => {
   if (pasted && applyPastedBridgeJson(pasted)) event.preventDefault();
 });
 
+let copyPairPathTimer = null;
 els.copyPairPath?.addEventListener("click", async () => {
   if (!await copyText("%USERPROFILE%\\.dsh\\browser-bridge.json")) return;
-  const prev = els.copyPairPath.textContent;
+  clearTimeout(copyPairPathTimer);
   els.copyPairPath.textContent = "Copied";
-  setTimeout(() => { els.copyPairPath.textContent = prev; }, 1400);
+  copyPairPathTimer = setTimeout(() => {
+    copyPairPathTimer = null;
+    els.copyPairPath.textContent = "Copy path";
+  }, 1400);
 });
 els.toggleTokenVis?.addEventListener("click", () => {
   setTokenVisible(els.token.type === "password");
 });
-els.toggleTheme?.addEventListener("click", () => {
-  const next = currentEffectiveTheme() === "dark" ? "light" : "dark";
-  applyTheme(next);
-  void chrome.storage?.local?.set?.({ uiTheme: next });
+els.themePills?.addEventListener("click", (event) => {
+  const button = event.target?.closest?.(".theme-pill");
+  if (!button) return;
+  const choice = button.getAttribute("data-theme-choice") ?? "";
+  applyTheme(choice);
+  void chrome.storage?.local?.set?.({ uiTheme })?.catch?.(() => {});
 });
 els.refreshAll?.addEventListener("click", async () => {
   toggleClass(els.refreshAll, "spinning", true);
@@ -1984,11 +2242,19 @@ els.refreshAll?.addEventListener("click", async () => {
     setTimeout(() => toggleClass(els.refreshAll, "spinning", false), 350);
   }
 });
-els.toggleSettings?.addEventListener("click", () => {
+function toggleUnifiedSettings(opener) {
   const next = !els.settingsBody.hidden;
-  if (!els.pairForm.hidden) setPairOpen(false);
+  if (!next) settingsOpener = opener || null;
+  settingsOpenedForPair = false;
   setSettingsCollapsed(next);
-  void chrome.storage.local.set({ settingsCollapsed: next }).catch(() => {});
+  void chrome.storage?.local?.set?.({ settingsCollapsed: next })?.catch?.(() => {});
+}
+els.openSettings?.addEventListener("click", () => toggleUnifiedSettings(els.openSettings));
+els.toggleSettings?.addEventListener("click", () => toggleUnifiedSettings(els.toggleSettings));
+els.closeSettings?.addEventListener("click", () => {
+  setSettingsCollapsed(true);
+  void chrome.storage?.local?.set?.({ settingsCollapsed: true })?.catch?.(() => {});
+  (settingsOpener || els.openSettings || els.toggleSettings)?.focus?.();
 });
 els.pinActive?.addEventListener("click", () => void pinCurrentActiveTab());
 els.showThinking?.addEventListener("change", () => {
@@ -2020,15 +2286,20 @@ els.taskIntervalPills?.addEventListener("click", (event) => {
   const ms = Number(button?.getAttribute?.("data-ms"));
   if (Number.isFinite(ms)) void setTaskIntervalMs(ms);
 });
-els.taskIntervalSet?.addEventListener("click", () => {
-  const secs = Number(els.taskIntervalInput?.value);
-  if (Number.isFinite(secs)) void setTaskIntervalMs(secs * 1000);
-});
+function submitCustomTaskInterval() {
+  const raw = String(els.taskIntervalInput?.value ?? "").trim();
+  if (!raw) {
+    els.taskIntervalInput?.focus?.();
+    return;
+  }
+  const secs = Number(raw);
+  void setTaskIntervalMs(secs * 1000);
+}
+els.taskIntervalSet?.addEventListener("click", submitCustomTaskInterval);
 els.taskIntervalInput?.addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
     event.preventDefault();
-    const secs = Number(els.taskIntervalInput?.value);
-    if (Number.isFinite(secs)) void setTaskIntervalMs(secs * 1000);
+    submitCustomTaskInterval();
   }
 });
 
@@ -2062,16 +2333,21 @@ els.quickPrompts?.addEventListener("click", (event) => {
   updateComposer();
   els.input.focus?.();
 });
+let copyChatTimer = null;
 els.copyChat?.addEventListener("click", async () => {
   const rows = sessionId ? visibleRows(activeChat().rows) : [];
   if (!rows.length) return;
+  const speaker = (kind) => ({ user: "You", error: "Error", thinking: "Thinking", note: "Note", "task-event": "Task" })[kind] ?? "DSH";
   const formatted = rows
-    .map((row) => `**${row.kind === "user" ? "You" : row.kind === "error" ? "Error" : row.kind === "thinking" ? "Thinking" : "DSH"}:**\n${row.text}`)
+    .map((row) => `**${speaker(row.kind)}:**\n${row.text}`)
     .join("\n\n---\n\n");
   if (!await copyText(formatted)) return;
-  const prev = els.copyChat.textContent;
+  clearTimeout(copyChatTimer);
   els.copyChat.textContent = "Copied";
-  setTimeout(() => { els.copyChat.textContent = prev; }, 1400);
+  copyChatTimer = setTimeout(() => {
+    copyChatTimer = null;
+    els.copyChat.textContent = "Copy chat";
+  }, 1400);
 });
 els.clearChat?.addEventListener("click", () => {
   if (!sessionId) return;

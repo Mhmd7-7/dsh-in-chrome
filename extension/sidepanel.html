@@ -27,26 +27,18 @@
             <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.68M13.5 2.75v2.75h-2.75" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
         </button>
-        <button id="toggleTheme" class="icon-btn" type="button" title="Switch light / dark theme" aria-label="Switch theme">
-          <svg class="ico ico-sun" viewBox="0 0 16 16" aria-hidden="true">
-            <circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.5" />
-            <path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.58 3.58l1.06 1.06M11.36 11.36l1.06 1.06M12.42 3.58l-1.06 1.06M4.64 11.36l-1.06 1.06" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-          </svg>
-          <svg class="ico ico-moon" viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M13.2 9.9A5.5 5.5 0 0 1 6.1 2.8a5.5 5.5 0 1 0 7.1 7.1Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
-          </svg>
-        </button>
-        <button id="togglePair" class="ghost pair-btn" type="button" title="Pairing settings" aria-expanded="false" aria-controls="pairForm">
+        <button id="openSettings" class="ghost settings-btn" type="button" title="All settings (tab, conversation, model, theme, and connection)" aria-expanded="false" aria-controls="settingsBody">
           <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M6.2 9.8 4 12m0 0-1.5 1.5M4 12l1.2 1.2M10.2 9.2a3.4 3.4 0 1 0-3.4-3.4 3.4 3.4 0 0 0 3.4 3.4Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            <circle cx="8" cy="8" r="2.1" fill="none" stroke="currentColor" stroke-width="1.4" />
+            <path d="M6.7 2.1h2.6l.35 1.55c.42.14.81.34 1.16.6l1.5-.55 1.3 2.25-1.18 1.04c.05.33.07.67.07 1.01s-.02.68-.07 1.01l1.18 1.04-1.3 2.25-1.5-.55c-.35.26-.74.46-1.16.6L9.3 13.9H6.7l-.35-1.55a4.6 4.6 0 0 1-1.16-.6l-1.5.55-1.3-2.25 1.18-1.04A5.1 5.1 0 0 1 3.5 8c0-.34.02-.68.07-1.01L2.39 5.95l1.3-2.25 1.5.55c.35-.26.74-.46 1.16-.6L6.7 2.1Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
           </svg>
-          <span>Pair</span>
+          <span>Settings</span>
         </button>
       </div>
     </header>
 
     <div class="context-shell">
-      <button id="toggleSettings" class="context-summary" type="button" aria-label="Chat setup" aria-describedby="summaryTab summaryModel" aria-expanded="false" aria-controls="settingsBody" title="Choose the target tab, conversation, or model">
+      <button id="toggleSettings" class="context-summary" type="button" aria-label="Settings summary" aria-describedby="summaryTab summaryModel" aria-expanded="false" aria-controls="settingsBody" title="Open settings">
         <span class="summary-item" id="summaryTab">
           <span class="summary-label">Target tab</span>
           <span class="summary-value">
@@ -61,7 +53,6 @@
           <bdi class="summary-text" id="summaryModelText">No model</bdi>
         </span>
         <span class="summary-control" aria-hidden="true">
-          Setup
           <svg class="ico summary-chevron" viewBox="0 0 16 16">
             <path d="M4.25 6.25 8 10l3.75-3.75" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
@@ -71,128 +62,214 @@
 
     <div class="panel-main">
       <div class="setup-drawers">
-        <form id="pairForm" class="pair" hidden aria-labelledby="pairTitle" novalidate>
-          <h2 id="pairTitle" class="drawer-title">Connect to DSH</h2>
-          <div class="pair-head">
-            <p class="hint">Paste the bridge details or the full JSON from <code>%USERPROFILE%\.dsh\browser-bridge.json</code>.</p>
-            <button id="copyPairPath" class="chip-btn" type="button" title="Copy the default pairing file path">Copy path</button>
-          </div>
-          <div class="field-grid">
-            <div class="field">
-              <label for="origin">Bridge URL</label>
-              <input id="origin" type="url" placeholder="http://127.0.0.1:45917" spellcheck="false" autocomplete="off" />
+        <section id="settingsBody" class="settings" hidden aria-labelledby="settingsTitle">
+          <div class="settings-head">
+            <div class="settings-head-copy">
+              <h2 id="settingsTitle" class="drawer-title">Settings</h2>
             </div>
-            <div class="field">
-              <label for="token">Token</label>
-              <div class="input-with-btn">
-                <input id="token" type="password" placeholder="Paste hex token or bridge JSON" spellcheck="false" autocomplete="off" />
-                <button id="toggleTokenVis" class="icon-btn inline-eye" type="button" title="Show or hide token" aria-label="Show token" aria-pressed="false" aria-controls="token">
-                  <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
-                    <path d="M1.5 8s2.4-4 6.5-4 6.5 4 6.5 4-2.4 4-6.5 4-6.5-4-6.5-4Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-                    <circle cx="8" cy="8" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4" />
-                  </svg>
-                </button>
+            <button id="closeSettings" class="settings-done-btn" type="button" title="Close settings" aria-label="Close settings">Done</button>
+          </div>
+
+          <div class="settings-content">
+            <div class="settings-section">
+              <div class="settings-section-label">Workspace</div>
+              <div class="settings-group">
+                <div class="settings-block">
+                  <div class="setting-header">
+                    <label class="setting-title-wrap" for="target">
+                      <span class="setting-ico" aria-hidden="true">
+                        <svg class="ico" viewBox="0 0 16 16">
+                          <rect x="2" y="3" width="12" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.4" />
+                          <path d="M2 6.25h12" fill="none" stroke="currentColor" stroke-width="1.4" />
+                        </svg>
+                      </span>
+                      <span class="setting-title">Target tab</span>
+                    </label>
+                    <div class="control-actions">
+                      <button id="pinActive" class="chip-btn" type="button" title="Use the active web tab in this Chrome window" aria-describedby="targetGroupHint">Use active</button>
+                      <button id="activate" class="chip-btn warn-btn" type="button" hidden>Activate</button>
+                    </div>
+                  </div>
+                  <div class="select-wrap">
+                    <select id="target" aria-describedby="targetStatus targetGroupHint" disabled><option value="">Choose a tab</option></select>
+                    <svg class="select-chevron" viewBox="0 0 16 16" aria-hidden="true">
+                      <path d="M4.5 6.25 8 9.75l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </div>
+                  <p id="targetStatus" class="setting-meta" role="status">Choose which tab DSH can control.</p>
+                  <p id="targetGroupHint" class="setting-subnote">Only the selected tab is controlled (marked with a blue DSH group).</p>
+                </div>
+
+                <div class="settings-block">
+                  <div class="setting-header">
+                    <label class="setting-title-wrap" for="session">
+                      <span class="setting-ico" aria-hidden="true">
+                        <svg class="ico" viewBox="0 0 16 16">
+                          <path d="M3 4.25A1.75 1.75 0 0 1 4.75 2.5h6.5A1.75 1.75 0 0 1 13 4.25v5A1.75 1.75 0 0 1 11.25 11H6.5L3.5 13.5V11A1.5 1.5 0 0 1 3 9.75v-5.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                        </svg>
+                      </span>
+                      <span class="setting-title">Conversation</span>
+                    </label>
+                    <button id="newSession" class="chip-btn" type="button" disabled title="Create a new DSH conversation">
+                      <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="M8 3.5v9M3.5 8h9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                      </svg>
+                      <span>New</span>
+                    </button>
+                  </div>
+                  <div class="select-wrap">
+                    <select id="session" disabled><option value="">No live conversation</option></select>
+                    <svg class="select-chevron" viewBox="0 0 16 16" aria-hidden="true">
+                      <path d="M4.5 6.25 8 9.75l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </div>
+                </div>
+
+                <div class="settings-block">
+                  <div class="setting-header">
+                    <label class="setting-title-wrap" for="model">
+                      <span class="setting-ico" aria-hidden="true">
+                        <svg class="ico" viewBox="0 0 16 16">
+                          <path d="M8 2.25 13 5v6l-5 2.75L3 11V5l5-2.75Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                          <circle cx="8" cy="8" r="1.5" fill="none" stroke="currentColor" />
+                        </svg>
+                      </span>
+                      <span class="setting-title">Model</span>
+                    </label>
+                    <span id="visionBadge" class="badge" hidden>Vision</span>
+                  </div>
+                  <div class="select-wrap">
+                    <select id="model" disabled><option value="">No model available</option></select>
+                    <svg class="select-chevron" viewBox="0 0 16 16" aria-hidden="true">
+                      <path d="M4.5 6.25 8 9.75l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </div>
+                  <div id="effortRow" class="effort-row" hidden>
+                    <span class="effort-label">Reasoning effort</span>
+                    <div id="effortPills" class="effort-pills" role="group" aria-label="Reasoning effort"></div>
+                  </div>
+                </div>
               </div>
             </div>
-          </div>
-          <div class="row pair-actions">
-            <button id="save" class="primary" type="submit">Save and connect</button>
-            <p id="pairMsg" class="hint" role="status"></p>
-          </div>
-        </form>
 
-        <section id="settingsBody" class="settings" hidden aria-label="Chat setup options">
-          <div class="control-card">
-            <div class="row control-head">
-              <label for="target">
-                <svg class="ico muted-ico" viewBox="0 0 16 16" aria-hidden="true">
-                  <rect x="2" y="3" width="12" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.4" />
-                  <path d="M2 6.25h12" fill="none" stroke="currentColor" stroke-width="1.4" />
-                </svg>
-                <span>Target tab</span>
-              </label>
-              <div class="control-actions">
-                <button id="pinActive" class="chip-btn" type="button" title="Use the active web tab in this Chrome window" aria-describedby="targetGroupHint">Use active tab</button>
-                <button id="activate" class="chip-btn warn-btn" type="button" hidden>Activate target</button>
+            <div class="settings-section">
+              <div class="settings-section-label">Preferences</div>
+              <div class="settings-group">
+                <div class="settings-row">
+                  <div class="setting-row-copy">
+                    <span class="setting-ico" aria-hidden="true">
+                      <svg class="ico" viewBox="0 0 16 16">
+                        <circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.4" />
+                        <path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.58 3.58l1.06 1.06M11.36 11.36l1.06 1.06M12.42 3.58l-1.06 1.06M4.64 11.36l-1.06 1.06" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                      </svg>
+                    </span>
+                    <div class="setting-text">
+                      <span class="setting-title">Theme</span>
+                      <span class="setting-desc">Panel color mode</span>
+                    </div>
+                  </div>
+                  <div id="themePills" class="effort-pills theme-pills" role="group" aria-label="Theme">
+                    <button type="button" class="effort-pill theme-pill active" data-theme-choice="" aria-pressed="true">Auto</button>
+                    <button type="button" class="effort-pill theme-pill" data-theme-choice="light" aria-pressed="false">Light</button>
+                    <button type="button" class="effort-pill theme-pill" data-theme-choice="dark" aria-pressed="false">Dark</button>
+                  </div>
+                </div>
+
+                <label class="settings-row settings-toggle-row" for="showThinking">
+                  <div class="setting-row-copy">
+                    <span class="setting-ico" aria-hidden="true">
+                      <svg class="ico" viewBox="0 0 16 16">
+                        <path d="M8 2.5c2.6 0 4.5 1.8 4.5 4.2 0 1.4-.7 2.5-1.8 3.2v1.6c0 .8-.6 1.5-1.4 1.5H6.7c-.8 0-1.4-.7-1.4-1.5v-1.6C4.2 9.2 3.5 8.1 3.5 6.7 3.5 4.3 5.4 2.5 8 2.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                        <path d="M6.4 13.6h3.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                      </svg>
+                    </span>
+                    <div class="setting-text">
+                      <span class="setting-title">Show thinking</span>
+                      <span id="thinkingHint" class="setting-desc">Show reasoning above replies</span>
+                    </div>
+                  </div>
+                  <span class="vision">
+                    <input id="showThinking" type="checkbox" aria-describedby="thinkingHint" />
+                    <span class="switch" aria-hidden="true"></span>
+                  </span>
+                </label>
               </div>
             </div>
-            <select id="target" aria-describedby="targetStatus targetGroupHint" disabled><option value="">Choose a tab</option></select>
-            <p id="targetStatus" class="hint" role="status">Choose which tab DSH can control.</p>
-            <p id="targetGroupHint" class="hint">Chrome adds a blue DSH group without changing existing groups, pins, or split views. Only the selected tab is controlled.</p>
-          </div>
 
-          <div class="control-card">
-            <div class="row control-head">
-              <label for="session">
-                <svg class="ico muted-ico" viewBox="0 0 16 16" aria-hidden="true">
-                  <path d="M3 4.25A1.75 1.75 0 0 1 4.75 2.5h6.5A1.75 1.75 0 0 1 13 4.25v5A1.75 1.75 0 0 1 11.25 11H6.5L3.5 13.5V11A1.5 1.5 0 0 1 3 9.75v-5.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-                </svg>
-                <span>DSH conversation</span>
-              </label>
-              <button id="newSession" class="chip-btn" type="button" disabled>
-                <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
-                  <path d="M8 3.5v9M3.5 8h9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-                </svg>
-                <span>New DSH conversation</span>
-              </button>
-            </div>
-            <select id="session" disabled><option value="">No live conversation</option></select>
-          </div>
+            <div class="settings-section">
+              <div class="settings-section-label">Connection</div>
+              <div class="settings-group">
+                <div class="settings-row">
+                  <div class="setting-row-copy">
+                    <span class="setting-ico" aria-hidden="true">
+                      <svg class="ico" viewBox="0 0 16 16">
+                        <path d="M6.2 9.8 4 12m0 0-1.5 1.5M4 12l1.2 1.2M10.2 9.2a3.4 3.4 0 1 0-3.4-3.4 3.4 3.4 0 0 0 3.4 3.4Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </span>
+                    <div class="setting-text">
+                      <span class="setting-title-inline">
+                        <span class="setting-title">DSH Bridge</span>
+                        <span id="pairStatusBadge" class="badge text-only">Not paired</span>
+                      </span>
+                      <span id="pairOriginPreview" class="setting-desc">Local bridge not configured</span>
+                    </div>
+                  </div>
+                  <button id="togglePair" class="chip-btn" type="button" title="Pairing settings" aria-expanded="false" aria-controls="pairForm">Configure</button>
+                </div>
 
-          <div class="control-card">
-            <div class="row control-head">
-              <label for="model">
-                <svg class="ico muted-ico" viewBox="0 0 16 16" aria-hidden="true">
-                  <path d="M8 2.25 13 5v6l-5 2.75L3 11V5l5-2.75Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-                  <circle cx="8" cy="8" r="1.5" fill="none" stroke="currentColor" />
-                </svg>
-                <span>Model</span>
-              </label>
-              <span id="visionBadge" class="badge" hidden>Vision</span>
-            </div>
-            <select id="model" disabled><option value="">No model available</option></select>
-            <div id="effortRow" class="effort-row" hidden>
-              <span class="effort-label">Effort</span>
-              <div id="effortPills" class="effort-pills" role="group" aria-label="Reasoning effort"></div>
-            </div>
-          </div>
-
-          <div class="control-card">
-            <div class="row control-head">
-              <label for="showThinking">
-                <svg class="ico muted-ico" viewBox="0 0 16 16" aria-hidden="true">
-                  <path d="M8 2.5c2.6 0 4.5 1.8 4.5 4.2 0 1.4-.7 2.5-1.8 3.2v1.6c0 .8-.6 1.5-1.4 1.5H6.7c-.8 0-1.4-.7-1.4-1.5v-1.6C4.2 9.2 3.5 8.1 3.5 6.7 3.5 4.3 5.4 2.5 8 2.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-                  <path d="M6.4 13.6h3.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-                </svg>
-                <span>Thinking</span>
-              </label>
-            </div>
-            <label class="vision" for="showThinking">
-              <input id="showThinking" type="checkbox" aria-describedby="thinkingHint" />
-              <span class="switch" aria-hidden="true"></span>
-              <span class="vision-label">Show the model’s thinking</span>
-            </label>
-            <p id="thinkingHint" class="hint">Off by default. Adds a collapsed Thinking block above each reply, from the reasoning DSH already recorded. It is never sent back to the model.</p>
-          </div>
-
-          <!-- Direction stays automatic for the composer and transcript. -->
-          <details class="control-card direction-settings" hidden>
-            <summary>Chat box direction</summary>
-            <div class="direction-fields">
-              <label for="chatDirection">Reading direction</label>
-              <select id="chatDirection" aria-describedby="directionHint">
-                <option value="auto" selected>Auto</option>
-                <option value="rtl">RTL</option>
-                <option value="ltr">LTR</option>
-              </select>
-              <div class="direction-options" role="group" aria-label="Direction options" aria-describedby="directionHint">
-                <label><input id="smartBidi" type="checkbox" checked disabled /> Smart bidi</label>
-                <label><input id="alsoMessageText" type="checkbox" checked disabled /> Also message text</label>
+                <form id="pairForm" class="pair-inline" hidden aria-labelledby="pairTitle" novalidate>
+                  <div class="pair-head">
+                    <div>
+                      <h3 id="pairTitle" class="pair-subtitle">Connect to DSH</h3>
+                      <p class="hint">Paste bridge JSON or details from <code>%USERPROFILE%\.dsh\browser-bridge.json</code>.</p>
+                    </div>
+                    <button id="copyPairPath" class="chip-btn" type="button" title="Copy the default pairing file path">Copy path</button>
+                  </div>
+                  <div class="field-grid">
+                    <div class="field">
+                      <label for="origin">Bridge URL</label>
+                      <input id="origin" type="url" placeholder="http://127.0.0.1:45917" spellcheck="false" autocomplete="off" />
+                    </div>
+                    <div class="field">
+                      <label for="token">Token</label>
+                      <div class="input-with-btn">
+                        <input id="token" type="password" placeholder="Paste hex token or bridge JSON" spellcheck="false" autocomplete="off" />
+                        <button id="toggleTokenVis" class="icon-btn inline-eye" type="button" title="Show or hide token" aria-label="Show token" aria-pressed="false" aria-controls="token">
+                          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
+                            <path d="M1.5 8s2.4-4 6.5-4 6.5 4 6.5 4-2.4 4-6.5 4-6.5-4-6.5-4Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                            <circle cx="8" cy="8" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4" />
+                          </svg>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="row pair-actions">
+                    <button id="save" class="primary pair-save-btn" type="submit">Save and connect</button>
+                    <p id="pairMsg" class="hint" role="status"></p>
+                  </div>
+                </form>
               </div>
-              <p id="directionHint" class="hint">Auto detects direction in both the chat box and messages. Both options stay on.</p>
-              <p id="directionStatus" class="hint" role="status"></p>
             </div>
-          </details>
+
+            <!-- Direction stays automatic for the composer and transcript. -->
+            <details class="control-card direction-settings" hidden>
+              <summary>Chat box direction</summary>
+              <div class="direction-fields">
+                <label for="chatDirection">Reading direction</label>
+                <select id="chatDirection" aria-describedby="directionHint">
+                  <option value="auto" selected>Auto</option>
+                  <option value="rtl">RTL</option>
+                  <option value="ltr">LTR</option>
+                </select>
+                <div class="direction-options" role="group" aria-label="Direction options" aria-describedby="directionHint">
+                  <label><input id="smartBidi" type="checkbox" checked disabled /> Smart bidi</label>
+                  <label><input id="alsoMessageText" type="checkbox" checked disabled /> Also message text</label>
+                </div>
+                <p id="directionHint" class="hint">Auto detects direction in both the chat box and messages. Both options stay on.</p>
+                <p id="directionStatus" class="hint" role="status"></p>
+              </div>
+            </details>
+          </div>
         </section>
       </div>
 
