@@ -989,19 +989,14 @@ button.chip-btn[aria-expanded="true"] {
 }
 
 .cursor-swatch {
-  width: 10px;
-  height: 11px;
+  width: 13px;
+  height: 13px;
   flex: 0 0 auto;
-  clip-path: polygon(4% 0, 100% 44%, 52% 100%);
-  background: linear-gradient(135deg, #f97316 48%, #0b0c10 48%);
+  background: url("cursors/plane-orange.png") center / contain no-repeat;
 }
 
 .cursor-swatch[data-swatch="blue"] {
-  background: linear-gradient(135deg, #1e3fd6 48%, #eef3ff 48%);
-}
-
-@media (forced-colors: active) {
-  .cursor-swatch { background: Highlight; forced-color-adjust: none; }
+  background-image: url("cursors/plane-blue.png");
 }
 
 .effort-pill {

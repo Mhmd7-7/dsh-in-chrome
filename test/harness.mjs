@@ -352,7 +352,7 @@ try {
     const initial = await state();
     assert.equal(initial.origin, pairing.origin);
     assert.equal(initial.connected, false);
-    assert.equal(initial.version, "0.7.1");
+    assert.equal(initial.version, "0.7.2");
     assert.ok(!JSON.stringify(initial).includes(pairing.token));
     const help = await callTool("browser_pairing");
     assert.ok(help.includes(pairing.origin) && help.includes(join(dshHome, "browser-bridge.json")));

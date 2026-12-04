@@ -51,7 +51,7 @@ Then choose **Target tab**. Chrome marks it with a blue **DSH** group. Switching
 
 Replies stream into the panel as DSH writes them, and the final `assistant/message` replaces the live row. **Chat setup → Thinking → Show the model's thinking** adds a collapsed reasoning block above each reply; it stays out of the transcript the model sees.
 
-The AI pointer is a paper plane drawn on the pinned tab. **Chat setup → Preferences → Mouse cursor** picks its look: **Orange** (amber plane, black beak) or **Blue** (royal-blue plane, pale beak). The choice is stored in the extension, repaints an already-pinned pointer immediately, and is inherited by every later move, click, type and scroll.
+The AI pointer is the paper-plane artwork that ships in `extension/cursors/`. **Chat setup → Preferences → Mouse cursor** picks its look: **Orange** (amber plane, black beak) or **Blue** (royal-blue plane, pale beak). The sprite's nose is the click hotspot, the worker hands the page a data URL so the overlay needs no web-accessible resource or network fetch, and a page whose `img-src` blocks data URLs falls back to a vector plane. The saved choice repaints an already-pinned pointer immediately and is inherited by every later move, click, type and scroll.
 
 ## How it works
 

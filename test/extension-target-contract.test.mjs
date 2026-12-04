@@ -140,8 +140,17 @@ function mockWorker() {
   const code = `${activity}\n${worker}\n;globalThis.commands = { executeCommand, setTarget, pageClick, pageSnapshot, pageRead, pageEval, pageType, pageScroll, cdpEvalInTab, syncTaskAlarms, resolveTaskTab };`;
   const globals = {
     chrome, crypto: webcrypto, atob, URL, AbortController,
+    btoa: (value) => Buffer.from(value, 'binary').toString('base64'),
     setTimeout: (callback, ms) => setTimeout(callback, ms === 600 ? 0 : ms), clearTimeout,
-    fetch: async () => assert.fail('An unpaired worker must not probe or contact any bridge'),
+    async fetch(url) {
+      const target = String(url);
+      // Extension assets ship with the package; the worker reads them without the network.
+      if (target.startsWith('chrome-extension://extension-id/')) {
+        const bytes = await readFile(new URL(`../extension/${target.split('/').slice(3).join('/')}`, import.meta.url));
+        return { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) };
+      }
+      assert.fail('An unpaired worker must not probe or contact any bridge');
+    },
   };
   vm.runInNewContext(code, globals, { filename: 'background.js' });
   function activate(id) {
@@ -337,12 +346,19 @@ test('two AI-mouse cursor themes repaint the pinned plane and persist from the p
   await setTarget(11);
   const pinned = () => called.scripts.filter(({ args }) => args?.[0]?.pinnedCursor === 'show').at(-1);
   assert.equal(pinned().args[0].cursorTheme, 'orange', 'the amber plane is the default look');
+  // The shipped sprite travels to the page as a data URL, so no web-accessible resource is needed.
+  assert.match(pinned().args[0].cursorImage, /^data:image\/png;base64,/);
+  assert.equal(Buffer.from(pinned().args[0].cursorImage.split(',')[1], 'base64').subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  const orangeArt = Buffer.from(pinned().args[0].cursorImage.split(',')[1], 'base64');
   called.scripts.length = 0;
 
   const switched = await runtime({ type: 'cursor-theme', theme: 'blue' });
   assert.equal(switched.cursorTheme, 'blue');
   assert.equal(localStore.cursorTheme, 'blue');
   assert.equal(pinned().args[0].cursorTheme, 'blue', 'an already-pinned cursor repaints without a new action');
+  const blueArt = Buffer.from(pinned().args[0].cursorImage.split(',')[1], 'base64');
+  assert.equal(blueArt.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.notDeepEqual(blueArt, orangeArt, 'the blue sprite replaces the amber one');
 
   // Unknown values fall back instead of leaving the cursor unstyled.
   const fallback = await runtime({ type: 'cursor-theme', theme: 'chartreuse' });
@@ -1877,6 +1893,7 @@ test('pinned cursor hides after 5s idle and reappears when used', () => {
       pinnedHidden: state?.pinnedHidden === true,
       cursor: cursor ? { state: cursor.anchor.dataset.state, label: cursor.label.textContent,
         theme: cursor.anchor.dataset.theme ?? null, effectsTheme: cursor.effects.dataset.theme ?? null,
+        artSrc: cursor.art?.src ?? null, artHidden: cursor.art?.hidden ?? null, glyphHidden: cursor.glyph?.hidden ?? null,
         connected: cursor.host.isConnected, pinned: cursor.pinned === true } : null,
     });
   })()`, ctx));
@@ -1906,6 +1923,28 @@ test('pinned cursor hides after 5s idle and reappears when used', () => {
   assert.equal(inspect().cursor.effectsTheme, 'blue');
   ctx.pageActivity({ cursor: { x: 400, y: 300, kind: 'move' }, cursorDurationMs: 0, pinnedCursor: 'update', cursorTheme: 'orange' });
   assert.equal(inspect().cursor.theme, 'orange');
+  ctx.pageActivity({ clearCursor: true });
+  assert.equal(inspect().cursor, null);
+
+  // 2c) The supplied sprite is drawn when the worker ships it; the vector plane
+  // stays as the fallback for pages that ignore data: images.
+  const ORANGE_ART = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAE=';
+  const BLUE_ART = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAI=';
+  const point = { x: 120, y: 120, kind: 'move' };
+  ctx.pageActivity({ cursor: point, cursorDurationMs: 0, pinnedCursor: 'update', cursorTheme: 'orange', cursorImage: ORANGE_ART });
+  assert.equal(inspect().cursor.artSrc, ORANGE_ART);
+  assert.equal(inspect().cursor.artHidden, false, 'the raster plane is shown');
+  assert.equal(inspect().cursor.glyphHidden, true, 'the vector fallback is hidden behind it');
+  ctx.pageActivity({ cursor: point, cursorDurationMs: 0, pinnedCursor: 'update', cursorTheme: 'blue', cursorImage: BLUE_ART });
+  assert.equal(inspect().cursor.artSrc, BLUE_ART, 'theme switch swaps the sprite');
+  // A pinned "show" repaint without a new action keeps the sprite in place.
+  assert.deepEqual(shown(ctx.pageActivity({ pinnedCursor: 'show', cursorTheme: 'blue', cursorDurationMs: 0 })), { cursorShown: true });
+  assert.equal(inspect().cursor.artSrc, BLUE_ART);
+  ctx.pageActivity({ cursor: point, cursorDurationMs: 0, pinnedCursor: 'update', cursorImage: '' });
+  assert.equal(inspect().cursor.artHidden, true, 'no art falls back to the vector plane');
+  assert.equal(inspect().cursor.glyphHidden, false);
+  ctx.pageActivity({ cursor: point, cursorDurationMs: 0, pinnedCursor: 'update', cursorImage: 'javascript:alert(1)' });
+  assert.equal(inspect().cursor.artHidden, true, 'non-image values are ignored');
   ctx.pageActivity({ clearCursor: true });
   assert.equal(inspect().cursor, null);
 

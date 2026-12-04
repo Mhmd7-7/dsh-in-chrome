@@ -1,18 +1,37 @@
 // Chrome serializes this function, so keep all page-side dependencies inside it.
 // Inject in ISOLATED world. The shared DOM holds no action ID or extension credentials.
-export function pageActivity({ actionId, status, point: markerPoint, clear, cursor, cursorDurationMs, cursorIdleMs, clearCursor, pinnedCursor, cursorTheme } = {}) {
+export function pageActivity({ actionId, status, point: markerPoint, clear, cursor, cursorDurationMs, cursorIdleMs, clearCursor, pinnedCursor, cursorTheme, cursorImage } = {}) {
   const theme = cursorTheme === "orange" || cursorTheme === "blue" ? cursorTheme : "orange";
+  const art = typeof cursorImage === "string" && /^data:image\/(png|webp);base64,/.test(cursorImage) ? cursorImage : "";
   const applyTheme = (entry, value) => {
     if (!entry) return;
     entry.theme = value;
     if (entry.anchor) entry.anchor.dataset.theme = value;
     if (entry.effects) entry.effects.dataset.theme = value;
   };
+  // The supplied paper-plane art is a raster sprite; the vector glyph stays as a
+  // fallback for pages whose img-src policy blocks data: URLs.
+  const applyArt = (entry, image) => {
+    if (!entry?.art || !entry.glyph) return;
+    const wanted = image || "";
+    if (entry.artFailed && entry.artFailedFor === wanted) return;
+    entry.artFailed = false;
+    entry.artFailedFor = "";
+    if (wanted) {
+      if (entry.art.src !== wanted) entry.art.src = wanted;
+      entry.art.hidden = false;
+      entry.glyph.hidden = true;
+    } else {
+      entry.art.hidden = true;
+      entry.glyph.hidden = false;
+    }
+  };
   if (pinnedCursor === "show") {
     const existing = globalThis[Symbol.for("dsh.browser-control.page-activity")];
     if (existing?.cursor?.pinned && existing.cursor.host.isConnected) {
       // A theme change must reach an already-mounted pinned cursor.
       if (existing.cursor.theme !== theme) applyTheme(existing.cursor, theme);
+      applyArt(existing.cursor, art);
       return { cursorShown: true };
     }
     if (existing?.pinnedHidden) return { cursorShown: false };
@@ -327,11 +346,24 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
         transform-origin: 2px 2px;
         transform: scale(var(--flip-x, 1), var(--flip-y, 1));
       }
+      .art {
+        position: absolute;
+        inset: -1px auto auto -1px;
+        width: 34px;
+        height: 28px;
+        object-fit: contain;
+        display: block;
+        /* The white ring keeps the plane readable on dark pages. */
+        filter: drop-shadow(0 0 1.5px #ffffffd9) drop-shadow(0 2px 3px #071625a6);
+        user-select: none;
+        -webkit-user-drag: none;
+      }
+      .art[hidden] { display: none; }
       .shell { fill: var(--body); stroke: var(--halo); stroke-width: 2; stroke-linejoin: round; }
       .signal { fill: var(--face); }
       .badge, .direction {
         position: absolute;
-        inset: 19px auto auto 23px;
+        inset: 27px auto auto 16px;
         border: 1px solid var(--halo);
         border-radius: 7px;
         background: var(--badge);
@@ -344,7 +376,7 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
       .brand { color: var(--body); font-size: 9px; font-weight: 800; letter-spacing: .04em; }
       .direction { inset: 0 7px auto auto; padding: 1px 4px; color: var(--accent); }
       .near-right { --flip-x: -1; }
-      .near-right .badge { inset-inline: auto 23px; }
+      .near-right .badge { inset-inline: auto 16px; }
       .near-right .direction { inset-inline: 7px auto; }
       .near-bottom { --flip-y: -1; }
       .near-bottom .badge { top: auto; bottom: 14px; }
@@ -391,6 +423,12 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
     const signal = document.createElementNS(ns, "path");
     signal.setAttribute("class", "signal");
     signal.setAttribute("d", "M6 8 19 13.8l-8 2.8-5 4.9Z");
+    const sprite = document.createElement("img");
+    sprite.className = "art";
+    sprite.setAttribute("alt", "");
+    sprite.setAttribute("aria-hidden", "true");
+    sprite.setAttribute("draggable", "false");
+    sprite.hidden = true;
     const badge = document.createElement("span");
     badge.className = "badge";
     const brand = document.createElement("span");
@@ -399,11 +437,19 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
     const label = document.createElement("bdi");
     badge.append(brand, label);
     arrow.append(shell, signal);
-    anchor.append(arrow, badge);
+    anchor.append(sprite, arrow, badge);
     root.append(effects, anchor);
     document.documentElement.append(host);
 
-    const current = { host, anchor, badge, label, effects, feedback: new Set(), point: null, travel: null, timer: null };
+    const current = { host, anchor, badge, label, effects, art: sprite, glyph: arrow,
+      artFailed: false, artFailedFor: "", feedback: new Set(), point: null, travel: null, timer: null };
+    sprite.addEventListener?.("error", () => {
+      // A page CSP that blocks data: images falls back to the vector plane.
+      current.artFailed = true;
+      current.artFailedFor = sprite.src || "";
+      sprite.hidden = true;
+      arrow.hidden = false;
+    });
     state.cursor = entry = current;
     watchPage();
     const hide = () => remove("cursor", current);
@@ -442,6 +488,7 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
   state.pinnedHidden = false;
   applyTheme(entry, theme);
   entry.anchor.dataset.state = mode;
+  applyArt(entry, art);
   entry.badge.hidden = cursor.label === false;
   const words = /^ar\b/i.test(navigator.language)
     ? { active: "مؤشر الذكاء", idle: "خامل", waiting: "ينتظر", error: "خطأ", click: "ينقر", move: "يتحرك", scroll: "يمرّر", type: "يكتب", drag: "يسحب" }

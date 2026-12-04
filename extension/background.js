@@ -32,6 +32,10 @@ let lastCommandStatus = false;
 let activeTasksCache = [];
 let cursorTheme = "orange";
 const CURSOR_THEMES = new Set(["orange", "blue"]);
+// Raster art shipped with the extension. It travels to page overlays as a data
+// URL so no web-accessible resource or network request is needed at runtime.
+const CURSOR_ART = Object.freeze({ orange: "cursors/plane-orange.png", blue: "cursors/plane-blue.png" });
+const cursorArtCache = new Map();
 const activationEpochs = new Map();
 const frameEpochs = new Map();
 const navigationEpochs = new Map();
@@ -355,6 +359,32 @@ async function readCursorTheme() {
   return cursorTheme;
 }
 
+function toDataUrl(bytes, mime = "image/png") {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return `data:${mime};base64,${btoa(binary)}`;
+}
+
+// Read and cache the plane sprite for one theme. Unreadable art is not fatal:
+// the page overlay keeps its vector plane fallback.
+async function readCursorArt(theme) {
+  const file = CURSOR_ART[normalizeCursorTheme(theme)];
+  if (cursorArtCache.has(file)) return cursorArtCache.get(file);
+  let url = "";
+  try {
+    const response = await fetch(chrome.runtime.getURL(file));
+    if (!response?.ok) throw new Error(`HTTP ${response?.status ?? "error"}`);
+    url = toDataUrl(new Uint8Array(await response.arrayBuffer()));
+  } catch {
+    return "";
+  }
+  cursorArtCache.set(file, url);
+  return url;
+}
+
 function updatePinnedCursor(tabId, documentId, previousId) {
   cursorUpdates = cursorUpdates.then(async () => {
     const binding = await readTarget();
@@ -365,7 +395,8 @@ function updatePinnedCursor(tabId, documentId, previousId) {
     const tab = await chrome.tabs.get(binding.id);
     if (!isWebTab(tab)) return;
     if ((await readTarget())?.revision !== binding.revision) return;
-    await inject(binding.id, pageActivity, { pinnedCursor: "show", cursorDurationMs: 0, cursorTheme: await readCursorTheme() }, { documentId });
+    const theme = await readCursorTheme();
+    await inject(binding.id, pageActivity, { pinnedCursor: "show", cursorDurationMs: 0, cursorTheme: theme, cursorImage: await readCursorArt(theme) }, { documentId });
   }).catch(() => {}); // Chrome may block injection on some documents.
   return cursorUpdates;
 }
@@ -1739,7 +1770,8 @@ async function dispatchCoordinates(tabId, action, coordinate, delivery, moveOnly
     const cursorUpdate = cursorUpdates = cursorUpdates.then(async () => {
       const binding = await readTarget();
       if (action.controller.signal.aborted || binding?.id !== tabId) return;
-      await inject(tabId, pageActivity, { cursor: { ...coordinate.point, kind: moveOnly ? 'move' : 'click' }, cursorDurationMs: 1500, pinnedCursor: 'update', cursorTheme: await readCursorTheme() }, coordinate.before);
+      const theme = await readCursorTheme();
+      await inject(tabId, pageActivity, { cursor: { ...coordinate.point, kind: moveOnly ? 'move' : 'click' }, cursorDurationMs: 1500, pinnedCursor: 'update', cursorTheme: theme, cursorImage: await readCursorArt(theme) }, coordinate.before);
     }).catch(() => {});
     if (keep) {
       keep.cursorDocument = coordinate.before;
@@ -1770,7 +1802,8 @@ function showCursorFeedback(tabId, action, cursor, frame) {
   cursorUpdates = cursorUpdates.then(async () => {
     const binding = await readTarget();
     if (action?.controller?.signal?.aborted || binding?.id !== tabId) return;
-    await inject(tabId, pageActivity, { cursor, cursorDurationMs: 1500, pinnedCursor: "update", cursorTheme: await readCursorTheme() }, frame);
+    const theme = await readCursorTheme();
+    await inject(tabId, pageActivity, { cursor, cursorDurationMs: 1500, pinnedCursor: "update", cursorTheme: theme, cursorImage: await readCursorArt(theme) }, frame);
   }).catch(() => {});
 }
 
