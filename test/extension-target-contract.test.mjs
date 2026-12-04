@@ -1733,3 +1733,137 @@ test('panel guards task-card actions, empty interval submit, token aria-label, M
   const codeText = rendered.children[2].children[0].children.map((n) => n.textContent).join('');
   assert.equal(codeText, 'const x = 1;');
 });
+
+test('pinned cursor hides after 5s idle and reappears when used', () => {
+  let now = 0;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const advance = (ms) => {
+    const target = now + ms;
+    while (true) {
+      let earliest = null;
+      for (const timer of timers.values()) {
+        if (timer.at <= target && (!earliest || timer.at < earliest.at)) earliest = timer;
+      }
+      if (!earliest) break;
+      timers.delete(earliest.id);
+      now = earliest.at;
+      earliest.fn();
+    }
+    now = target;
+  };
+  const makeEl = (tag) => {
+    const el = {
+      tag,
+      children: [],
+      attributes: {},
+      dataset: {},
+      style: { setProperty(k, v) { this[k] = v; } },
+      isConnected: false,
+      hidden: false,
+      textContent: '',
+      className: '',
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      append(...nodes) {
+        for (const n of nodes) {
+          this.children.push(n);
+          if (n && typeof n === 'object') n.isConnected = this.isConnected;
+        }
+      },
+      remove() {
+        this.isConnected = false;
+      },
+      attachShadow() {
+        return { adoptedStyleSheets: [], append(...nodes) { el.children.push(...nodes); } };
+      },
+      animate() {
+        return {
+          effect: { getComputedTiming: () => ({ progress: 1 }) },
+          cancel() {},
+          finished: Promise.resolve(),
+        };
+      },
+    };
+    return el;
+  };
+  const rootEl = makeEl('html');
+  rootEl.isConnected = true;
+  const ctx = {
+    innerWidth: 1000,
+    innerHeight: 700,
+    navigator: { language: 'en-US' },
+    CSSStyleSheet: class { replaceSync() {} },
+    matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }),
+    document: {
+      visibilityState: 'visible',
+      documentElement: rootEl,
+      createElement: makeEl,
+      createElementNS: (_ns, tag) => makeEl(tag),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout(fn, ms) {
+      const id = nextTimerId++;
+      timers.set(id, { id, fn, at: now + ms });
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
+  };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(activity, ctx);
+
+  // Results come from the VM realm, so normalize them before prototype-sensitive deep equality.
+  const shown = (result) => JSON.parse(JSON.stringify(result));
+  // Symbol-keyed globals do not forward to the sandbox object, so read page state inside the context.
+  const inspect = () => JSON.parse(vm.runInContext(`(() => {
+    const state = globalThis[Symbol.for("dsh.browser-control.page-activity")];
+    const cursor = state?.cursor;
+    return JSON.stringify({
+      pinnedHidden: state?.pinnedHidden === true,
+      cursor: cursor ? { state: cursor.anchor.dataset.state, label: cursor.label.textContent,
+        connected: cursor.host.isConnected, pinned: cursor.pinned === true } : null,
+    });
+  })()`, ctx));
+  const cursorState = () => {
+    const { cursor } = inspect();
+    assert.ok(cursor?.connected, 'cursor should be visible');
+    return [cursor.state, cursor.label];
+  };
+  // 1) Initial pinned show starts idle and hides after 5000ms.
+  assert.deepEqual(shown(ctx.pageActivity({ pinnedCursor: 'show', cursorDurationMs: 0 })), { cursorShown: true, arrived: true });
+  assert.deepEqual(cursorState(), ['idle', 'Idle']);
+  advance(4999);
+  assert.ok(inspect().cursor?.connected, 'still visible before 5s idle');
+  advance(1);
+  assert.equal(inspect().cursor, null, 'hidden after 5s idle');
+
+  // 2) Passive pinnedCursor: "show" does not pop the hidden cursor back up.
+  assert.deepEqual(shown(ctx.pageActivity({ pinnedCursor: 'show', cursorDurationMs: 0 })), { cursorShown: false });
+  assert.equal(inspect().cursor, null);
+
+  // 3) Using the cursor makes it reappear in active state, then idle after 1.5s, then hidden after 5s idle.
+  assert.deepEqual(shown(ctx.pageActivity({ cursor: { x: 200, y: 150, kind: 'click' }, cursorDurationMs: 1500, pinnedCursor: 'update' })), { cursorShown: true, arrived: true });
+  assert.deepEqual(cursorState(), ['active', 'Clicking']);
+  advance(1500);
+  assert.deepEqual(cursorState(), ['idle', 'Idle']);
+  advance(3000);
+  assert.ok(inspect().cursor?.connected, 'still visible at 3s idle');
+
+  // 4) Using it again during idle cancels the hide timer and returns to active.
+  ctx.pageActivity({ cursor: { x: 300, y: 200, kind: 'move' }, cursorDurationMs: 1500, pinnedCursor: 'update' });
+  assert.deepEqual(cursorState(), ['active', 'Moving']);
+  advance(1500);
+  assert.deepEqual(cursorState(), ['idle', 'Idle']);
+  advance(4999);
+  assert.ok(inspect().cursor?.connected, 'full 5s idle countdown after latest use');
+  advance(1);
+  assert.equal(inspect().cursor, null, 'hidden after 5s idle');
+
+  // 5) Explicit clearCursor resets hidden latch so re-pinning can show it again.
+  ctx.pageActivity({ clearCursor: true });
+  assert.deepEqual(shown(ctx.pageActivity({ pinnedCursor: 'show', cursorDurationMs: 0 })), { cursorShown: true, arrived: true });
+  assert.deepEqual(cursorState(), ['idle', 'Idle']);
+});

@@ -1,9 +1,10 @@
 // Chrome serializes this function, so keep all page-side dependencies inside it.
 // Inject in ISOLATED world. The shared DOM holds no action ID or extension credentials.
-export function pageActivity({ actionId, status, point: markerPoint, clear, cursor, cursorDurationMs, clearCursor, pinnedCursor } = {}) {
+export function pageActivity({ actionId, status, point: markerPoint, clear, cursor, cursorDurationMs, cursorIdleMs, clearCursor, pinnedCursor } = {}) {
   if (pinnedCursor === "show") {
-    const previous = globalThis[Symbol.for("dsh.browser-control.page-activity")]?.cursor;
-    if (previous?.pinned && previous.host.isConnected) return { cursorShown: true };
+    const existing = globalThis[Symbol.for("dsh.browser-control.page-activity")];
+    if (existing?.cursor?.pinned && existing.cursor.host.isConnected) return { cursorShown: true };
+    if (existing?.pinnedHidden) return { cursorShown: false };
     cursor = { x: Math.max(0, innerWidth - 155), y: Math.max(0, innerHeight - 60), state: "idle" };
   }
   const hasAction = typeof actionId === "string" && Boolean(actionId);
@@ -14,10 +15,11 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
   }
 
   const key = Symbol.for("dsh.browser-control.page-activity");
-  const state = globalThis[key] ??= { activity: null, marker: null, cursor: null, pagehide: null };
+  const state = globalThis[key] ??= { activity: null, marker: null, cursor: null, pagehide: null, pinnedHidden: false };
   const activityLifetime = 60_000;
   const markerLifetime = 650;
   const cursorLifetime = 1_500;
+  const cursorIdleLifetime = 5_000;
   const cursorTravelMs = 120;
 
   function layer(kind, css) {
@@ -55,6 +57,7 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
     if (state.pagehide) return;
     // A document restored from the back-forward cache must not revive stale overlays.
     state.pagehide = () => {
+      state.pinnedHidden = false;
       remove("activity", state.activity);
       remove("marker", state.marker);
       remove("cursor", state.cursor);
@@ -268,6 +271,7 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
 
   if (!changesCursor) return;
   if (clearCursor === true || (document.visibilityState === "hidden" && !pinnedCursor)) {
+    state.pinnedHidden = false;
     remove("cursor", state.cursor);
     return { cursorShown: false };
   }
@@ -424,6 +428,7 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
   const viewBottom = (viewport?.offsetTop ?? 0) + (viewport?.height ?? innerHeight);
   entry.anchor.className = `cursor${viewRight - point.x < 130 ? " near-right" : ""}${viewBottom - point.y < 45 ? " near-bottom" : ""}`;
   if (pinnedCursor) entry.pinned = true;
+  state.pinnedHidden = false;
   entry.anchor.dataset.state = mode;
   entry.badge.hidden = cursor.label === false;
   const words = /^ar\b/i.test(navigator.language)
@@ -433,11 +438,28 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
   if (entry.label.textContent !== label) entry.label.textContent = label;
   clearTimeout(entry.timer);
   const duration = Number.isFinite(cursorDurationMs) ? cursorDurationMs : cursorLifetime;
-  entry.timer = duration > 0 ? setTimeout(() => {
-    if (!entry.pinned) return remove("cursor", entry);
-    entry.anchor.dataset.state = "idle";
-    entry.label.textContent = words.idle;
-  }, Math.min(duration, 60_000)) : null;
+  const idleDuration = Number.isFinite(cursorIdleMs) ? cursorIdleMs : cursorIdleLifetime;
+  const hideWhenIdle = () => {
+    if (state.cursor !== entry) return;
+    if (entry.pinned) state.pinnedHidden = true;
+    remove("cursor", entry);
+  };
+  const scheduleIdleHide = () => {
+    entry.timer = idleDuration > 0 ? setTimeout(hideWhenIdle, Math.min(idleDuration, 60_000)) : null;
+  };
+  if (duration > 0) {
+    entry.timer = setTimeout(() => {
+      if (state.cursor !== entry || !entry.host.isConnected) return;
+      if (!entry.pinned) return remove("cursor", entry);
+      entry.anchor.dataset.state = "idle";
+      entry.label.textContent = words.idle;
+      scheduleIdleHide();
+    }, Math.min(duration, 60_000));
+  } else if (entry.pinned && mode === "idle") {
+    scheduleIdleHide();
+  } else {
+    entry.timer = null;
+  }
 
   function effect(node, container, frames, duration, delay = 0) {
     node.style.opacity = "0"; // Delayed pulses stay hidden until their own animation starts.
