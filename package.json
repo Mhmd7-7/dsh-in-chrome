@@ -1,6 +1,6 @@
 {
   "name": "@local/browser-control",
-  "version": "0.7.4",
+  "version": "0.7.5",
   "private": true,
   "type": "module",
   "description": "DSH in Chrome — use a DeepSeek Harness conversation beside a selected Chrome tab.",
