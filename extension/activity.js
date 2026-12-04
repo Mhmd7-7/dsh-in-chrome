@@ -9,10 +9,11 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
     if (entry.anchor) entry.anchor.dataset.theme = value;
     if (entry.effects) entry.effects.dataset.theme = value;
   };
-  // The supplied paper-plane art is a raster sprite; the vector glyph stays as a
-  // fallback for pages whose img-src policy blocks data: URLs.
+  // The pointer is the supplied paper-plane sprite. When a page blocks data:
+  // images, the same position is still marked by a small CSS dot so the AI
+  // mouse never becomes invisible.
   const applyArt = (entry, image) => {
-    if (!entry?.art || !entry.glyph) return;
+    if (!entry?.art) return;
     const wanted = image || "";
     if (entry.artFailed && entry.artFailedFor === wanted) return;
     entry.artFailed = false;
@@ -20,10 +21,10 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
     if (wanted) {
       if (entry.art.src !== wanted) entry.art.src = wanted;
       entry.art.hidden = false;
-      entry.glyph.hidden = true;
+      entry.fallback.hidden = true;
     } else {
       entry.art.hidden = true;
-      entry.glyph.hidden = false;
+      entry.fallback.hidden = false;
     }
   };
   if (pinnedCursor === "show") {
@@ -323,9 +324,9 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
     remove("cursor", entry);
     const { host, root } = layer("cursor", `
       *, *::before, *::after { pointer-events: none !important; user-select: none; }
-      .cursor, .effects { --body: #1e3fd6; --face: #eef3ff; --halo: #fbfdff; --accent: #4f8dff; --badge: #0b1727; }
-      .cursor[data-theme="orange"], .effects[data-theme="orange"] { --body: #f97316; --face: #0b0c0f; --accent: #ff8a3d; }
-      .cursor[data-theme="blue"], .effects[data-theme="blue"] { --body: #1e3fd6; --face: #eef3ff; --accent: #4f8dff; }
+      .cursor, .effects { --body: #1e3fd6; --halo: #fbfdff; --accent: #4f8dff; --badge: #0b1727; }
+      .cursor[data-theme="orange"], .effects[data-theme="orange"] { --body: #f97316; --accent: #ff8a3d; }
+      .cursor[data-theme="blue"], .effects[data-theme="blue"] { --body: #1e3fd6; --accent: #4f8dff; }
       .cursor {
         position: absolute;
         inset: 0 auto auto 0;
@@ -333,19 +334,6 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
         font: 650 12px/1.25 system-ui, sans-serif;
       }
       .cursor[data-state="idle"] { opacity: .8; }
-      .cursor[data-state="waiting"] { --face: #ffd75e; }
-      .cursor[data-state="error"] { --face: #ff8a9a; }
-      .glyph {
-        display: block;
-        position: absolute;
-        inset: -2px auto auto -2px;
-        width: 30px;
-        height: 32px;
-        overflow: visible;
-        filter: drop-shadow(0 2px 2px #071625b3);
-        transform-origin: 2px 2px;
-        transform: scale(var(--flip-x, 1), var(--flip-y, 1));
-      }
       .art {
         position: absolute;
         inset: -1px auto auto -1px;
@@ -359,8 +347,17 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
         -webkit-user-drag: none;
       }
       .art[hidden] { display: none; }
-      .shell { fill: var(--body); stroke: var(--halo); stroke-width: 2; stroke-linejoin: round; }
-      .signal { fill: var(--face); }
+      /* Used only when the sprite cannot load (a page blocking data: images). */
+      .fallback {
+        position: absolute;
+        inset: -4px auto auto -4px;
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: var(--body);
+        box-shadow: 0 0 0 2px var(--halo), 0 1px 3px #071625a6;
+      }
+      .fallback[hidden] { display: none; }
       .badge, .direction {
         position: absolute;
         inset: 27px auto auto 16px;
@@ -374,11 +371,11 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
       .badge { display: flex; align-items: center; gap: 5px; padding: 3px 7px; }
       .badge[hidden] { display: none; }
       .brand { color: var(--body); font-size: 9px; font-weight: 800; letter-spacing: .04em; }
+      .cursor[data-state="waiting"] .brand { color: #ffd75e; }
+      .cursor[data-state="error"] .brand { color: #ff8a9a; }
       .direction { inset: 0 7px auto auto; padding: 1px 4px; color: var(--accent); }
-      .near-right { --flip-x: -1; }
       .near-right .badge { inset-inline: auto 16px; }
       .near-right .direction { inset-inline: 7px auto; }
-      .near-bottom { --flip-y: -1; }
       .near-bottom .badge { top: auto; bottom: 14px; }
       .effects { position: absolute; inset: 0; }
       .effect { position: absolute; inset: 0 auto auto 0; box-sizing: border-box; }
@@ -403,7 +400,7 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
         box-shadow: 0 0 0 1px var(--badge), 0 0 0 2px var(--halo);
       }
       @media (forced-colors: active) {
-        .cursor, .effects { --body: Highlight; --face: Canvas; --halo: CanvasText; --accent: Highlight; --badge: Canvas; forced-color-adjust: none; }
+        .cursor, .effects { --body: Highlight; --halo: CanvasText; --accent: Highlight; --badge: Canvas; forced-color-adjust: none; }
       }
     `);
     host.style.setProperty("transition", "none", "important");
@@ -413,22 +410,15 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
     const anchor = document.createElement("div");
     const effects = document.createElement("div");
     effects.className = "effects";
-    const ns = "http://www.w3.org/2000/svg";
-    const arrow = document.createElementNS(ns, "svg");
-    arrow.setAttribute("class", "glyph");
-    arrow.setAttribute("viewBox", "0 0 30 32");
-    const shell = document.createElementNS(ns, "path");
-    shell.setAttribute("class", "shell");
-    shell.setAttribute("d", "M2 2 25 12.5a1.5 1.5 0 0 1 0 2.8l-8.1 2.8 3.2 6.8a2 2 0 0 1-1 2.6l-2.9 1.4a2 2 0 0 1-2.6-.9l-3.2-6.7-5.9 5.8a1.5 1.5 0 0 1-2.5-1.1Z");
-    const signal = document.createElementNS(ns, "path");
-    signal.setAttribute("class", "signal");
-    signal.setAttribute("d", "M6 8 19 13.8l-8 2.8-5 4.9Z");
     const sprite = document.createElement("img");
     sprite.className = "art";
     sprite.setAttribute("alt", "");
     sprite.setAttribute("aria-hidden", "true");
     sprite.setAttribute("draggable", "false");
     sprite.hidden = true;
+    const dot = document.createElement("div");
+    dot.className = "fallback";
+    dot.hidden = true;
     const badge = document.createElement("span");
     badge.className = "badge";
     const brand = document.createElement("span");
@@ -436,19 +426,18 @@ export function pageActivity({ actionId, status, point: markerPoint, clear, curs
     brand.textContent = "DSH";
     const label = document.createElement("bdi");
     badge.append(brand, label);
-    arrow.append(shell, signal);
-    anchor.append(sprite, arrow, badge);
+    anchor.append(sprite, dot, badge);
     root.append(effects, anchor);
     document.documentElement.append(host);
 
-    const current = { host, anchor, badge, label, effects, art: sprite, glyph: arrow,
+    const current = { host, anchor, badge, label, effects, art: sprite, fallback: dot,
       artFailed: false, artFailedFor: "", feedback: new Set(), point: null, travel: null, timer: null };
     sprite.addEventListener?.("error", () => {
-      // A page CSP that blocks data: images falls back to the vector plane.
+      // A page CSP that blocks data: images still marks the point with the dot.
       current.artFailed = true;
       current.artFailedFor = sprite.src || "";
       sprite.hidden = true;
-      arrow.hidden = false;
+      dot.hidden = false;
     });
     state.cursor = entry = current;
     watchPage();

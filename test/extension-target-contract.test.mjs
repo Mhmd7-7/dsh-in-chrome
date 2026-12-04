@@ -1893,7 +1893,7 @@ test('pinned cursor hides after 5s idle and reappears when used', () => {
       pinnedHidden: state?.pinnedHidden === true,
       cursor: cursor ? { state: cursor.anchor.dataset.state, label: cursor.label.textContent,
         theme: cursor.anchor.dataset.theme ?? null, effectsTheme: cursor.effects.dataset.theme ?? null,
-        artSrc: cursor.art?.src ?? null, artHidden: cursor.art?.hidden ?? null, glyphHidden: cursor.glyph?.hidden ?? null,
+        artSrc: cursor.art?.src ?? null, artHidden: cursor.art?.hidden ?? null, dotHidden: cursor.fallback?.hidden ?? null,
         connected: cursor.host.isConnected, pinned: cursor.pinned === true } : null,
     });
   })()`, ctx));
@@ -1926,23 +1926,23 @@ test('pinned cursor hides after 5s idle and reappears when used', () => {
   ctx.pageActivity({ clearCursor: true });
   assert.equal(inspect().cursor, null);
 
-  // 2c) The supplied sprite is drawn when the worker ships it; the vector plane
-  // stays as the fallback for pages that ignore data: images.
+  // 2c) The supplied sprite is drawn when the worker ships it; a page that cannot
+  // load it keeps a CSS dot at the same point instead of losing the pointer.
   const ORANGE_ART = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAE=';
   const BLUE_ART = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAI=';
   const point = { x: 120, y: 120, kind: 'move' };
   ctx.pageActivity({ cursor: point, cursorDurationMs: 0, pinnedCursor: 'update', cursorTheme: 'orange', cursorImage: ORANGE_ART });
   assert.equal(inspect().cursor.artSrc, ORANGE_ART);
   assert.equal(inspect().cursor.artHidden, false, 'the raster plane is shown');
-  assert.equal(inspect().cursor.glyphHidden, true, 'the vector fallback is hidden behind it');
+  assert.equal(inspect().cursor.dotHidden, true, 'the fallback dot stays hidden');
   ctx.pageActivity({ cursor: point, cursorDurationMs: 0, pinnedCursor: 'update', cursorTheme: 'blue', cursorImage: BLUE_ART });
   assert.equal(inspect().cursor.artSrc, BLUE_ART, 'theme switch swaps the sprite');
   // A pinned "show" repaint without a new action keeps the sprite in place.
   assert.deepEqual(shown(ctx.pageActivity({ pinnedCursor: 'show', cursorTheme: 'blue', cursorDurationMs: 0 })), { cursorShown: true });
   assert.equal(inspect().cursor.artSrc, BLUE_ART);
   ctx.pageActivity({ cursor: point, cursorDurationMs: 0, pinnedCursor: 'update', cursorImage: '' });
-  assert.equal(inspect().cursor.artHidden, true, 'no art falls back to the vector plane');
-  assert.equal(inspect().cursor.glyphHidden, false);
+  assert.equal(inspect().cursor.artHidden, true, 'no art shows the dot instead');
+  assert.equal(inspect().cursor.dotHidden, false);
   ctx.pageActivity({ cursor: point, cursorDurationMs: 0, pinnedCursor: 'update', cursorImage: 'javascript:alert(1)' });
   assert.equal(inspect().cursor.artHidden, true, 'non-image values are ignored');
   ctx.pageActivity({ clearCursor: true });
