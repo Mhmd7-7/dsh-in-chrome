@@ -32,7 +32,7 @@ Use the profile that serves your GUI (`web` or `desktop`), then **restart DSH**.
 
 Open `chrome://extensions` → enable **Developer mode** → **Load unpacked** → pick this repository's `extension` folder (the one with `manifest.json`).
 
-When replacing an earlier unpacked copy, press **Reload** on its card and accept the `webNavigation` and `debugger` permissions; Chrome may disable the old card until you do.
+When replacing an earlier unpacked copy, press **Reload** on its card and accept the `webNavigation`, `debugger`, and `management` permissions; Chrome may disable the old card until you do. `management` is what lets DSH list and toggle your extensions without the `chrome://extensions` page, which Chrome does not allow extensions to script.
 
 ### 3. Pair and pick a tab
 
@@ -107,6 +107,7 @@ Invoke-RestMethod "$($b.origin)/api/dsh/browser-control/context" -Headers @{ 'x-
 | `browser_screenshot` | Fresh viewport PNG plus a capture ID; needs a model with image input. |
 | `browser_navigate` | Load an absolute HTTP(S) URL in the selected tab. |
 | `browser_eval` | Run JavaScript in the selected tab, with open Shadow DOM helpers (`dshQuery`, `dshQueryAll`, `dshDeepText`) and background monitors. |
+| `browser_extensions` | List installed extensions, or enable/disable one by id through `chrome.management`. Use this instead of the `chrome://extensions` page, which Chrome does not let extensions script. |
 | `browser_prompt` | Queue a prompt into a live DSH session from the panel. |
 | `task_wait` | Persist a long-running task step and schedule an asynchronous check. Wakes the turn when the check is ready, invalid, or the page stays unchanged for `maxStagnantChecks` (default 4), so a stuck page cannot loop silently. |
 | `task_status` | Inspect tracked tasks, their step, last check, stagnant count, and event log. |

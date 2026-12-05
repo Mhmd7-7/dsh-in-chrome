@@ -224,6 +224,7 @@ function isWebTab(tab) {
 function blockedTabReason(url) {
   const text = typeof url === "string" ? url : "";
   if (/^chrome:\/\/(newtab|new-tab-page)/i.test(text)) return "Chrome's new-tab page — open a website here first";
+  if (/^chrome:\/\/extensions/i.test(text)) return "Chrome's extensions page — ask DSH to list or toggle extensions instead";
   if (text.startsWith("chrome://") || text.startsWith("edge://") || text.startsWith("about:")) return "Browser internal page";
   if (text.startsWith("chrome-extension://")) return "Another extension's page";
   if (text.startsWith("devtools://")) return "DevTools page";
@@ -2191,6 +2192,45 @@ async function requireCommandTarget(args, deadlineAt) {
   return target;
 }
 
+function describeExtension(item) {
+  if (!item || typeof item.id !== "string") return null;
+  return {
+    id: item.id,
+    name: item.name ?? item.id,
+    version: item.version ?? "",
+    enabled: item.enabled === true,
+    type: item.type ?? "",
+    mayDisable: item.mayDisable === true,
+    description: typeof item.description === "string" ? item.description.slice(0, 240) : "",
+  };
+}
+
+// Manage installed extensions through chrome.management. This is the supported
+// path for what the chrome://extensions page does by hand.
+async function runExtensionCommand(args) {
+  if (!chrome.management?.getAll) throw new Error("The management permission is missing; reload the extension.");
+  const action = typeof args.action === "string" ? args.action : "list";
+  if (action === "list") {
+    const all = await chrome.management.getAll();
+    const extensions = all
+      .filter((item) => item.type !== "theme" || args.includeThemes === true)
+      .map(describeExtension)
+      .filter(Boolean)
+      .sort((left, right) => left.name.localeCompare(right.name));
+    return { action, count: extensions.length, extensions };
+  }
+  if (action !== "enable" && action !== "disable") throw new Error(`unknown extensions action: ${action}`);
+  const id = typeof args.id === "string" ? args.id.trim() : "";
+  if (!id) throw new Error("Pass the extension id from the list.");
+  const current = await chrome.management.get(id).catch(() => null);
+  if (!current) throw new Error(`No installed extension has id ${id}.`);
+  if (current.mayDisable !== true) throw new Error(`Chrome does not allow changing "${current.name}".`);
+  const wanted = action === "enable";
+  if (current.enabled !== wanted) await chrome.management.setEnabled(id, wanted);
+  const updated = await chrome.management.get(id).catch(() => current);
+  return { action, extension: describeExtension(updated) };
+}
+
 async function executeCommand(op, args, deadlineAt, remote) {
   assertDeadline(deadlineAt);
   if (op === "status") {
@@ -2227,6 +2267,10 @@ async function executeCommand(op, args, deadlineAt, remote) {
   if (op === "task_check") {
     return await runTaskCheckCommand(args ?? {});
   }
+
+  // Chrome's own pages cannot be scripted, so extension management uses the
+  // privileged API instead of driving chrome://extensions.
+  if (op === "extensions") return await runExtensionCommand(args ?? {});
 
   const target = await requireCommandTarget(args, deadlineAt);
   const { tab } = target;

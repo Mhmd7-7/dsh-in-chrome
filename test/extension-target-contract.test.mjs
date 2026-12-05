@@ -42,6 +42,11 @@ function mockWorker() {
   let documentId = 'document-a';
   const localStore = {};
   const alarmsStore = new Map();
+  const managedExtensions = new Map([
+    ['dsh-ext', { id: 'dsh-ext', name: 'DSH in Chrome', version: '0.7.8', enabled: true, type: 'extension', mayDisable: false, description: 'Side panel bridge' }],
+    ['adblock', { id: 'adblock', name: 'Adblock', version: '2.3', enabled: true, type: 'extension', mayDisable: true, description: 'Blocks ads' }],
+    ['dark-theme', { id: 'dark-theme', name: 'Dark Theme', version: '1.0', enabled: true, type: 'theme', mayDisable: true, description: '' }],
+  ]);
   const chrome = {
     tabs: {
       onActivated: event(), onRemoved: event(), onDetached: event(), onUpdated: event(), onReplaced: event(), onZoomChange: event(),
@@ -135,6 +140,20 @@ function mockWorker() {
       create: (name, info) => alarmsStore.set(name, { name, ...info }),
       getAll: async () => [...alarmsStore.values()],
       clear: async (name) => alarmsStore.delete(name),
+    },
+    management: {
+      async getAll() { return [...managedExtensions.values()].map((item) => ({ ...item })); },
+      async get(id) {
+        const item = managedExtensions.get(id);
+        if (!item) throw new Error('not found');
+        return { ...item };
+      },
+      async setEnabled(id, enabled) {
+        const item = managedExtensions.get(id);
+        if (!item) throw new Error('not found');
+        if (!item.mayDisable) throw new Error('cannot disable');
+        item.enabled = enabled === true;
+      },
     },
   };
   const code = `${activity}\n${worker}\n;globalThis.commands = { executeCommand, setTarget, pageClick, pageSnapshot, pageRead, pageEval, pageType, pageScroll, cdpEvalInTab, syncTaskAlarms, resolveTaskTab };`;
@@ -345,6 +364,29 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
     restart: () => { state = { ...state, chatEpoch: 'host-b', chatSeq: 20 }; },
   };
 }
+
+test('extension management runs through chrome.management instead of the chrome:// page', async () => {
+  const { executeCommand } = mockWorker();
+
+  const listed = await executeCommand('extensions', { action: 'list' });
+  assert.deepEqual(listed.extensions.map((item) => item.id), ['adblock', 'dsh-ext'], 'themes stay out of the default list');
+  assert.equal(listed.count, 2);
+  assert.equal(listed.extensions.find((item) => item.id === 'dsh-ext').mayDisable, false);
+
+  const themes = await executeCommand('extensions', { action: 'list', includeThemes: true });
+  assert.equal(themes.count, 3);
+
+  const off = await executeCommand('extensions', { action: 'disable', id: 'adblock' });
+  assert.equal(off.extension.enabled, false);
+  const on = await executeCommand('extensions', { action: 'enable', id: 'adblock' });
+  assert.equal(on.extension.enabled, true);
+
+  // Chrome-protected extensions cannot be toggled, and unknown ids are refused.
+  await assert.rejects(executeCommand('extensions', { action: 'disable', id: 'dsh-ext' }), /does not allow changing/);
+  await assert.rejects(executeCommand('extensions', { action: 'disable', id: 'missing' }), /No installed extension has id missing/);
+  await assert.rejects(executeCommand('extensions', { action: 'disable' }), /Pass the extension id/);
+  await assert.rejects(executeCommand('extensions', { action: 'explode', id: 'adblock' }), /unknown extensions action/);
+});
 
 test('Chrome internal tabs are listed as blocked picker entries instead of disappearing', async () => {
   const { runtime, entries } = mockWorker();

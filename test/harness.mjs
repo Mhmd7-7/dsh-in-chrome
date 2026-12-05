@@ -15,6 +15,9 @@ const EXTENSION_ORIGIN = `chrome-extension://${"a".repeat(32)}`;
 const SHIMS = fileURLToPath(new URL("node_modules/@deepseek-ai", import.meta.url));
 const REPO = fileURLToPath(new URL("../", import.meta.url));
 const PLUGIN = fileURLToPath(new URL("../index.js", import.meta.url));
+// The staged plugin reads this manifest, and the fake extension reports the same
+// build so the stale-extension warning stays quiet in the suite.
+const EXTENSION_MANIFEST = JSON.parse(await readFile(new URL("../extension/manifest.json", import.meta.url), "utf8"));
 // One opaque RGBA pixel, with valid PNG chunk lengths and checksums.
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGPQi/7/HwAEywKI8Gi0DAAAAABJRU5ErkJggg==";
 const IMAGE_INPUT = { type: "image", mediaType: "image/png", data: PNG, name: "Chrome viewport.png" };
@@ -221,7 +224,7 @@ function client({ origin, token }) {
 function fakeChrome(request) {
   const state = { tab: TAB, targetState: "ready" };
   const observed = [];
-  const status = () => ({ protocol: 2, version: "0.2.0-test", targetTabId: state.tab?.id ?? null,
+  const status = () => ({ protocol: 2, version: EXTENSION_MANIFEST.version, targetTabId: state.tab?.id ?? null,
     targetState: state.targetState, tab: state.tab, windowCount: 2 });
   const screenshot = { tab: TAB, dataUrl: `data:image/png;base64,${PNG}`, width: 1, height: 1,
     viewport: { width: 1280, height: 800, devicePixelRatio: 1 }, captureId: "capture-test-7" };
@@ -357,8 +360,8 @@ try {
     const initial = await state();
     assert.equal(initial.origin, pairing.origin);
     assert.equal(initial.connected, false);
-    assert.equal(initial.version, "0.7.7");
-    assert.equal(initial.extensionVersionOnDisk, "0.7.7", "the panel can spot a stale unpacked extension build");
+    assert.equal(initial.version, "0.7.8");
+    assert.equal(initial.extensionVersionOnDisk, "0.7.8", "the panel can spot a stale unpacked extension build");
     assert.ok(!JSON.stringify(initial).includes(pairing.token));
     const help = await callTool("browser_pairing");
     assert.ok(help.includes(pairing.origin) && help.includes(join(dshHome, "browser-bridge.json")));
@@ -395,7 +398,7 @@ try {
   });
 
   await scenario("isolated Chrome wire mock drives registered browser tools", async () => {
-    assert.deepEqual([...host.tools.keys()].sort(), ["browser_click", "browser_eval", "browser_move", "browser_navigate", "browser_pairing", "browser_prompt",
+    assert.deepEqual([...host.tools.keys()].sort(), ["browser_click", "browser_eval", "browser_extensions", "browser_move", "browser_navigate", "browser_pairing", "browser_prompt",
       "browser_read", "browser_screenshot", "browser_scroll", "browser_snapshot", "browser_status", "browser_tabs", "browser_type",
       "task_complete", "task_status", "task_wait"]);
     const snapshot = host.tools.get("browser_snapshot");
@@ -1659,6 +1662,36 @@ try {
     assert.equal(busyExpired.timedOut, true);
     assert.equal(busyExpired.task.status, "failed");
     host.end(main, 69);
+  });
+
+  await scenario("browser_extensions manages installed extensions through the privileged API", async () => {
+    expect(await chrome.hello(2), 200);
+    const listed = await chrome.exchange(
+      callTool("browser_extensions", { action: "list" }),
+      ["extensions", { action: "list" }, {
+        action: "list",
+        count: 2,
+        extensions: [
+          { id: "adblock", name: "Adblock", version: "2.3", enabled: true, type: "extension", mayDisable: true, description: "" },
+          { id: "dsh-ext", name: "DSH in Chrome", version: EXTENSION_MANIFEST.version, enabled: true, type: "extension", mayDisable: false, description: "" },
+        ],
+      }],
+    );
+    assert.match(listed, /Installed extensions \(2\)/);
+    assert.match(listed, /DSH in Chrome \[dsh-ext\] · enabled · locked by Chrome/);
+    assert.ok(listed.includes(`v${EXTENSION_MANIFEST.version}`), "the reported build matches the extension manifest");
+
+    const disabled = await chrome.exchange(
+      callTool("browser_extensions", { action: "disable", id: "adblock" }),
+      ["extensions", { action: "disable", id: "adblock" }, {
+        action: "disable",
+        extension: { id: "adblock", name: "Adblock", version: "2.3", enabled: false, type: "extension", mayDisable: true },
+      }],
+    );
+    assert.equal(disabled, "Adblock is now disabled (adblock).");
+
+    // The tool never invents ids for a state change.
+    await assert.rejects(callTool("browser_extensions", { action: "disable" }), /Pass the extension id/);
   });
 
   console.log(`\n${passed} Host contract scenarios passed (isolated loopback; no real Chrome, DSH session, or model call).`);

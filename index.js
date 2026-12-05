@@ -240,7 +240,7 @@ function installPanelScope(ctx, native, definitions, panelFor, panelById) {
 }
 
 const BASE = "/api/dsh/browser-control";
-const PLUGIN_VERSION = "0.7.7";
+const PLUGIN_VERSION = "0.7.8";
 const DEFAULT_PORT = 45_917;
 const PORT_ATTEMPTS = 10;
 const COMMAND_TIMEOUT_MS = 25_000;
@@ -256,6 +256,7 @@ const PANEL_GUIDANCE = [
   "For visual targets without DOM locators, use a fresh browser_screenshot with its capture ID and explicit coordinateSpace. Recapture after movement, resize, zoom or scrolling; ask the human to Activate target when inactive.",
   "Verify actions from returned page state; dispatch alone does not prove the outcome. For playback use verify={playback:true} or browser_eval to confirm currentTime advances. Do not repeat an uncertain click or move. Stop means no more actions. Enter only requested form values; submit only when asked.",
   "For long tasks waiting on an async page condition, act first (click, reload, navigate), then call task_wait with step, waitingFor, checkCode returning {ready, summary, statusText} and checkIntervalMs, then end your turn. On an internal task event, reconcile, wait again, or call task_complete. After a stagnant wakeup never repeat the same wait: change the page or call task_complete.",
+  "Chrome's own pages (new tab, settings, extensions) cannot be scripted. To inspect or toggle installed extensions, use browser_extensions instead of navigating to chrome://extensions, and change extension state only when the human asked for it.",
 ].join("\n");
 
 const sessionIdOf = (agent) => agent?.session?.id ?? agent?.id;
@@ -1394,6 +1395,40 @@ function makeTools(ctx, bridge, resolveAgent, panelTurns, taskManager) {
         const message = createUserMessage({ content: [{ type: "text", text: args.text }], source: { kind: "user" } });
         agent.followup(message);
         return `Queued in DSH session ${agent.session?.id ?? agent.id ?? "unknown"}.`;
+      },
+    }),
+  );
+
+  tools.push(
+    defineTool({
+      name: "browser_extensions",
+      description:
+        "List installed Chrome extensions, or enable/disable one by id through chrome.management. Use this instead of the chrome://extensions page, which Chrome does not let extensions script. Change state only when the human asked for that change.",
+      parameters: {
+        action: { type: "string", enum: ["list", "enable", "disable"], required: true, description: "list installed extensions, or enable/disable one by id." },
+        id: { type: "string", description: "Extension id copied from the list; required for enable and disable." },
+      },
+      output: stringOutput,
+      async execute(args, exec) {
+        const action = args.action ?? "list";
+        if (action !== "list" && (typeof args.id !== "string" || !args.id.trim())) {
+          throw new Error("Pass the extension id from the list.");
+        }
+        const payload = await call("extensions", action === "list" ? { action } : { action, id: args.id.trim() }, exec, 20_000);
+        if (action === "list") {
+          const rows = (payload?.extensions ?? []).map((item) => [
+            `- ${item.name} [${item.id}]`,
+            item.enabled ? "enabled" : "disabled",
+            item.mayDisable ? "" : "locked by Chrome",
+            item.version ? `v${item.version}` : "",
+          ].filter(Boolean).join(" · "));
+          return rows.length > 0
+            ? `Installed extensions (${rows.length}):\n${rows.join("\n")}`
+            : "Chrome reported no installed extensions.";
+        }
+        const item = payload?.extension;
+        const name = item?.name ?? args.id;
+        return `${name} is now ${item?.enabled === true ? "enabled" : "disabled"} (${item?.id ?? args.id}).`;
       },
     }),
   );
