@@ -1,0 +1,72 @@
+/* Black / orange panel theme for DSH in Chrome.
+   Paste into Chat setup → Preferences → Custom CSS, or keep it here for later.
+   main #000000 · secondary #FF8A00 · other #FFA033
+   Declared on body so it wins over the built-in light/dark token blocks. */
+html,
+body {
+  background: #000000;
+}
+
+body {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --bg: #000000;
+  --surface: #000000;
+  --surface-2: #0c0c0c;
+  --surface-3: #171310;
+  --inset: #080706;
+
+  /* Ink */
+  --fg: #f6f0e8;
+  --fg-soft: #b9a897;
+  --muted: #8c7c6b;
+
+  /* Hairlines */
+  --line: #2a1a0b;
+  --line-strong: #ff8a0059;
+
+  /* Accent: secondary #FF8A00, hover/other #FFA033 */
+  --accent: #ff8a00;
+  --accent-soft: #ff8a0024;
+  --accent-fill: #ff8a00;
+  --accent-fill-hover: #ffa033;
+  --on-fill: #140b00;
+
+  /* State */
+  --danger: #ff5f56;
+  --danger-soft: #ff5f5624;
+  --danger-fill: #ff5f56;
+  --danger-fill-hover: #ff7a72;
+  --on-danger: #140000;
+  --warn: #ffa033;
+  --warn-soft: #ffa03329;
+  --ok: #4cc38a;
+  --ok-soft: #4cc38a24;
+
+  /* Code, tables and floating chrome */
+  --code-bg: #0c0c0c;
+  --code-inline: #ff8a001f;
+  --note-bg: #ffa0331a;
+  --table-head: #121110;
+  --float-bg: #111111;
+  --float-hover: #1c1c1c;
+  --switch-off: #3a2a18;
+  --switch-thumb: #ffa033;
+  --scroll: #2a2118;
+  --scroll-hover: #3d2f22;
+
+  /* Panel shadows pick up the accent instead of the stock blue */
+  --shadow-sm: 0 1px 2px #ff8a0014;
+  --shadow-md: 0 12px 32px #ff8a0026;
+}
+
+/* Orange focus + selection, so keyboard use stays on-palette. */
+:focus-visible {
+  outline-color: #ff8a00;
+}
+
+::selection {
+  background: #ff8a003d;
+  color: #fff;
+}
