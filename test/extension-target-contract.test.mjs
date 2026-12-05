@@ -180,6 +180,7 @@ const plain = (value) => JSON.parse(JSON.stringify(value));
 function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {}) {
   const elements = new Map();
   let activeElement = null;
+  let activeTab = null;
   function element(tag = 'div') {
     const attributes = {};
     const events = new Map();
@@ -261,7 +262,7 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
   const globals = {
     crypto: webcrypto, AbortController, AbortSignal: signals, setTimeout, clearTimeout,
     setInterval() { assert.fail('Unit tests drive side panel refresh deterministically'); },
-    chrome: { tabs: {}, storage: { onChanged: event(), local: {
+    chrome: { tabs: { query: async () => (activeTab ? [{ ...activeTab }] : []) }, storage: { onChanged: event(), local: {
       get: async () => plain(storage), set: async (patch) => Object.assign(storage, plain(patch)),
     } } },
     URL,
@@ -330,6 +331,7 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
     stall: (route) => stalledRoutes.add(route),
     recover: (route) => stalledRoutes.delete(route),
     setConnected: (value) => { state = { ...state, connected: value }; },
+    setActiveTab: (tab) => { activeTab = tab; },
     setExtensionVersion: (loaded, onDisk) => {
       state = { ...state, extension: { ...(state.extension ?? {}), version: loaded }, extensionVersionOnDisk: onDisk };
     },
@@ -343,6 +345,42 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
     restart: () => { state = { ...state, chatEpoch: 'host-b', chatSeq: 20 }; },
   };
 }
+
+test('Chrome internal tabs are listed as blocked picker entries instead of disappearing', async () => {
+  const { runtime, entries } = mockWorker();
+  entries.set(13, { id: 13, windowId: 3, active: false, index: 2, title: 'New Tab', url: 'chrome://newtab/', status: 'complete' });
+  entries.set(14, { id: 14, windowId: 3, active: false, index: 3, title: 'Settings', url: 'chrome://settings/', status: 'complete' });
+  const listed = await runtime({ type: 'target-list' });
+  assert.deepEqual(listed.tabs.map((tab) => tab.id), [11, 12, 21], 'only HTTP(S) tabs stay selectable');
+  const blocked = new Map(listed.blockedTabs.map((tab) => [tab.id, tab]));
+  assert.match(blocked.get(13).reason, /new-tab page — open a website here first/);
+  assert.match(blocked.get(14).reason, /Browser internal page/);
+  assert.equal(blocked.get(13).url, 'chrome://newtab/');
+
+  // A chrome:// tab can never be pinned even when asked directly.
+  const refused = await runtime({ type: 'target-set', tabId: 13 });
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /Only HTTP\(S\) tabs/);
+});
+
+test('the picker shows a blocked active tab with its reason', async () => {
+  const { elements, run, setActiveTab } = mockPanel();
+  run(`target = {
+    targetState: 'unselected', targetTabId: null, tab: null,
+    tabs: [{ id: 11, title: 'Example', url: 'https://example.test/', active: false }],
+    blockedTabs: [{ id: 13, title: 'New Tab', url: 'chrome://newtab/', active: true, reason: "Chrome's new-tab page — open a website here first" }],
+  }; renderTarget();`);
+  const options = elements.get('target').children;
+  const blockedOption = options.find((item) => String(item.textContent).includes('new-tab page'));
+  assert.ok(blockedOption, 'the new-tab page appears in the list');
+  assert.equal(blockedOption.disabled, true, 'and cannot be chosen');
+  assert.match(elements.get('targetStatus').textContent, /new-tab page.*Chrome does not allow control there/);
+
+  // "Pin active" explains the same reason instead of claiming no tab is open.
+  setActiveTab({ id: 13, title: 'New Tab', url: 'chrome://newtab/', active: true });
+  await run('pinCurrentActiveTab()');
+  assert.match(elements.get('targetStatus').textContent, /Open a website in this tab first/);
+});
 
 test('two AI-mouse cursor themes repaint the pinned plane and persist from the panel', async () => {
   const { runtime, called, localStore, setTarget } = mockWorker();

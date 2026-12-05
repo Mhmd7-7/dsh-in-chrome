@@ -557,6 +557,7 @@ function renderSummary() {
 
 function renderTarget() {
   const { tab, targetTabId, targetState, tabs, groupState } = target;
+  const blocked = Array.isArray(target.blockedTabs) ? target.blockedTabs : [];
   const selected = targetTabId === null ? "" : String(targetTabId);
   const heading = targetState === "closed" ? "Pinned tab closed" : "Pinned tab unavailable";
   const choices = [["", "Choose a tab", true]];
@@ -569,6 +570,11 @@ function renderTarget() {
     const suffix = `${domainSuffix} [${item.id}]${item.active ? " · active" : ""}`;
     choices.push([String(item.id), `${titleOf(item)}${suffix}`]);
   }
+  // Chrome's own pages cannot be scripted, so they are listed but cannot be pinned.
+  for (const item of blocked) {
+    const suffix = item.active ? " · active" : "";
+    choices.push([`blocked:${item.id}`, `${titleOf(item)} — ${item.reason} [${item.id}]${suffix}`, true]);
+  }
   renderOptions(els.target, choices, selected);
   const groupHint = ({
     dsh: " · DSH tab group",
@@ -577,11 +583,16 @@ function renderTarget() {
     split: " · Split view kept",
     unavailable: " · Chrome couldn’t add the DSH group",
   })[groupState] || "";
+  const blockedActive = blocked.find((item) => item.active);
   const status = targetError || (targetDelayed ? "Couldn’t confirm the target tab. Retrying…" : ({
     ready: `Target: ${titleOf(tab)}${groupHint}`,
     closed: "The pinned tab was closed. Choose another tab to continue.",
     unsupported: "The pinned tab is not an HTTP(S) page. Choose another tab or return to a web page.",
-    unselected: tabs.length ? "Choose which tab DSH can control." : "Open an HTTP(S) tab to choose a target.",
+    unselected: tabs.length
+      ? (blockedActive ? `${blockedActive.reason} — Chrome does not allow control there.` : "Choose which tab DSH can control.")
+      : blockedActive
+        ? `${blockedActive.reason} — Chrome does not allow control there.`
+        : "Open an HTTP(S) tab to choose a target.",
   })[targetState]);
   if (els.targetStatus.textContent !== status) els.targetStatus.textContent = status;
   toggleClass(els.targetStatus, "is-error", Boolean(targetError || targetDelayed || targetState === "closed" || targetState === "unsupported"));
@@ -619,7 +630,13 @@ async function pinCurrentActiveTab() {
   if (targetPending || sendPending || els.save.disabled) return;
   try {
     const [current] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!current || !target.tabs.some((item) => item.id === current.id)) {
+    const blockedActive = (Array.isArray(target.blockedTabs) ? target.blockedTabs : []).find((item) => item.id === current?.id);
+    if (!current || blockedActive) {
+      throw new Error(blockedActive
+        ? `${blockedActive.reason}. Open a website in this tab first.`
+        : "Open a web page in this Chrome window, or choose a tab from the list.");
+    }
+    if (!target.tabs.some((item) => item.id === current.id)) {
       throw new Error("Open a web page in this Chrome window, or choose a tab from the list.");
     }
     if (current.id !== target.targetTabId) await updateTarget("target-set", current.id);
@@ -653,6 +670,13 @@ function prepareTargetPanel(tabId) {
 
 async function updateTarget(type, tabId) {
   if (targetPending || sendPending || els.save.disabled || !Number.isSafeInteger(tabId) || tabId < 0) return;
+  // Chrome's own pages cannot be scripted; refuse them with the reason.
+  const blockedEntry = (Array.isArray(target.blockedTabs) ? target.blockedTabs : []).find((item) => item.id === tabId);
+  if (blockedEntry) {
+    targetError = `${blockedEntry.reason}. Open a website in this tab first.`;
+    renderTarget();
+    return;
+  }
   if (type === "target-set" || type === "target-activate") prepareTargetPanel(tabId);
   const focused = document.activeElement;
   if (focused === els.activate || focused === els.pinActive || focused === els.target) els.toggleSettings.focus?.();

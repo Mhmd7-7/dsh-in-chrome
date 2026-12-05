@@ -40,6 +40,8 @@ Open **DSH in Chrome** from Chrome's puzzle-piece menu. In **Settings → Connec
 
 Then choose **Target tab**. Chrome marks it with a blue **DSH** group. Switching tabs in Chrome does not move the target; pick a new one in the panel when you want to work elsewhere.
 
+Only HTTP(S) pages can be controlled. Chrome's own pages — the new-tab page, `chrome://settings`, `chrome://extensions`, another extension's page, a local `file://` — appear in the picker greyed out with the reason, because Chrome forbids extension scripts there. Open a normal website in that tab and it becomes selectable.
+
 ## Using it
 
 | Ask | What happens |

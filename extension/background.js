@@ -219,6 +219,18 @@ function isWebTab(tab) {
   return isWebUrl(tab.url) && (tab.pendingUrl === undefined || isWebUrl(tab.pendingUrl));
 }
 
+// Chrome forbids extension scripting on its own pages, so these tabs are listed
+// in the picker as disabled entries with the reason instead of being hidden.
+function blockedTabReason(url) {
+  const text = typeof url === "string" ? url : "";
+  if (/^chrome:\/\/(newtab|new-tab-page)/i.test(text)) return "Chrome's new-tab page — open a website here first";
+  if (text.startsWith("chrome://") || text.startsWith("edge://") || text.startsWith("about:")) return "Browser internal page";
+  if (text.startsWith("chrome-extension://")) return "Another extension's page";
+  if (text.startsWith("devtools://")) return "DevTools page";
+  if (text.startsWith("file:")) return "Local file — Chrome blocks extension scripts on file URLs";
+  return "Not an HTTP(S) page";
+}
+
 async function readTarget() {
   const target = (await chrome.storage.session.get(TARGET_KEY))[TARGET_KEY];
   return isTabId(target?.id) && typeof target?.revision === "string" ? target : null;
@@ -2515,10 +2527,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       if (message?.type === "target-list") {
         const [tabs, state] = await Promise.all([chrome.tabs.query({}), getTargetStatus()]);
-        const available = tabs.filter((tab) => isTabId(tab.id) && isWebTab(tab))
-          .sort((left, right) => left.windowId - right.windowId || left.index - right.index)
-          .map(describeTab);
-        sendResponse({ ok: true, ...publicTarget(state), groupState: targetGroupState(state), tabs: available, mouseMode: mouseModeState(state.tab?.id), actionActivity: currentActionActivity(state.tab?.id), cursorTheme: await readCursorTheme() });
+        const rows = tabs.filter((tab) => isTabId(tab.id))
+          .sort((left, right) => left.windowId - right.windowId || left.index - right.index);
+        const available = rows.filter(isWebTab).map(describeTab);
+        const blockedTabs = rows.filter((tab) => !isWebTab(tab))
+          .slice(0, 20)
+          .map((tab) => ({ ...describeTab(tab), reason: blockedTabReason(tab.url) }));
+        sendResponse({ ok: true, ...publicTarget(state), groupState: targetGroupState(state), tabs: available, blockedTabs, mouseMode: mouseModeState(state.tab?.id), actionActivity: currentActionActivity(state.tab?.id), cursorTheme: await readCursorTheme() });
         void ensurePollLoop();
         return;
       }
