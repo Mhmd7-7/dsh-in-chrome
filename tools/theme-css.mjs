@@ -82,10 +82,12 @@ function block(mode, indent) {
   return out;
 }
 
+// The source lives in the user's DSH profile, so the header names it relatively:
+// committing an absolute local path would publish the author's folder layout.
 const header = `/* dsh-theme-black-blue — complete token layer, generated file.
  *
- * Source: ${pluginDir.replace(/\\/g, '/')}/lib/client.js
- *         ${palettePath.replace(/\\/g, '/')}
+ * Source: <DSH_HOME>/plugins/dsh-theme-black-blue/lib/client.js
+ *         <DSH_HOME>/plugins/_theme-workshop/palette.json
  * Regenerate: node tools/theme-css.mjs
  *
  * Do not hand-edit. Light lives on :root, dark overrides it for both the
