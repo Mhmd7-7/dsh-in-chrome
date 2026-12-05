@@ -53,6 +53,8 @@ Replies stream into the panel as DSH writes them, and the final `assistant/messa
 
 The AI pointer is the paper-plane artwork that ships in `extension/cursors/`. **Chat setup → Preferences → Mouse cursor** picks its look: **Orange** (amber plane, black beak) or **Blue** (royal-blue plane, light-blue wing). The sprite's nose is the click hotspot, the worker hands the page a data URL so the overlay needs no web-accessible resource or network fetch, and a page whose `img-src` blocks data URLs falls back to a small CSS dot at the same point. The saved choice repaints an already-pinned pointer immediately and is inherited by every later move, click, type and scroll.
 
+**Chat setup → Preferences → Custom CSS** takes a panel-only stylesheet: it applies as you type, is saved in this Chrome profile, and is shared by every panel window. Because a rule can hide the panel's own controls, a **CSS on** chip appears in the header — click it to clear the stylesheet and get the default look back. Up to 20,000 characters; CSS cannot run script.
+
 ## How it works
 
 The panel talks to a loopback bridge inside your running DSH session; tools travel back through the same bridge to the extension, which acts on the one selected tab.

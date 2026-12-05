@@ -22,6 +22,8 @@
         </div>
       </div>
       <div class="bar-actions">
+        <!-- Recovery path: custom CSS can hide the settings row itself. -->
+        <button id="customCssOff" class="custom-css-off" type="button" hidden title="Custom CSS is active — click to turn it off">CSS on</button>
         <button id="refreshAll" class="icon-btn" type="button" title="Refresh connection, tabs and conversations" aria-label="Refresh connection, tabs and conversations">
           <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
             <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.68M13.5 2.75v2.75h-2.75" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
@@ -196,6 +198,29 @@
                     </button>
                   </div>
                 </div>
+
+                <details id="customCssBox" class="custom-css-row">
+                  <summary class="setting-row-copy custom-css-summary">
+                    <span class="setting-ico" aria-hidden="true">
+                      <svg class="ico" viewBox="0 0 16 16">
+                        <path d="M5.4 3.6 2.2 6.8a1.7 1.7 0 0 0 0 2.4l3.2 3.2M10.6 3.6l3.2 3.2a1.7 1.7 0 0 1 0 2.4l-3.2 3.2M9.1 2.6 6.9 13.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </span>
+                    <span class="setting-text">
+                      <span class="setting-title">Custom CSS</span>
+                      <span id="customCssHint" class="setting-desc">Restyle this panel only</span>
+                    </span>
+                    <span class="custom-css-badge" id="customCssActiveBadge" hidden>Active</span>
+                  </summary>
+                  <div class="custom-css-body">
+                    <label class="visually-hidden" for="customCssInput">Custom panel CSS</label>
+                    <textarea id="customCssInput" rows="5" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="customCssHint" placeholder=":root { --accent: #ff7a1a; }"></textarea>
+                    <div class="custom-css-actions">
+                      <span id="customCssStatus" class="hint" role="status"></span>
+                      <button id="customCssClear" class="chip-btn" type="button">Clear</button>
+                    </div>
+                  </div>
+                </details>
 
                 <label class="settings-row settings-toggle-row" for="showThinking">
                   <div class="setting-row-copy">

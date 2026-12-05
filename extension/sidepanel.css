@@ -512,6 +512,130 @@ body:has(#settingsBody:not([hidden])) .composer {
   padding: 10px 12px;
 }
 
+/* Custom CSS: a collapsed row that opens a monospace editor in place. */
+.custom-css-row {
+  display: block;
+  padding: 0;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.custom-css-row + .settings-row,
+.settings-row + .custom-css-row {
+  border-top: 1px solid var(--line);
+}
+
+.custom-css-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  transition: background-color 0.14s ease;
+}
+
+.custom-css-summary::-webkit-details-marker,
+.custom-css-summary::marker {
+  display: none;
+  content: "";
+}
+
+.custom-css-summary:hover {
+  background: var(--surface-3);
+}
+
+.custom-css-summary .setting-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.custom-css-badge {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-3);
+  color: var(--fg-soft);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.custom-css-badge[hidden] {
+  display: none;
+}
+
+.custom-css-body {
+  padding: 0 12px 12px;
+  display: grid;
+  gap: 8px;
+}
+
+.custom-css-body textarea {
+  width: 100%;
+  min-height: 92px;
+  max-height: 40vh;
+  padding: 8px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--inset);
+  color: inherit;
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  resize: vertical;
+  tab-size: 2;
+}
+
+.custom-css-body textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.custom-css-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.custom-css-actions .hint {
+  min-height: 0;
+}
+
+.custom-css-off {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--fg-soft);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+}
+
+.custom-css-off:hover {
+  color: var(--fg);
+  border-color: var(--accent);
+}
+
+.custom-css-off[hidden] {
+  display: none;
+}
+
 .settings-block + .settings-block,
 .settings-row + .settings-row,
 .settings-block + .settings-row,

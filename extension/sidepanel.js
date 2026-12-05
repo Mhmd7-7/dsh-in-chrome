@@ -14,6 +14,7 @@ const els = Object.fromEntries([
   "target", "targetStatus", "activate", "session", "newSession", "model", "effortRow", "effortPills", "sendStatus",
   "showThinking", "thinkingHint",
   "refreshAll", "themePills", "cursorThemePills", "copyPairPath", "toggleTokenVis",
+  "customCssInput", "customCssClear", "customCssStatus", "customCssBox", "customCssActiveBadge", "customCssOff",
   "openSettings", "closeSettings", "settingsBody", "toggleSettings", "summaryTabDot", "summaryTabText", "summaryTabHost", "summaryTargetState", "summaryModelText", "pinActive", "visionBadge",
   "chatToolbar", "chatCount", "copyChat", "clearChat", "quickPrompts", "jumpBottom", "syncStatus",
   "activityBar", "activityText", "activityStop", "charCount", "keyboardHint", "composerHint", "setupAction",
@@ -63,6 +64,8 @@ let settingsOpener = null;
 let setupDestination = "";
 let uiTheme = "";
 let cursorTheme = "orange";
+let customCss = "";
+let customCssTimer = null;
 let showThinking = false;
 let sessionTasks = [];
 let taskActionPending = false;
@@ -269,6 +272,65 @@ function normalizeCursorTheme(value) {
   return value === "orange" || value === "blue" ? value : "orange";
 }
 
+const CUSTOM_CSS_LIMIT = 20_000;
+
+function customCssElement() {
+  let style = document.getElementById?.("dshCustomCss");
+  if (!style) {
+    style = document.createElement("style");
+    style.id = "dshCustomCss";
+    (document.head ?? document.documentElement)?.append?.(style);
+  }
+  return style;
+}
+
+// Panel-only stylesheet. CSS is inert data, so it cannot run script; the
+// recovery pill at the corner clears it if a rule hides the panel's own UI.
+function applyCustomCss(css) {
+  customCss = typeof css === "string" ? css : "";
+  const style = customCssElement();
+  if (style && style.textContent !== customCss) style.textContent = customCss;
+  const active = customCss.trim() !== "";
+  if (els.customCssActiveBadge) els.customCssActiveBadge.hidden = !active;
+  if (els.customCssOff) els.customCssOff.hidden = !active;
+  if (els.customCssInput && document.activeElement !== els.customCssInput && els.customCssInput.value !== customCss) {
+    els.customCssInput.value = customCss;
+  }
+  return active;
+}
+
+function setCustomCssStatus(text) {
+  if (els.customCssStatus && els.customCssStatus.textContent !== text) els.customCssStatus.textContent = text;
+}
+
+async function saveCustomCss() {
+  try {
+    await chrome.storage?.local?.set?.({ customCss });
+  } catch {
+    setCustomCssStatus("Could not save custom CSS.");
+    return;
+  }
+  setCustomCssStatus(customCss.trim() ? "Saved." : "");
+}
+
+function commitCustomCss(raw) {
+  const text = typeof raw === "string" ? raw : "";
+  if (text.length > CUSTOM_CSS_LIMIT) {
+    setCustomCssStatus(`Too long — ${CUSTOM_CSS_LIMIT.toLocaleString()} characters max.`);
+    return false;
+  }
+  applyCustomCss(text);
+  return true;
+}
+
+function queueCustomCssSave() {
+  clearTimeout(customCssTimer);
+  customCssTimer = setTimeout(() => {
+    customCssTimer = null;
+    void saveCustomCss();
+  }, 400);
+}
+
 // Two AI-mouse looks: the amber plane with a black beak, or the blue plane with a
 // pale beak. Only the panel stores this; the worker repaints the live cursor.
 function applyCursorTheme(theme, { save = false } = {}) {
@@ -307,14 +369,15 @@ function applyPastedBridgeJson(raw) {
 
 async function loadConfig() {
   // Direction is fixed to Auto by the panel markup. Ignore legacy manual choices.
-  const { origin, token, uiTheme: savedTheme, settingsCollapsed: savedCollapsed, showThinking: savedThinking, cursorTheme: savedCursorTheme } =
-    await chrome.storage.local.get(["origin", "token", "uiTheme", "settingsCollapsed", "showThinking", "cursorTheme"]);
+  const { origin, token, uiTheme: savedTheme, settingsCollapsed: savedCollapsed, showThinking: savedThinking, cursorTheme: savedCursorTheme, customCss: savedCustomCss } =
+    await chrome.storage.local.get(["origin", "token", "uiTheme", "settingsCollapsed", "showThinking", "cursorTheme", "customCss"]);
   const nextOrigin = typeof origin === "string" ? origin.replace(/\/+$/, "") : "";
   const nextToken = typeof token === "string" ? token : "";
   config = { origin: nextOrigin, token: nextToken, paired: LOCAL_BRIDGE_ORIGIN.test(nextOrigin) && nextToken.length >= 32 };
   els.origin.value = config.origin || "http://127.0.0.1:45917";
   applyTheme(savedTheme === "dark" || savedTheme === "light" ? savedTheme : "");
   applyCursorTheme(savedCursorTheme);
+  applyCustomCss(typeof savedCustomCss === "string" ? savedCustomCss : "");
   if (typeof savedCollapsed === "boolean") setSettingsCollapsed(savedCollapsed);
   else renderDrawers();
   setShowThinking(savedThinking === true);
@@ -2272,6 +2335,24 @@ els.cursorThemePills?.addEventListener("click", (event) => {
   applyCursorTheme(choice, { save: true });
   // Repaint the pinned cursor now instead of waiting for the next browser action.
   void runtime({ type: "cursor-theme", theme: cursorTheme }).catch(() => {});
+});
+els.customCssInput?.addEventListener("input", () => {
+  if (!commitCustomCss(els.customCssInput.value)) return;
+  setCustomCssStatus("");
+  queueCustomCssSave();
+});
+const clearCustomCss = () => {
+  commitCustomCss("");
+  if (els.customCssInput) els.customCssInput.value = "";
+  void saveCustomCss();
+};
+els.customCssClear?.addEventListener("click", clearCustomCss);
+els.customCssOff?.addEventListener("click", clearCustomCss);
+// A second panel on another tab should follow the same stylesheet.
+chrome.storage?.onChanged?.addListener?.((changes, area) => {
+  if (area !== "local" || !changes?.customCss) return;
+  const next = typeof changes.customCss.newValue === "string" ? changes.customCss.newValue : "";
+  if (next !== customCss) applyCustomCss(next);
 });
 els.refreshAll?.addEventListener("click", async () => {
   toggleClass(els.refreshAll, "spinning", true);

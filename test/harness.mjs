@@ -357,8 +357,8 @@ try {
     const initial = await state();
     assert.equal(initial.origin, pairing.origin);
     assert.equal(initial.connected, false);
-    assert.equal(initial.version, "0.7.5");
-    assert.equal(initial.extensionVersionOnDisk, "0.7.5", "the panel can spot a stale unpacked extension build");
+    assert.equal(initial.version, "0.7.6");
+    assert.equal(initial.extensionVersionOnDisk, "0.7.6", "the panel can spot a stale unpacked extension build");
     assert.ok(!JSON.stringify(initial).includes(pairing.token));
     const help = await callTool("browser_pairing");
     assert.ok(help.includes(pairing.origin) && help.includes(join(dshHome, "browser-bridge.json")));

@@ -395,6 +395,42 @@ test('the panel stores the chosen AI-mouse cursor theme and tells the worker', a
   assert.equal(run('cursorTheme'), 'orange');
 });
 
+test('custom panel CSS applies live, saves, and can be cleared from the corner switch', async () => {
+  assert.match(html, /<details id="customCssBox"[\s\S]*id="customCssInput"[\s\S]*id="customCssClear"/);
+  const storage = {};
+  const { elements, run } = mockPanel({ storage });
+
+  elements.get('customCssInput').value = ':root { --accent: #ff7a1a }';
+  elements.get('customCssInput').trigger('input');
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  assert.equal(storage.customCss, ':root { --accent: #ff7a1a }');
+  assert.equal(elements.get('dshCustomCss').textContent, ':root { --accent: #ff7a1a }', 'the panel document gets the stylesheet');
+  assert.equal(elements.get('customCssOff').hidden, false, 'the recovery switch appears while CSS is active');
+  assert.equal(elements.get('customCssActiveBadge').hidden, false);
+  assert.equal(elements.get('customCssStatus').textContent, 'Saved.');
+
+  // The pill clears CSS even when a rule hides the settings row itself.
+  elements.get('customCssOff').trigger('click');
+  await new Promise(setImmediate);
+  assert.equal(storage.customCss, '');
+  assert.equal(elements.get('dshCustomCss').textContent, '');
+  assert.equal(elements.get('customCssOff').hidden, true);
+  assert.equal(elements.get('customCssInput').value, '');
+
+  // Oversized input is refused instead of being applied or stored.
+  run(`commitCustomCss(${JSON.stringify('a'.repeat(20_001))})`);
+  assert.match(elements.get('customCssStatus').textContent, /characters max/);
+  assert.equal(storage.customCss, '');
+  assert.equal(elements.get('dshCustomCss').textContent, '');
+
+  // A saved stylesheet is restored when the panel opens.
+  storage.customCss = 'body { letter-spacing: 0 }';
+  await run('loadConfig()');
+  assert.equal(elements.get('dshCustomCss').textContent, 'body { letter-spacing: 0 }');
+  assert.equal(elements.get('customCssInput').value, 'body { letter-spacing: 0 }');
+  assert.equal(elements.get('customCssOff').hidden, false);
+});
+
 test('the panel warns when Chrome is still running an older unpacked extension build', async () => {
   const { elements, run, setExtensionVersion } = mockPanel();
   setExtensionVersion('0.7.0', '0.7.3');
