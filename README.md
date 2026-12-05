@@ -1,5 +1,7 @@
 # DSH in Chrome
 
+![The DSH in Chrome side panel, docked beside the page](docs/preview.png)
+
 A DeepSeek Harness conversation in Chrome's side panel, bound to one tab you choose. Every message carries that tab's URL, title, and visible text, and the agent can read, click, type, scroll, and screenshot it.
 
 Ask *"summarise this page"*, *"find the pricing table and read it out"*, or *"open the third result"* — the page is already in context, so you don't copy anything into the chat.
@@ -170,3 +172,9 @@ docs/                         acceptance checklist, implementation notes
 
 - [Acceptance checklist](docs/acceptance.md) — automated checks, the live Windows procedure, and what remains unverified.
 - [Implementation notes](docs/DETAIL.md) — bridge protocol, command lifecycle, and design decisions.
+- [Custom panel CSS](docs/custom-css.md) — the token layer to override, plus the black/orange example theme in [docs/themes](docs/themes/black-orange.css).
+
+## License
+
+[MIT](LICENSE). The bundled paper-plane cursor art (`extension/cursors/`) and the app icons are part of this repository and carry the same licence.
+

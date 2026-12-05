@@ -4,6 +4,11 @@
   "private": true,
   "type": "module",
   "description": "DSH in Chrome — use a DeepSeek Harness conversation beside a selected Chrome tab.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Mhmd7-7/dsh-in-chrome.git"
+  },
   "scripts": {
     "test": "node --check index.js && node --check extension/background.js && node --check extension/activity.js && node --check extension/sidepanel.js && node --check test/live-panel.mjs && node --check test/browser-workflow-live.mjs && node --check test/cursor-overlay-live.mjs && node --check test/lessons-fixture.mjs && node --check test/long-task-live.mjs && node test/harness.mjs && node --test test/extension-target-contract.test.mjs test/canvas-smoke.mjs",
     "test:long-task": "node test/long-task-live.mjs",
