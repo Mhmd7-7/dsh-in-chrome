@@ -80,7 +80,7 @@ $env:DSH_TEST_CHROME = "$env:LOCALAPPDATA\ms-playwright\chromium-1228\chrome-win
 $env:DSH_TEST_PLAYWRIGHT = "$env:APPDATA\npm\node_modules\rea-agents\node_modules\playwright-core"
 $env:DSH_TEST_FIXTURE = "http://127.0.0.1:<fixture-port>/a/"
 $env:DSH_TEST_ORACLE = "<printed oraclePath>"
-$env:DSH_TEST_PROVIDER = "google-antigravity"; $env:DSH_TEST_MODEL = "antigravity-gemini-3.8-flash"
+$env:DSH_TEST_PROVIDER = "<provider>"; $env:DSH_TEST_MODEL = "<model>"
 node test/live-panel.mjs
 ```
 
@@ -119,7 +119,7 @@ Run on 2026-11-30 with Playwright's bundled Chromium `149.0.7827.55`, the produc
 
 ## Results recorded in a live session
 
-Run on 2026-11-23 with Playwright's bundled Chromium `149.0.7827.55` (the disposition below records exactly what that proves) against the running DSH Desktop Host, a fresh [canvas fixture](<../test/canvas-server.mjs>), and DSH conversation model `google-antigravity` / `antigravity-gemini-3.8-flash`.
+Run on 2026-11-23 with Playwright's bundled Chromium `149.0.7827.55` (the disposition below records exactly what that proves) against the running DSH Desktop Host, a fresh [canvas fixture](<../test/canvas-server.mjs>), and a DSH conversation whose model is configured locally (`<provider>` / `<model>`).
 
 | Check | Status | Evidence |
 | --- | --- | --- |
