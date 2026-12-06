@@ -114,7 +114,6 @@ Run on 2026-11-30 with Playwright's bundled Chromium `149.0.7827.55`, the produc
 | Stop and cancellation | Pass | A real trusted click on the in-page **Stop** control aborted pending work, sent the exact `/command-stop`, and no later fixture action fired. |
 | Persistent AI mouse | Pass in headed Chromium | Extension-panel Start kept the worker debugger attached across a screenshot and native `mouseMoved` in an inaccessible iframe. The hover dispatched no press or click, invalidated the prior capture, and showed a pointer-transparent on-page cursor. Switching tabs released the extension’s lease and cleared the cursor. |
 | Debugging notice shifts viewport | Pass with mocked Chrome APIs | A height-only change after one-shot attachment sent no pointer input and released the debugger. The installed Chrome notice itself was not visually examined. |
-| Cisco lesson 1.4.7 Play button | Not run | The user's loaded extension was still 0.5.0; this workflow requires a reload and the new permissions. The selected Cisco tab was lesson 1.4.9, not 1.4.7. |
 | Installed Chrome (not Chromium) | Not run | The runner used Chrome for Testing/Chromium. A branded Chrome launch with the unpacked extension never produced the extension service worker, so manual **Reload** and permission approval are still required before observing Chrome's actual debugging notice or infobar behavior. |
 
 ## Results recorded in a live session
