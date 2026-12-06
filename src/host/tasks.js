@@ -5,6 +5,7 @@ import { HttpError } from "./bridge.js";
 
 const MAX_TASK_EVENTS = 80;
 const MAX_STORED_TERMINAL_TASKS = 50;
+const MAX_STORED_PAUSED_TASKS = 50;
 const DEFAULT_MAX_STAGNANT_CHECKS = 4;
 const MAX_STAGNANT_REWAITS = 2;
 export const ACTIVE_TASK_STATUSES = new Set(["running", "waiting", "waiting_for_tab"]);
@@ -94,6 +95,13 @@ export class TaskManager {
       .filter((task) => !ACTIVE_TASK_STATUSES.has(task.status) && task.status !== "paused")
       .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
     for (const stale of terminal.slice(MAX_STORED_TERMINAL_TASKS)) {
+      this.clearTimer(stale.id);
+      this.tasks.delete(stale.id);
+    }
+    const paused = [...this.tasks.values()]
+      .filter((task) => task.status === "paused")
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+    for (const stale of paused.slice(MAX_STORED_PAUSED_TASKS)) {
       this.clearTimer(stale.id);
       this.tasks.delete(stale.id);
     }
@@ -223,9 +231,16 @@ export class TaskManager {
     }
 
     const now = Date.now();
-    let task = input.taskId ? this.tasks.get(input.taskId) : this.activeTaskForSession(input.sessionId);
-    if (task && input.taskId && task.sessionId !== input.sessionId) {
+    const explicitTaskId = typeof input.taskId === "string" && input.taskId.trim() ? input.taskId.trim() : "";
+    let task = explicitTaskId ? this.tasks.get(explicitTaskId) : this.activeTaskForSession(input.sessionId);
+    if (explicitTaskId && !task) {
+      throw new Error(`Task "${explicitTaskId}" not found. Omit taskId to create a new task.`);
+    }
+    if (task && explicitTaskId && task.sessionId !== input.sessionId) {
       throw new Error("Task does not belong to this conversation.");
+    }
+    if (task && (task.status === "completed" || task.status === "cancelled")) {
+      throw new Error(`Cannot continue ${task.status} task "${task.id}". Omit taskId to create a new task.`);
     }
     const nextStep = String(input.step).trim();
     const nextCode = input.checkCode;
@@ -733,6 +748,12 @@ export class TaskManager {
       return { accepted: true, woken: true, ...(stagnant ? { stagnant: true } : {}), ...(missingReturn ? { invalidCheck: true } : {}) };
     } finally {
       this.inFlight.delete(task.id);
+      if (!this.disposed
+        && (task.status === "waiting" || task.status === "waiting_for_tab")
+        && Number.isFinite(task.nextCheckAt)
+        && !this.timers.has(task.id)) {
+        this.armTimer(task);
+      }
     }
   }
 

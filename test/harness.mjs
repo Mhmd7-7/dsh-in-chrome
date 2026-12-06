@@ -1754,6 +1754,81 @@ try {
     sseAbort.abort();
   });
 
+  await scenario("task_wait rejects unknown or terminal taskIds and pause-resume during in-flight check re-arms the timer", async () => {
+    // 1) Unknown explicit taskId throws instead of silently creating a different task
+    await assert.rejects(callTool("task_wait", {
+      taskId: "task_missing_9999",
+      step: "Unknown task",
+      waitingFor: "Nothing",
+      successCondition: "Never",
+      checkCode: "({ ready: false })",
+    }), /not found/i);
+
+    // 2) Continuing a completed or cancelled task throws instead of reviving it
+    const createdOut = await callTool("task_wait", {
+      step: "Lifecycle guard test",
+      waitingFor: "Completion",
+      successCondition: "Done",
+      checkCode: "({ ready: false })",
+      checkIntervalMs: 5_000,
+    });
+    const taskId = createdOut.match(/Task (task_[0-9a-f]+)/)?.[1];
+    assert.ok(taskId);
+    await callTool("task_complete", { taskId, outcome: "completed", summary: "Finished cleanly." });
+    await assert.rejects(callTool("task_wait", {
+      taskId,
+      step: "Should not revive",
+      waitingFor: "Never",
+      successCondition: "Never",
+      checkCode: "({ ready: false })",
+    }), /Cannot continue completed task/i);
+
+    // 3) Pause -> Resume while a check is in-flight re-arms the timer as soon as the old check exits
+    const raceOut = await callTool("task_wait", {
+      step: "In-flight pause-resume test",
+      waitingFor: "Ready state",
+      successCondition: "ready=true",
+      checkCode: "({ ready: false })",
+      checkIntervalMs: 5_000,
+    });
+    const raceId = raceOut.match(/Task (task_[0-9a-f]+)/)?.[1];
+    assert.ok(raceId);
+    // Start a manual check and hold its browser command in flight while pausing & resuming
+    const inFlightCheck = post("/task-check-now", { taskId: raceId });
+    const firstPoll = expect(await request("/poll?protocol=2"), 200).body;
+    assert.equal(firstPoll.type, "command");
+    assert.equal(firstPoll.op, "task_check");
+
+    expect(await post("/task-pause", { taskId: raceId }), 200);
+    expect(await post("/task-resume", { taskId: raceId }), 200);
+    // Let the microtask runCheck("resume") hit the in_flight guard, then finish the first check
+    await delay(15);
+    expect(await post("/result", {
+      id: firstPoll.id,
+      ok: true,
+      data: { tabId: TAB.id, url: TAB.url, title: TAB.title, value: { ready: false, summary: "stale check" } },
+    }), 200);
+    await inFlightCheck;
+
+    // The finally block must have re-armed a timer so the resumed check runs promptly (~50ms) without needing /hello
+    const followPoll = expect(await request("/poll?protocol=2"), 200).body;
+    assert.equal(followPoll.type, "command", "resumed check must be re-armed automatically after in-flight exit");
+    assert.equal(followPoll.op, "task_check");
+    expect(await post("/result", {
+      id: followPoll.id,
+      ok: true,
+      data: { tabId: TAB.id, url: TAB.url, title: TAB.title, value: { ready: false, summary: "post-resume check ran" } },
+    }), 200);
+    expect(await post("/task-cancel", { taskId: raceId }), 200);
+    await assert.rejects(callTool("task_wait", {
+      taskId: raceId,
+      step: "Should not revive cancelled",
+      waitingFor: "Never",
+      successCondition: "Never",
+      checkCode: "({ ready: false })",
+    }), /Cannot continue cancelled task/i);
+  });
+
   console.log(`\n${passed} Host contract scenarios passed (isolated loopback; no real Chrome, DSH session, or model call).`);
 } finally {
   try {

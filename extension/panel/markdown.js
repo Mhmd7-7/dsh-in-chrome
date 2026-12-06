@@ -213,12 +213,15 @@ function appendMultilineText(parent, lines, rich) {
 
 function splitTableCells(line) {
   let trimmed = line.trim();
+  const hasLeadingPipe = trimmed.startsWith("|");
+  const hasTrailingPipe = trimmed.endsWith("|") && !/(^|[^\\])\\\|$/.test(trimmed);
   if (!trimmed.includes("|")) return null;
-  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|") && !/(^|[^\\])\\\|$/.test(trimmed)) trimmed = trimmed.slice(0, -1);
+  if (hasLeadingPipe) trimmed = trimmed.slice(1);
+  if (hasTrailingPipe) trimmed = trimmed.slice(0, -1);
   const cells = [];
   let current = "";
   let inCode = false;
+  let sawInnerPipe = false;
   for (let i = 0; i < trimmed.length; i += 1) {
     const ch = trimmed[i];
     if (ch === "\\" && !inCode && trimmed[i + 1] === "|") {
@@ -228,6 +231,7 @@ function splitTableCells(line) {
     }
     if (ch === "`") inCode = !inCode;
     if (ch === "|" && !inCode) {
+      sawInnerPipe = true;
       cells.push(current.trim());
       current = "";
       continue;
@@ -235,7 +239,8 @@ function splitTableCells(line) {
     current += ch;
   }
   cells.push(current.trim());
-  return cells.length >= 2 ? cells : null;
+  if (cells.length >= 2) return cells;
+  return (hasLeadingPipe || hasTrailingPipe || sawInnerPipe) && cells.length === 1 && cells[0] !== "" ? cells : null;
 }
 
 function tableAlignments(line, columnCount) {
@@ -429,23 +434,25 @@ export function splitCodeFences(text) {
 
 export function renderRichMessage(parent, text, { copyLabel = "Copy", copiedLabel = "Copied", flashCopy } = {}) {
   for (const segment of splitCodeFences(text)) {
-    if (segment.type === "prose") {
-      appendMarkdownProse(parent, segment.text);
+    if (segment.type === "text") {
+      appendMarkdownProse(parent, segment.content);
       continue;
     }
+    const codeText = String(segment.content ?? "").replace(/\n$/, "");
+    const lang = segment.language || "";
     const pre = document.createElement("pre");
     pre.setAttribute?.("dir", "ltr");
     const code = document.createElement("code");
     code.setAttribute?.("dir", "ltr");
-    highlightCodeInto(code, segment.code, segment.lang);
+    highlightCodeInto(code, codeText, lang);
     pre.append(code);
-    if (segment.lang) {
+    if (lang) {
       const langBadge = document.createElement("span");
       langBadge.className = "code-lang";
-      langBadge.textContent = segment.lang;
+      langBadge.textContent = lang;
       pre.append(langBadge);
     }
-    if (segment.code && flashCopy) {
+    if (codeText && flashCopy) {
       const copyBtn = document.createElement("button");
       copyBtn.type = "button";
       copyBtn.className = "code-copy";
@@ -453,7 +460,7 @@ export function renderRichMessage(parent, text, { copyLabel = "Copy", copiedLabe
       copyBtn.title = "Copy code";
       copyBtn.addEventListener("click", (event) => {
         event.stopPropagation();
-        flashCopy(copyBtn, segment.code, copyLabel, copiedLabel);
+        flashCopy(copyBtn, codeText, copyLabel, copiedLabel);
       });
       pre.append(copyBtn);
     }

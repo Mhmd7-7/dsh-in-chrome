@@ -493,18 +493,18 @@ async function saveCustomCss() {
   try {
     await chrome.storage?.local?.set?.({ customCss, customCssEnabled });
   } catch {
-    setCustomCssStatus("Could not save custom CSS.");
+    setCustomCssStatus(t("customCssSaveFailed"));
     return;
   }
   if (!customCss.trim()) setCustomCssStatus("");
-  else setCustomCssStatus(customCssEnabled ? "Saved." : t("pausedCssStatus"));
+  else setCustomCssStatus(customCssEnabled ? t("saved") : t("pausedCssStatus"));
 }
 
 function commitCustomCss(raw) {
   const text = typeof raw === "string" ? raw : "";
   updateCustomCssCount(text);
   if (text.length > CUSTOM_CSS_LIMIT) {
-    setCustomCssStatus(`Too long — ${CUSTOM_CSS_LIMIT.toLocaleString()} characters max.`);
+    setCustomCssStatus(t("customCssTooLong", { max: CUSTOM_CSS_LIMIT.toLocaleString() }));
     return false;
   }
   if (text.trim()) customCssEnabled = true;
@@ -3071,16 +3071,22 @@ let copyChatTimer = null;
 els.copyChat?.addEventListener("click", async () => {
   const rows = sessionId ? visibleRows(activeChat().rows) : [];
   if (!rows.length) return;
-  const speaker = (kind) => ({ user: "You", error: "Error", thinking: "Thinking", note: "Note", "task-event": "Task" })[kind] ?? "DSH";
+  const speaker = (kind) => ({
+    user: t("speakerUser"),
+    error: t("speakerError"),
+    thinking: t("speakerThinking"),
+    note: t("speakerNote"),
+    "task-event": t("speakerTask"),
+  })[kind] ?? "DSH";
   const formatted = rows
     .map((row) => `**${speaker(row.kind)}:**\n${row.text}`)
     .join("\n\n---\n\n");
   if (!await copyText(formatted)) return;
   clearTimeout(copyChatTimer);
-  els.copyChat.textContent = "Copied";
+  els.copyChat.textContent = t("copied");
   copyChatTimer = setTimeout(() => {
     copyChatTimer = null;
-    els.copyChat.textContent = "Copy chat";
+    els.copyChat.textContent = t("copyChat");
   }, 1400);
 });
 els.clearChat?.addEventListener("click", () => {

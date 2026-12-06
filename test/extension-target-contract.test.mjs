@@ -2294,4 +2294,53 @@ test('quick inline popovers switch tabs and models without covering chat, and Ar
   assert.equal(elements.get('activityText').textContent, 'بانتظار رد DSH…');
   run('activeChat().pending = null; activeChat().rows = [{ kind: "user", text: "مرحبا" }]; updateChatToolbar();');
   assert.equal(elements.get('chatCount').textContent, 'رسالة واحدة');
+
+  // Arabic Copy chat keeps Arabic button labels and Arabic speaker headings, and custom CSS status is localized
+  let copiedMarkdown = '';
+  run('globalThis.navigator = { clipboard: { writeText: async (txt) => { globalThis.__copied = txt; } } };');
+  await elements.get('copyChat').trigger('click');
+  copiedMarkdown = run('globalThis.__copied');
+  assert.match(copiedMarkdown, /^\*\*أنت:\*\*\nمرحبا$/);
+  assert.equal(elements.get('copyChat').textContent, 'تم النسخ');
+  await run('customCss = "body { color: red; }"; customCssEnabled = true; saveCustomCss()');
+  assert.equal(elements.get('customCssStatus').textContent, 'تم الحفظ.');
+});
+
+test('markdown.js renderRichMessage renders prose, fenced code blocks, and single-column tables cleanly', async () => {
+  const { renderRichMessage } = await import('../extension/panel/markdown.js');
+  const prevDoc = globalThis.document;
+  const makeNode = (tag) => {
+    const node = {
+      tag,
+      className: '',
+      textContent: '',
+      children: [],
+      attributes: {},
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      append(...items) {
+        for (const item of items) {
+          this.children.push(item);
+          this.textContent += typeof item === 'string' ? item : (item.textContent ?? '');
+        }
+      },
+      addEventListener() {},
+    };
+    return node;
+  };
+  globalThis.document = {
+    createElement: makeNode,
+    createTextNode: (text) => ({ tag: '#text', textContent: String(text) }),
+  };
+  try {
+    const root = makeNode('div');
+    renderRichMessage(root, 'Hello **world**\n\n| Item |\n| --- |\n| Alpha |\n\n```js\nconst x = 1;\n```');
+    const pre = root.children.find((c) => c.tag === 'pre');
+    const tableWrap = root.children.find((c) => c.className === 'message-table-scroll');
+    const para = root.children.find((c) => c.tag === 'p');
+    assert.ok(para && para.textContent.includes('Hello world'), 'prose segment is rendered');
+    assert.ok(tableWrap && tableWrap.textContent.includes('Item') && tableWrap.textContent.includes('Alpha'), 'single-column table is parsed');
+    assert.ok(pre && pre.textContent.includes('const x = 1;') && pre.textContent.includes('js'), 'code block and language badge are rendered');
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });
