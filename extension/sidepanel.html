@@ -23,43 +23,86 @@
       </div>
       <div class="bar-actions">
         <!-- Recovery path: custom CSS can hide the settings row itself. -->
-        <button id="customCssOff" class="custom-css-off" type="button" hidden title="Custom CSS is active — click to turn it off">CSS on</button>
-        <button id="refreshAll" class="icon-btn" type="button" title="Refresh connection, tabs and conversations" aria-label="Refresh connection, tabs and conversations">
+        <button id="customCssOff" class="custom-css-off" type="button" hidden data-i18n="cssOn" data-i18n-title="cssOnTitle" title="Custom CSS is active — click to pause it without deleting your styles">CSS on</button>
+        <button id="quickNewSession" class="icon-btn" type="button" disabled data-i18n-title="newChatQuickTitle" title="New DSH conversation" aria-label="New DSH conversation">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 3.25v9.5M3.25 8h9.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+        </button>
+        <button id="refreshAll" class="icon-btn" type="button" data-i18n-title="refreshTitle" title="Refresh connection, tabs and conversations" aria-label="Refresh connection, tabs and conversations">
           <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
             <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.68M13.5 2.75v2.75h-2.75" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
         </button>
-        <button id="openSettings" class="ghost settings-btn" type="button" title="All settings (tab, conversation, model, theme, and connection)" aria-expanded="false" aria-controls="settingsBody">
+        <button id="openSettings" class="ghost settings-btn" type="button" data-i18n-title="settingsTitle" title="All settings (tab, conversation, model, safety, theme, and connection)" aria-expanded="false" aria-controls="settingsBody">
           <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
             <circle cx="8" cy="8" r="2.1" fill="none" stroke="currentColor" stroke-width="1.4" />
             <path d="M6.7 2.1h2.6l.35 1.55c.42.14.81.34 1.16.6l1.5-.55 1.3 2.25-1.18 1.04c.05.33.07.67.07 1.01s-.02.68-.07 1.01l1.18 1.04-1.3 2.25-1.5-.55c-.35.26-.74.46-1.16.6L9.3 13.9H6.7l-.35-1.55a4.6 4.6 0 0 1-1.16-.6l-1.5.55-1.3-2.25 1.18-1.04A5.1 5.1 0 0 1 3.5 8c0-.34.02-.68.07-1.01L2.39 5.95l1.3-2.25 1.5.55c.35-.26.74-.46 1.16-.6L6.7 2.1Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
           </svg>
-          <span>Settings</span>
+          <span data-i18n="settings">Settings</span>
         </button>
       </div>
     </header>
 
     <div class="context-shell">
-      <button id="toggleSettings" class="context-summary" type="button" aria-label="Settings summary" aria-describedby="summaryTab summaryModel" aria-expanded="false" aria-controls="settingsBody" title="Open settings">
-        <span class="summary-item" id="summaryTab">
-          <span class="summary-label">Target tab</span>
-          <span class="summary-value">
-            <span class="pill-dot" id="summaryTabDot" aria-hidden="true"></span>
-            <bdi class="summary-text" id="summaryTabText">No tab pinned</bdi>
+      <div class="context-bar-row">
+        <button id="toggleSettings" class="context-summary" type="button" aria-label="Settings summary" aria-describedby="summaryTab summaryModel" aria-expanded="false" aria-controls="settingsBody" title="Open settings">
+          <span class="summary-item" id="summaryTab">
+            <span class="summary-label" data-i18n="targetTab">Target tab</span>
+            <span class="summary-value">
+              <span class="pill-dot" id="summaryTabDot" aria-hidden="true"></span>
+              <bdi class="summary-text" id="summaryTabText">No tab pinned</bdi>
+            </span>
+            <bdi id="summaryTabHost" class="summary-host" hidden></bdi>
+            <span id="summaryTargetState" class="summary-target-state" hidden></span>
           </span>
-          <bdi id="summaryTabHost" class="summary-host" hidden></bdi>
-          <span id="summaryTargetState" class="summary-target-state" hidden></span>
-        </span>
-        <span class="summary-item" id="summaryModel">
-          <span class="summary-label">Model</span>
-          <bdi class="summary-text" id="summaryModelText">No model</bdi>
-        </span>
-        <span class="summary-control" aria-hidden="true">
-          <svg class="ico summary-chevron" viewBox="0 0 16 16">
-            <path d="M4.25 6.25 8 10l3.75-3.75" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-        </span>
-      </button>
+          <span class="summary-item" id="summaryModel">
+            <span class="summary-label" data-i18n="model">Model</span>
+            <bdi class="summary-text" id="summaryModelText">No model</bdi>
+          </span>
+          <span class="summary-control" aria-hidden="true">
+            <svg class="ico summary-chevron" viewBox="0 0 16 16">
+              <path d="M4.25 6.25 8 10l3.75-3.75" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+        </button>
+        <div class="context-quick-btns">
+          <button id="quickTabBtn" class="icon-btn quick-picker-trigger" type="button" aria-expanded="false" aria-controls="quickTabPopover" data-i18n-title="quickTabTitle" title="Quick switch target tab" aria-label="Quick switch target tab">
+            <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
+              <rect x="2" y="3" width="12" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.4" />
+              <path d="M2 6.25h12" fill="none" stroke="currentColor" stroke-width="1.4" />
+            </svg>
+          </button>
+          <button id="quickModelBtn" class="icon-btn quick-picker-trigger" type="button" aria-expanded="false" aria-controls="quickModelPopover" data-i18n-title="quickModelTitle" title="Quick switch model &amp; reasoning effort" aria-label="Quick switch model &amp; reasoning effort">
+            <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M8 2.25 13 5v6l-5 2.75L3 11V5l5-2.75Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+              <circle cx="8" cy="8" r="1.5" fill="none" stroke="currentColor" />
+            </svg>
+          </button>
+          <button id="summaryActivate" class="chip-btn warn-btn summary-activate-btn" type="button" hidden data-i18n="activate" data-i18n-title="activateTitle" title="Switch Chrome to the pinned tab">Activate</button>
+        </div>
+      </div>
+      <section id="quickTabPopover" class="quick-popover" hidden aria-label="Switch target tab">
+        <div class="quick-popover-head">
+          <span class="quick-popover-title" data-i18n="quickPickerTabsTitle">Switch target tab</span>
+          <button id="quickPinActive" class="chip-btn" type="button" data-i18n="useActive">Use active</button>
+        </div>
+        <div id="quickTabList" class="quick-popover-list" role="listbox" aria-label="Available tabs"></div>
+      </section>
+      <section id="quickModelPopover" class="quick-popover" hidden aria-label="Switch model &amp; reasoning effort">
+        <div class="quick-popover-head">
+          <span class="quick-popover-title" data-i18n="quickPickerModelsTitle">Switch model &amp; reasoning effort</span>
+        </div>
+        <div id="quickEffortRow" class="quick-popover-effort" hidden>
+          <span class="effort-label" data-i18n="reasoningEffort">Reasoning effort</span>
+          <div id="quickEffortPills" class="effort-pills" role="group" aria-label="Reasoning effort"></div>
+        </div>
+        <div id="quickModelList" class="quick-popover-list" role="listbox" aria-label="Available models"></div>
+      </section>
+      <div id="mouseNotice" class="mouse-notice" hidden role="status">
+        <span id="mouseNoticeText" class="mouse-notice-text"></span>
+        <button id="mouseRestart" class="chip-btn" type="button" data-i18n="mouseRestart">Restart AI mouse</button>
+      </div>
     </div>
 
     <div class="panel-main">
@@ -67,14 +110,14 @@
         <section id="settingsBody" class="settings" hidden aria-labelledby="settingsTitle">
           <div class="settings-head">
             <div class="settings-head-copy">
-              <h2 id="settingsTitle" class="drawer-title">Settings</h2>
+              <h2 id="settingsTitle" class="drawer-title" data-i18n="settings">Settings</h2>
             </div>
-            <button id="closeSettings" class="settings-done-btn" type="button" title="Close settings" aria-label="Close settings">Done</button>
+            <button id="closeSettings" class="settings-done-btn" type="button" title="Close settings" aria-label="Close settings" data-i18n="done">Done</button>
           </div>
 
           <div class="settings-content">
             <div class="settings-section">
-              <div class="settings-section-label">Workspace</div>
+              <div class="settings-section-label" data-i18n="sectionWorkspace">Workspace</div>
               <div class="settings-group">
                 <div class="settings-block">
                   <div class="setting-header">
@@ -85,11 +128,11 @@
                           <path d="M2 6.25h12" fill="none" stroke="currentColor" stroke-width="1.4" />
                         </svg>
                       </span>
-                      <span class="setting-title">Target tab</span>
+                      <span class="setting-title" data-i18n="sectionTab">Target tab</span>
                     </label>
                     <div class="control-actions">
-                      <button id="pinActive" class="chip-btn" type="button" title="Use the active web tab in this Chrome window" aria-describedby="targetGroupHint">Use active</button>
-                      <button id="activate" class="chip-btn warn-btn" type="button" hidden>Activate</button>
+                      <button id="pinActive" class="chip-btn" type="button" data-i18n="useActive" data-i18n-title="useActiveTitle" title="Use the active web tab in this Chrome window" aria-describedby="targetGroupHint">Use active</button>
+                      <button id="activate" class="chip-btn warn-btn" type="button" hidden data-i18n="activate">Activate</button>
                     </div>
                   </div>
                   <div class="select-wrap">
@@ -99,7 +142,7 @@
                     </svg>
                   </div>
                   <p id="targetStatus" class="setting-meta" role="status">Choose which tab DSH can control.</p>
-                  <p id="targetGroupHint" class="setting-subnote">Only the selected tab is controlled (marked with a blue DSH group).</p>
+                  <p id="targetGroupHint" class="setting-subnote" data-i18n="targetGroupHint">Only the selected tab is controlled (marked with a blue DSH group).</p>
                 </div>
 
                 <div class="settings-block">
@@ -110,13 +153,13 @@
                           <path d="M3 4.25A1.75 1.75 0 0 1 4.75 2.5h6.5A1.75 1.75 0 0 1 13 4.25v5A1.75 1.75 0 0 1 11.25 11H6.5L3.5 13.5V11A1.5 1.5 0 0 1 3 9.75v-5.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
                         </svg>
                       </span>
-                      <span class="setting-title">Conversation</span>
+                      <span class="setting-title" data-i18n="sectionConversation">Conversation</span>
                     </label>
-                    <button id="newSession" class="chip-btn" type="button" disabled title="Create a new DSH conversation">
+                    <button id="newSession" class="chip-btn" type="button" disabled data-i18n-title="newBtnTitle" title="Create a new DSH conversation">
                       <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
                         <path d="M8 3.5v9M3.5 8h9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
                       </svg>
-                      <span>New</span>
+                      <span data-i18n="newBtn">New</span>
                     </button>
                   </div>
                   <div class="select-wrap">
@@ -136,9 +179,9 @@
                           <circle cx="8" cy="8" r="1.5" fill="none" stroke="currentColor" />
                         </svg>
                       </span>
-                      <span class="setting-title">Model</span>
+                      <span class="setting-title" data-i18n="sectionModel">Model</span>
                     </label>
-                    <span id="visionBadge" class="badge" hidden>Vision</span>
+                    <span id="visionBadge" class="badge" hidden data-i18n="visionBadge">Vision</span>
                   </div>
                   <div class="select-wrap">
                     <select id="model" disabled><option value="">No model available</option></select>
@@ -147,7 +190,7 @@
                     </svg>
                   </div>
                   <div id="effortRow" class="effort-row" hidden>
-                    <span class="effort-label">Reasoning effort</span>
+                    <span class="effort-label" data-i18n="reasoningEffort">Reasoning effort</span>
                     <div id="effortPills" class="effort-pills" role="group" aria-label="Reasoning effort"></div>
                   </div>
                 </div>
@@ -155,8 +198,28 @@
             </div>
 
             <div class="settings-section">
-              <div class="settings-section-label">Preferences</div>
+              <div class="settings-section-label" data-i18n="sectionPreferences">Preferences</div>
               <div class="settings-group">
+                <div class="settings-row">
+                  <div class="setting-row-copy">
+                    <span class="setting-ico" aria-hidden="true">
+                      <svg class="ico" viewBox="0 0 16 16">
+                        <circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.35" />
+                        <path d="M2.6 8h10.8M8 2.5c1.6 1.5 2.4 3.4 2.4 5.5S9.6 12 8 13.5M8 2.5C6.4 4 5.6 5.9 5.6 8s.8 4 2.4 5.5" fill="none" stroke="currentColor" stroke-width="1.2" />
+                      </svg>
+                    </span>
+                    <div class="setting-text">
+                      <span class="setting-title" data-i18n="language">Language</span>
+                      <span class="setting-desc">UI language &amp; layout</span>
+                    </div>
+                  </div>
+                  <div id="langPills" class="effort-pills theme-pills" role="group" aria-label="Language">
+                    <button type="button" class="effort-pill lang-pill active" data-lang-choice="" aria-pressed="true" data-i18n="langAuto">Auto</button>
+                    <button type="button" class="effort-pill lang-pill" data-lang-choice="en" aria-pressed="false">EN</button>
+                    <button type="button" class="effort-pill lang-pill" data-lang-choice="ar" aria-pressed="false">العربية</button>
+                  </div>
+                </div>
+
                 <div class="settings-row">
                   <div class="setting-row-copy">
                     <span class="setting-ico" aria-hidden="true">
@@ -166,14 +229,14 @@
                       </svg>
                     </span>
                     <div class="setting-text">
-                      <span class="setting-title">Theme</span>
+                      <span class="setting-title" data-i18n="theme">Theme</span>
                       <span class="setting-desc">Panel color mode</span>
                     </div>
                   </div>
                   <div id="themePills" class="effort-pills theme-pills" role="group" aria-label="Theme">
                     <button type="button" class="effort-pill theme-pill active" data-theme-choice="" aria-pressed="true">Auto</button>
-                    <button type="button" class="effort-pill theme-pill" data-theme-choice="light" aria-pressed="false">Light</button>
-                    <button type="button" class="effort-pill theme-pill" data-theme-choice="dark" aria-pressed="false">Dark</button>
+                    <button type="button" class="effort-pill theme-pill" data-theme-choice="light" aria-pressed="false" data-i18n="themeLight">Light</button>
+                    <button type="button" class="effort-pill theme-pill" data-theme-choice="dark" aria-pressed="false" data-i18n="themeDark">Dark</button>
                   </div>
                 </div>
 
@@ -185,16 +248,16 @@
                       </svg>
                     </span>
                     <div class="setting-text">
-                      <span class="setting-title">Mouse cursor</span>
+                      <span class="setting-title" data-i18n="mouseCursor">Mouse cursor</span>
                       <span class="setting-desc">AI mouse pointer color</span>
                     </div>
                   </div>
                   <div id="cursorThemePills" class="effort-pills theme-pills cursor-theme-pills" role="group" aria-label="AI mouse cursor color">
                     <button type="button" class="effort-pill cursor-theme-pill active" data-cursor-theme="orange" aria-pressed="true">
-                      <span class="cursor-swatch" data-swatch="orange" aria-hidden="true"></span>Orange
+                      <span class="cursor-swatch" data-swatch="orange" aria-hidden="true"></span><span data-i18n="cursorOrange">Orange</span>
                     </button>
                     <button type="button" class="effort-pill cursor-theme-pill" data-cursor-theme="blue" aria-pressed="false">
-                      <span class="cursor-swatch" data-swatch="blue" aria-hidden="true"></span>Blue
+                      <span class="cursor-swatch" data-swatch="blue" aria-hidden="true"></span><span data-i18n="cursorBlue">Blue</span>
                     </button>
                   </div>
                 </div>
@@ -207,17 +270,28 @@
                       </svg>
                     </span>
                     <span class="setting-text">
-                      <span class="setting-title">Custom CSS</span>
+                      <span class="setting-title" data-i18n="customCss">Custom CSS</span>
                       <span id="customCssHint" class="setting-desc">Restyle this panel only</span>
                     </span>
                     <span class="custom-css-badge" id="customCssActiveBadge" hidden>Active</span>
                   </summary>
                   <div class="custom-css-body">
+                    <div class="css-presets" id="customCssPresets" role="group" aria-label="Custom CSS presets">
+                      <span class="css-presets-label" data-i18n="customCssPresetsLabel">Presets:</span>
+                      <button type="button" class="chip-btn" data-css-preset="black-orange">Black / Orange</button>
+                      <button type="button" class="chip-btn" data-css-preset="compact">Compact</button>
+                      <button type="button" class="chip-btn" data-css-preset="high-contrast">High Contrast</button>
+                    </div>
                     <label class="visually-hidden" for="customCssInput">Custom panel CSS</label>
-                    <textarea id="customCssInput" rows="5" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="customCssHint" placeholder=":root { --accent: #ff7a1a; }"></textarea>
+                    <textarea id="customCssInput" rows="5" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="customCssHint" placeholder="body { --accent: #ff7a1a; }"></textarea>
                     <div class="custom-css-actions">
                       <span id="customCssStatus" class="hint" role="status"></span>
-                      <button id="customCssClear" class="chip-btn" type="button">Clear</button>
+                      <span id="customCssCount" class="hint custom-css-count">0 / 20,000</span>
+                      <div class="custom-css-btns">
+                        <button id="customCssEnable" class="chip-btn" type="button" hidden data-i18n="customCssEnable">Enable CSS</button>
+                        <button id="customCssUndo" class="chip-btn" type="button" hidden data-i18n="customCssUndo">Undo</button>
+                        <button id="customCssClear" class="chip-btn" type="button" data-i18n="customCssClear">Clear</button>
+                      </div>
                     </div>
                   </div>
                 </details>
@@ -231,7 +305,7 @@
                       </svg>
                     </span>
                     <div class="setting-text">
-                      <span class="setting-title">Show thinking</span>
+                      <span class="setting-title" data-i18n="showThinking">Show thinking</span>
                       <span id="thinkingHint" class="setting-desc">Show reasoning above replies</span>
                     </div>
                   </div>
@@ -244,7 +318,60 @@
             </div>
 
             <div class="settings-section">
-              <div class="settings-section-label">Connection</div>
+              <div class="settings-section-label" data-i18n="sectionSafety">Safety &amp; privacy</div>
+              <div class="settings-group">
+                <label class="settings-row settings-toggle-row" for="readOnlyToggle">
+                  <div class="setting-row-copy">
+                    <span class="setting-ico" aria-hidden="true">
+                      <svg class="ico" viewBox="0 0 16 16">
+                        <path d="M8 2 13 4v3.8c0 3.1-2.1 5.4-5 6.2-2.9-.8-5-3.1-5-6.2V4l5-2Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                      </svg>
+                    </span>
+                    <div class="setting-text">
+                      <span class="setting-title" data-i18n="readOnlyMode">Read-only mode</span>
+                      <span id="readOnlyHint" class="setting-desc" data-i18n="readOnlyHint">Blocks clicking, typing, navigating, JS, and extension changes</span>
+                    </div>
+                  </div>
+                  <span class="vision">
+                    <input id="readOnlyToggle" type="checkbox" aria-describedby="readOnlyHint" />
+                    <span class="switch" aria-hidden="true"></span>
+                  </span>
+                </label>
+
+                <label class="settings-row settings-toggle-row" for="allowPasswordsToggle">
+                  <div class="setting-row-copy">
+                    <span class="setting-ico" aria-hidden="true">
+                      <svg class="ico" viewBox="0 0 16 16">
+                        <rect x="3.2" y="7" width="9.6" height="6.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.35" />
+                        <path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                      </svg>
+                    </span>
+                    <div class="setting-text">
+                      <span class="setting-title" data-i18n="allowPasswords">Allow typing in password fields</span>
+                      <span id="allowPasswordsHint" class="setting-desc" data-i18n="allowPasswordsHint">Off by default so passwords stay manual.</span>
+                    </div>
+                  </div>
+                  <span class="vision">
+                    <input id="allowPasswordsToggle" type="checkbox" aria-describedby="allowPasswordsHint" />
+                    <span class="switch" aria-hidden="true"></span>
+                  </span>
+                </label>
+
+                <div class="settings-block">
+                  <div class="setting-header">
+                    <label class="setting-title-wrap" for="blockedDomainsInput">
+                      <span class="setting-title" data-i18n="blockedDomains">Blocked domains</span>
+                    </label>
+                    <span id="blockedDomainsStatus" class="hint" role="status"></span>
+                  </div>
+                  <textarea id="blockedDomainsInput" class="blocked-domains-input" rows="2" spellcheck="false" autocapitalize="off" autocomplete="off" data-i18n-placeholder="blockedDomainsPlaceholder" placeholder="bank.example.com&#10;paypal.com"></textarea>
+                  <p class="setting-subnote" data-i18n="blockedDomainsHint">One domain per line. Tabs on these domains cannot be pinned or navigated to.</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-section">
+              <div class="settings-section-label" data-i18n="sectionConnection">Connection</div>
               <div class="settings-group">
                 <div class="settings-row">
                   <div class="setting-row-copy">
@@ -261,24 +388,28 @@
                       <span id="pairOriginPreview" class="setting-desc">Local bridge not configured</span>
                     </div>
                   </div>
-                  <button id="togglePair" class="chip-btn" type="button" title="Pairing settings" aria-expanded="false" aria-controls="pairForm">Configure</button>
+                  <button id="togglePair" class="chip-btn" type="button" title="Pairing settings" aria-expanded="false" aria-controls="pairForm" data-i18n="configure">Configure</button>
                 </div>
 
                 <form id="pairForm" class="pair-inline" hidden aria-labelledby="pairTitle" novalidate>
                   <div class="pair-head">
                     <div>
                       <h3 id="pairTitle" class="pair-subtitle">Connect to DSH</h3>
-                      <p class="hint">Paste bridge JSON or details from <code>%USERPROFILE%\.dsh\browser-bridge.json</code>.</p>
+                      <p class="hint">Import or paste details from <code id="pairFilePath">%USERPROFILE%\.dsh\browser-bridge.json</code>.</p>
                     </div>
-                    <button id="copyPairPath" class="chip-btn" type="button" title="Copy the default pairing file path">Copy path</button>
+                    <div class="pair-head-actions">
+                      <button id="importPairFile" class="chip-btn" type="button" data-i18n="importFile" title="Import browser-bridge.json directly">Import file</button>
+                      <input id="pairFileInput" type="file" accept=".json,application/json" hidden />
+                      <button id="copyPairPath" class="chip-btn" type="button" data-i18n="copyPath" title="Copy the default pairing file path">Copy path</button>
+                    </div>
                   </div>
                   <div class="field-grid">
                     <div class="field">
-                      <label for="origin">Bridge URL</label>
+                      <label for="origin" data-i18n="bridgeUrl">Bridge URL</label>
                       <input id="origin" type="url" placeholder="http://127.0.0.1:45917" spellcheck="false" autocomplete="off" />
                     </div>
                     <div class="field">
-                      <label for="token">Token</label>
+                      <label for="token" data-i18n="token">Token</label>
                       <div class="input-with-btn">
                         <input id="token" type="password" placeholder="Paste hex token or bridge JSON" spellcheck="false" autocomplete="off" />
                         <button id="toggleTokenVis" class="icon-btn inline-eye" type="button" title="Show or hide token" aria-label="Show token" aria-pressed="false" aria-controls="token">
@@ -291,31 +422,12 @@
                     </div>
                   </div>
                   <div class="row pair-actions">
-                    <button id="save" class="primary pair-save-btn" type="submit">Save and connect</button>
+                    <button id="save" class="primary pair-save-btn" type="submit" data-i18n="saveConnect">Save and connect</button>
                     <p id="pairMsg" class="hint" role="status"></p>
                   </div>
                 </form>
               </div>
             </div>
-
-            <!-- Direction stays automatic for the composer and transcript. -->
-            <details class="control-card direction-settings" hidden>
-              <summary>Chat box direction</summary>
-              <div class="direction-fields">
-                <label for="chatDirection">Reading direction</label>
-                <select id="chatDirection" aria-describedby="directionHint">
-                  <option value="auto" selected>Auto</option>
-                  <option value="rtl">RTL</option>
-                  <option value="ltr">LTR</option>
-                </select>
-                <div class="direction-options" role="group" aria-label="Direction options" aria-describedby="directionHint">
-                  <label><input id="smartBidi" type="checkbox" checked disabled /> Smart bidi</label>
-                  <label><input id="alsoMessageText" type="checkbox" checked disabled /> Also message text</label>
-                </div>
-                <p id="directionHint" class="hint">Auto detects direction in both the chat box and messages. Both options stay on.</p>
-                <p id="directionStatus" class="hint" role="status"></p>
-              </div>
-            </details>
           </div>
         </section>
       </div>
@@ -323,8 +435,9 @@
       <div id="chatToolbar" class="chat-toolbar" hidden>
         <span id="chatCount" class="hint"></span>
         <div class="chat-toolbar-actions">
-          <button id="copyChat" class="chip-btn" type="button" title="Copy visible messages as Markdown">Copy chat</button>
-          <button id="clearChat" class="chip-btn" type="button" title="Clear this panel’s messages. DSH history is unchanged.">Clear view</button>
+          <button id="restoreHistory" class="chip-btn" type="button" hidden data-i18n="restoreHistory" title="Reload conversation history from DSH">Restore history</button>
+          <button id="copyChat" class="chip-btn" type="button" data-i18n="copyChat" title="Copy visible messages as Markdown">Copy chat</button>
+          <button id="clearChat" class="chip-btn" type="button" data-i18n="clearView" title="Clear this panel’s messages. DSH history is unchanged.">Clear view</button>
         </div>
       </div>
 
@@ -377,13 +490,13 @@
             <div class="empty-icon" aria-hidden="true">
               <img src="icons/brand-128.png" alt="" width="46" height="46" />
             </div>
-            <h1 class="empty-title">Chat beside the page</h1>
-            <p class="hint empty-description">Ask DSH about the web tab you choose. Keep that tab active for navigation, scrolling, clicks, and screenshots.</p>
+            <h1 class="empty-title" data-i18n="emptyTitle">Chat beside the page</h1>
+            <p class="hint empty-description" data-i18n="emptyCopy">Ask DSH about the web tab you choose. Keep that tab active for navigation, scrolling, clicks, and screenshots.</p>
             <div class="quick-prompts" id="quickPrompts" role="group" aria-label="Quick prompts" title="Insert a suggestion into an empty message box" hidden>
-              <button class="prompt-chip" type="button" data-prompt="Summarize the main points of this page without clicking or typing.">Summarize page</button>
-              <button class="prompt-chip" type="button" data-prompt="Extract the key information, figures, and links visible on this page.">Extract key info</button>
-              <button class="prompt-chip" type="button" data-prompt="Describe what is visibly shown in the current viewport.">Describe view</button>
-              <button class="prompt-chip" type="button" data-prompt="Use browser_snapshot to list the main interactive buttons and form fields on this page without clicking anything.">Inspect controls</button>
+              <button class="prompt-chip" type="button" data-i18n="quickSummarize" data-prompt="Summarize the main points of this page without clicking or typing.">Summarize page</button>
+              <button class="prompt-chip" type="button" data-i18n="quickExtract" data-prompt="Extract the key information, figures, and links visible on this page.">Extract key info</button>
+              <button class="prompt-chip" type="button" data-i18n="quickDescribe" data-prompt="Describe what is visibly shown in the current viewport.">Describe view</button>
+              <button class="prompt-chip" type="button" data-i18n="quickInspect" data-prompt="Use browser_snapshot to list the main interactive buttons and form fields on this page without clicking anything.">Inspect controls</button>
             </div>
           </div>
         </main>
@@ -391,7 +504,7 @@
           <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
             <path d="M8 3.25v9.5M4.25 9 8 12.75 11.75 9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
-          <span>Latest</span>
+          <span data-i18n="jumpBottom">Latest</span>
         </button>
       </div>
     </div>
@@ -407,27 +520,36 @@
           <span id="activityText" class="activity-text"></span>
           <button id="activityStop" class="chip-btn activity-stop" type="button" hidden title="Stop current browser action">Stop</button>
         </div>
-        <p id="sendStatus" class="hint"></p>
+        <div class="send-status-row">
+          <p id="sendStatus" class="hint"></p>
+          <button id="retrySend" class="chip-btn retry-btn" type="button" hidden data-i18n="retry">Retry</button>
+        </div>
       </div>
-      <p class="hint composer-destination" id="composerDestination" hidden>To: <bdi id="composerSessionTitle"></bdi></p>
+      <div class="composer-top-meta">
+        <p class="hint composer-destination" id="composerDestination" hidden><span data-i18n="toPrefix">To: </span><bdi id="composerSessionTitle"></bdi></p>
+        <div class="composer-pills">
+          <button id="screenshotModeBtn" class="composer-pill active" type="button" hidden aria-pressed="true" title="Toggle automatic viewport screenshots on vision turns">Screenshot: Auto</button>
+          <button id="readOnlyBtn" class="composer-pill" type="button" aria-pressed="false" title="Toggle Read-only mode (inspect &amp; summarize only)" data-i18n="readOnlyShort">Read-only</button>
+        </div>
+      </div>
       <div class="composer-box">
         <div class="composer-row">
-          <textarea id="input" rows="2" dir="auto" data-smart-bidi="true" aria-label="Message DSH" aria-describedby="composerDestination composerHint keyboardHint syncStatus" placeholder="Message DSH about the pinned tab…" readonly></textarea>
+          <textarea id="input" rows="2" dir="auto" data-smart-bidi="true" aria-label="Message DSH" aria-describedby="composerDestination composerHint keyboardHint syncStatus" data-i18n-placeholder="composerPlaceholder" placeholder="Message DSH about the pinned tab…" readonly></textarea>
           <button id="send" class="primary send-btn" type="button" disabled title="Send message (Enter)">
             <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
               <path d="M8 12.75V3.25M4.25 7 8 3.25 11.75 7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
-            <span>Send</span>
+            <span data-i18n="send">Send</span>
           </button>
           <button id="stop" class="stop-btn" type="button" hidden title="Request cancellation in DSH">
             <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
               <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" />
             </svg>
-            <span>Stop</span>
+            <span data-i18n="stop">Stop</span>
           </button>
         </div>
         <div class="composer-meta">
-          <span id="keyboardHint" class="kbd-hint" hidden>Enter to send · Shift+Enter for a newline</span>
+          <span id="keyboardHint" class="kbd-hint" hidden data-i18n="keyboardHint">Enter to send · Shift+Enter for a newline</span>
           <span id="charCount" class="char-count" hidden></span>
         </div>
       </div>

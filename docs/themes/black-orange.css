@@ -1,5 +1,5 @@
 /* Black / orange panel theme for DSH in Chrome.
-   Paste into Chat setup → Preferences → Custom CSS, or keep it here for later.
+   Paste into Settings → Preferences → Custom CSS (or click the Black / Orange preset).
    main #000000 · secondary #FF8A00 · other #FFA033
    Declared on body so it wins over the built-in light/dark token blocks. */
 html,

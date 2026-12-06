@@ -50,6 +50,7 @@ function fakeHost() {
   ] };
   const tools = new Map(), listeners = new Map(), disposers = [];
   const general = { name: "read", description: "Generic file reader", parameters: { type: "object" } };
+  const skillTool = { name: "skill", description: "Load skill instructions", parameters: { type: "object" } };
   const ordinaryExecutor = { describe: (definitions) => ({ schemas: definitions }) };
   const registry = {
     register(definition) {
@@ -58,10 +59,16 @@ function fakeHost() {
       return () => tools.delete(definition.name);
     },
     selectExecutor: () => ordinaryExecutor,
-    definitions: () => [...tools.values(), general],
+    definitions: () => [...tools.values(), general, skillTool],
+    get(name, scope, toolSet) {
+      if (toolSet !== undefined) return toolSet.view(scope).get(name);
+      if (name === general.name) return general;
+      if (name === skillTool.name) return skillTool;
+      return tools.get(name);
+    },
     async resolve({ agent }) {
       let active = true;
-      return { view: (scope) => active && scope === agent ? new Map([...tools, [general.name, general]]) : new Map(),
+      return { view: (scope) => active && scope === agent ? new Map([...tools, [general.name, general], [skillTool.name, skillTool]]) : new Map(),
         dispose: () => { active = false; } };
     },
   };
@@ -293,6 +300,8 @@ try {
   const pluginPath = join(tmp, "runtime-plugin.mjs");
   await Promise.all([
     copyFile(PLUGIN, pluginPath),
+    copyFile(join(REPO, "package.json"), join(tmp, "package.json")),
+    cp(join(REPO, "src"), join(tmp, "src"), { recursive: true }),
     // A real install keeps the extension next to the plugin; the panel's
     // stale-build check reads this manifest.
     mkdir(join(tmp, "extension"), { recursive: true })
@@ -537,6 +546,10 @@ try {
     assert.ok((await host.assemble(other)).tools.some(tool => tool.name === "read"));
     const toolSet = await host.registry.resolve({ agent: main });
     assert.ok(!toolSet.view(main).has("read"), "unadvertised general tools cannot be executed by the native batch");
+    assert.equal(host.registry.get("skill", main), undefined, "skill tool is hidden during panel turns so skill discovery does not run");
+    assert.equal(host.registry.get("read", main), undefined, "general tools are hidden from tools.get during panel turns");
+    assert.equal(host.registry.get("browser_read", main)?.name, "browser_read", "browser tools remain visible to tools.get during panel turns");
+    assert.equal(host.registry.get("skill", other)?.name, "skill", "non-panel sessions still see the skill tool");
     toolSet.dispose();
     assert.equal(toolSet.view(main).size, 0);
     const historical = Object.freeze({ sessionId, purpose: "compaction", tools: [{ name: "read" }],
@@ -1692,6 +1705,53 @@ try {
 
     // The tool never invents ids for a state change.
     await assert.rejects(callTool("browser_extensions", { action: "disable" }), /Pass the extension id/);
+  });
+
+  await scenario("read-only turns block mutating tools, record privacy-safe tool traces, and expose SSE /events and state revisions", async () => {
+    expect(await chrome.hello(2), 200);
+    const beforeState = await state();
+    assert.ok(Number.isSafeInteger(beforeState.catalogRevision));
+    assert.ok(Number.isSafeInteger(beforeState.tasksRevision));
+    assert.equal(beforeState.version, EXTENSION_MANIFEST.version);
+
+    const roRequestId = randomUUID();
+    const asked = await chrome.exchange(
+      ask({ text: "Summarize safely", requestId: roRequestId, readOnly: true }),
+      ["status", { tabId: TAB.id }],
+      readStep(),
+    );
+    assert.equal(expect(asked, 200).body.readOnly, true);
+    host.claim(main, 91);
+
+    // Mutating tools are blocked in Read-only mode, while read-only tools succeed and emit traces.
+    await assert.rejects(callTool("browser_click", { selector: "#buy" }), /Read-only mode/i);
+    const readText = await chrome.exchange(
+      callTool("browser_read"),
+      ["read", { tabId: TAB.id }, { ...TAB, text: "Safe read-only content" }],
+    );
+    assert.match(readText, /Safe read-only content/);
+
+    const polled = expect(await request(`/chat?sessionId=${encodeURIComponent(sessionId)}&after=${beforeState.chatSeq}&traceAfter=0`), 200).body;
+    assert.ok(Array.isArray(polled.traces) && polled.traces.length >= 2);
+    assert.ok(polled.traces.some((tr) => tr.tool === "browser_read" && tr.ok === true));
+    assert.ok(polled.traces.some((tr) => tr.tool === "browser_click" && tr.ok === false));
+
+    host.end(main, 91);
+
+    // Verify SSE /events streams initial hello event over authenticated loopback connection
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${pairing.origin}${BASE}/events?sessionId=${encodeURIComponent(sessionId)}`, {
+      headers: { "x-dsh-token": pairing.token, origin: EXTENSION_ORIGIN },
+      signal: sseAbort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    assert.match(sseRes.headers.get("content-type") ?? "", /text\/event-stream/);
+    const reader = sseRes.body.getReader();
+    const { value } = await reader.read();
+    const firstChunk = new TextDecoder().decode(value);
+    assert.match(firstChunk, /event: hello/);
+    assert.match(firstChunk, /catalogRevision/);
+    sseAbort.abort();
   });
 
   console.log(`\n${passed} Host contract scenarios passed (isolated loopback; no real Chrome, DSH session, or model call).`);

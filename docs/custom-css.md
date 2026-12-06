@@ -1,11 +1,11 @@
 # Custom panel CSS
 
-**Chat setup → Preferences → Custom CSS** applies a stylesheet to the DSH in Chrome side panel only. It never touches the website you are driving, it saves to this Chrome profile, and it is shared by every panel window.
+**Settings → Preferences → Custom CSS** applies a stylesheet to the DSH in Chrome side panel only. It never touches the website you are driving, it saves to this Chrome profile, and it is shared by every panel window.
 
-- Applies while you type; the save is debounced by 400 ms.
-- Up to 20,000 characters.
+- Applies while you type; the save is debounced by 400 ms, with a live character counter up to 20,000 characters.
+- Includes one-click presets (**Black / Orange**, **Compact**, **High Contrast**).
 - CSS cannot run script: the text is inserted as a text node, so `</style>` inside the CSS stays inert.
-- A rule can hide the panel's own controls, so an **CSS on** chip appears in the header while a stylesheet is active — click it to clear everything and get the stock look back.
+- A rule can hide the panel's own controls, so a **CSS on** chip appears in the header while a stylesheet is active — click it to pause the stylesheet without deleting your code (you can re-enable it or clear it with Undo inside Settings).
 
 ## How the panel is themed
 

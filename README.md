@@ -53,11 +53,13 @@ Only HTTP(S) pages can be controlled. Chrome's own pages — the new-tab page, `
 | "Tell me when the export finishes." | `task_wait` parks the check in the background and wakes the turn when the page changes. |
 | "Where is the AI pointer?" | `browser_move` shows it at a coordinate without clicking. |
 
-Replies stream into the panel as DSH writes them, and the final `assistant/message` replaces the live row. **Chat setup → Thinking → Show the model's thinking** adds a collapsed reasoning block above each reply; it stays out of the transcript the model sees.
+Replies stream into the panel as DSH writes them, and the final `assistant/message` replaces the live row. **Settings → Preferences → Show thinking** adds a collapsed reasoning block above each reply; it stays out of the transcript the model sees.
 
-The AI pointer is the paper-plane artwork that ships in `extension/cursors/`. **Chat setup → Preferences → Mouse cursor** picks its look: **Orange** (amber plane, black beak) or **Blue** (royal-blue plane, light-blue wing). The sprite's nose is the click hotspot, the worker hands the page a data URL so the overlay needs no web-accessible resource or network fetch, and a page whose `img-src` blocks data URLs falls back to a small CSS dot at the same point. The saved choice repaints an already-pinned pointer immediately and is inherited by every later move, click, type and scroll.
+The AI pointer is the paper-plane artwork that ships in `extension/cursors/`. **Settings → Preferences → Mouse cursor** picks its look: **Orange** (amber plane, black beak) or **Blue** (royal-blue plane, light-blue wing). The sprite's nose is the click hotspot, the worker hands the page a data URL so the overlay needs no web-accessible resource or network fetch, and a page whose `img-src` blocks data URLs falls back to a small CSS dot at the same point. The saved choice repaints an already-pinned pointer immediately and is inherited by every later move, click, type and scroll.
 
-**Chat setup → Preferences → Custom CSS** takes a panel-only stylesheet: it applies as you type, is saved in this Chrome profile, and is shared by every panel window. Because a rule can hide the panel's own controls, a **CSS on** chip appears in the header — click it to clear the stylesheet and get the default look back. Up to 20,000 characters; CSS cannot run script. A black/orange starting point ships in [`docs/themes/black-orange.css`](<docs/themes/black-orange.css>), and [`docs/custom-css.md`](<docs/custom-css.md>) lists the tokens it overrides.
+**Settings → Preferences → Custom CSS** takes a panel-only stylesheet (with built-in **Black / Orange**, **Compact**, and **High Contrast** presets): it applies as you type, is saved in this Chrome profile, and is shared by every panel window. Because a rule can hide the panel's own controls, a **CSS on** chip appears in the header — click it to pause the stylesheet without deleting your code, and re-enable or clear it (with Undo) inside Settings. Up to 20,000 characters; CSS cannot run script. A black/orange starting point ships in [`docs/themes/black-orange.css`](<docs/themes/black-orange.css>), and [`docs/custom-css.md`](<docs/custom-css.md>) lists the tokens it overrides.
+
+**Settings → Safety & privacy** adds a **Read-only mode** (also toggled beside the composer) that limits DSH to reading and summarizing, blocks typing into password fields by default, and lets you configure a **Blocked domains** list that prevents pinning or navigating to sensitive sites. Vision models attach an automatic viewport screenshot by default, controllable per turn via the **Screenshot: Auto / Off** pill beside the composer. **Settings → Preferences → Language** switches the panel UI between Auto, English, and العربية (RTL).
 
 ## How it works
 
@@ -143,7 +145,7 @@ npm run theme:css
 | --- | --- |
 | Panel shows **Not connected** | DSH isn't running, or the bridge moved ports. Re-paste the current `browser-bridge.json`. |
 | **Pairing was rejected** | The token belongs to an older run. Use the file the running Host wrote. |
-| *This model does not advertise image input* | Switch to a vision model, or turn **Attach screenshot** off — `browser_read` still works. |
+| *This model does not advertise image input* | Switch to a vision model, or toggle **Screenshot: Off** beside the composer — `browser_read` still works. |
 | *Snapshot ref is stale or missing* | The page changed after the snapshot. Take a fresh `browser_snapshot`. |
 | Chrome refuses a coordinate click | Close DevTools or another debugger on that tab. DSH reports the refusal; it does not override it. |
 | Port already in use | The Host walks `45917`–`45926` and rewrites the pairing file. |
@@ -161,9 +163,12 @@ npm run theme:css              # regenerate the panel token layer
 The offline suite needs no browser or model: the Host runs against a real loopback listener with a fake extension, and the worker and panel run in a `node:vm` sandbox. The headed run uses disposable profiles and needs no authenticated browser.
 
 ```text
-index.js                      Host half: bridge, tools, prompt sections
+index.js                      Host entrypoint & HTTP/SSE routes
+src/host/                     Bridge, tools, TaskManager, DSH compatibility layer
 cordis.patch.yml              DSH bundle patch
 extension/                    Chrome MV3 extension (side panel, worker, theme)
+  extension/panel/            i18n, Markdown/syntax renderer, CSS presets
+  extension/worker/           Page-injected DOM & Shadow DOM scripts
 tools/theme-css.mjs           token layer generator
 docs/                         acceptance checklist, implementation notes
 ```

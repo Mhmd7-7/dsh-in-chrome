@@ -1,6 +1,9 @@
-﻿# Pairing artifacts and stale copies left by one-off test runs
+# Pairing artifacts and stale copies left by one-off test runs
 test/.dsh-home/
 test/.runtime-plugin.mjs
+
+# Damaged git backups
+.git.damaged-*/
 
 # Packaged archives
 *.zip

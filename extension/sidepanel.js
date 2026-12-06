@@ -1,4 +1,8 @@
 // DSH's Chrome surface. Sessions, model choices and messages are owned by DSH.
+import { applyDomTranslations, createTranslator, resolveUiLanguage } from "./panel/i18n.js";
+import { highlightCodeInto, splitCodeFences } from "./panel/markdown.js";
+import { CUSTOM_CSS_PRESETS } from "./panel/presets.js";
+
 const BASE_PATH = "/api/dsh/browser-control";
 const LOCAL_BRIDGE_ORIGIN = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/;
 const MAX_PROMPT_CHARS = 16_000;
@@ -11,12 +15,15 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 const els = Object.fromEntries([
   "log", "empty", "input", "send", "stop", "dot", "statusText", "pairForm", "origin", "token", "save", "pairMsg", "togglePair", "pairStatusBadge", "pairOriginPreview",
-  "target", "targetStatus", "activate", "session", "newSession", "model", "effortRow", "effortPills", "sendStatus",
+  "target", "targetStatus", "activate", "summaryActivate", "session", "newSession", "quickNewSession", "model", "effortRow", "effortPills", "sendStatus", "retrySend",
+  "quickTabBtn", "quickModelBtn", "quickTabPopover", "quickTabList", "quickPinActive", "quickModelPopover", "quickModelList", "quickEffortRow", "quickEffortPills",
   "showThinking", "thinkingHint",
-  "refreshAll", "themePills", "cursorThemePills", "copyPairPath", "toggleTokenVis",
-  "customCssInput", "customCssClear", "customCssStatus", "customCssBox", "customCssActiveBadge", "customCssOff",
+  "refreshAll", "themePills", "langPills", "cursorThemePills", "copyPairPath", "importPairFile", "pairFileInput", "pairFilePath", "toggleTokenVis",
+  "customCssInput", "customCssClear", "customCssUndo", "customCssEnable", "customCssPresets", "customCssCount", "customCssStatus", "customCssBox", "customCssActiveBadge", "customCssOff",
+  "readOnlyToggle", "readOnlyBtn", "allowPasswordsToggle", "blockedDomainsInput", "blockedDomainsStatus", "screenshotModeBtn",
+  "mouseNotice", "mouseNoticeText", "mouseRestart",
   "openSettings", "closeSettings", "settingsBody", "toggleSettings", "summaryTabDot", "summaryTabText", "summaryTabHost", "summaryTargetState", "summaryModelText", "pinActive", "visionBadge",
-  "chatToolbar", "chatCount", "copyChat", "clearChat", "quickPrompts", "jumpBottom", "syncStatus",
+  "chatToolbar", "chatCount", "copyChat", "clearChat", "restoreHistory", "quickPrompts", "jumpBottom", "syncStatus",
   "activityBar", "activityText", "activityStop", "charCount", "keyboardHint", "composerHint", "setupAction",
   "composerDestination", "composerSessionTitle",
   "taskCard", "taskStatusBadge", "taskStep", "taskPause", "taskResume", "taskCancel", "taskDismiss",
@@ -63,10 +70,26 @@ let settingsOpenedForPair = false;
 let settingsOpener = null;
 let setupDestination = "";
 let uiTheme = "";
+let uiLangPref = "";
 let cursorTheme = "orange";
 let customCss = "";
+let customCssEnabled = true;
+let customCssUndoValue = "";
+let customCssUndoTimer = null;
 let customCssTimer = null;
 let showThinking = false;
+let screenshotAutoEnabled = true;
+let readOnlyMode = false;
+let allowPasswordFields = false;
+let blockedDomainsText = "";
+let blockedDomainsTimer = null;
+let lastSentPrompt = "";
+let lastFailedPrompt = "";
+let clearedViewSessions = new Set();
+let lastCatalogRevision = 0;
+let lastTasksRevision = 0;
+let sseController = null;
+let sseActive = false;
 let sessionTasks = [];
 let taskActionPending = false;
 let browserActionActivity = null;
@@ -78,6 +101,11 @@ let tailThinkingEl = null;
 let tailThinkingRows = [];
 let tailThinkingHasLive = false;
 const historyLoaded = new Set();
+
+const currentUiLang = () => resolveUiLanguage(uiLangPref);
+const t = createTranslator(currentUiLang);
+const isWindowsPlatform = () => /win/i.test(String(globalThis.navigator?.platform || globalThis.navigator?.userAgent || "Windows"));
+const defaultPairingPath = () => isWindowsPlatform() ? "%USERPROFILE%\\.dsh\\browser-bridge.json" : "~/.dsh/browser-bridge.json";
 
 function messageOf(error) {
   return error instanceof Error ? error.message : String(error);
@@ -111,7 +139,14 @@ async function copyText(text) {
   }
 }
 
-function setStatus(state, text, detail = text) {
+let lastStatusState = "idle";
+let lastStatusKey = "statusStarting";
+let lastStatusDetail = "";
+
+function setStatus(state, text, detail = text, key = "") {
+  lastStatusState = state;
+  lastStatusKey = key;
+  lastStatusDetail = detail;
   els.dot.className = `dot ${state === "ok" ? "ok" : state === "bad" ? "bad" : ""}`;
   if (els.statusText.textContent !== text) els.statusText.textContent = text;
   els.statusText.title = detail;
@@ -125,12 +160,13 @@ function setStatus(state, text, detail = text) {
 function renderSyncStatus() {
   let text = "";
   if (bridgeReady && (catalogDelayed || chatDelayed)) {
-    const scope = catalogDelayed && chatDelayed ? "Conversation and model updates" : chatDelayed ? "Reply updates" : "Conversation list and model updates";
-    text = `${scope} delayed. Retrying…`;
+    text = catalogDelayed && chatDelayed ? t("syncBothDelayed")
+      : chatDelayed ? t("syncReplyDelayed")
+        : t("syncCatalogDelayed");
   }
   // An unpacked extension keeps running its loaded build until Chrome reloads it.
   if (!text && extensionUpdate) {
-    text = `Extension ${extensionUpdate.loaded} is loaded; ${extensionUpdate.onDisk} is installed on disk — reload it in chrome://extensions.`;
+    text = t("syncExtUpdate", { loaded: extensionUpdate.loaded, onDisk: extensionUpdate.onDisk });
   }
   if (els.syncStatus.textContent !== text) els.syncStatus.textContent = text;
 }
@@ -145,13 +181,13 @@ function setPairMsg(text, isError = false) {
   toggleClass(els.pairMsg, "is-error", isError && Boolean(text));
 }
 
-function bridgeUnavailable(state, text) {
+function bridgeUnavailable(state, text, key = "") {
   bridgeReady = false;
   extensionUpdate = null;
   bridgeIssue = state === "bad" ? text : "";
-  setStatus(state, bridgeIssue ? "Disconnected" : text, text);
+  setStatus(state, bridgeIssue ? t("statusDisconnected") : text, text, bridgeIssue ? "statusDisconnected" : key);
   if (pairAwaitingConnection) {
-    setPairMsg(bridgeIssue || "Settings saved. Waiting for Chrome to connect to DSH…", Boolean(bridgeIssue));
+    setPairMsg(bridgeIssue || t("pairSavedWaiting"), Boolean(bridgeIssue));
   }
   updateComposer();
 }
@@ -160,18 +196,154 @@ function renderPairToggleLabel() {
   if (els.pairOriginPreview) {
     const preview = config.paired && config.origin
       ? config.origin.replace(/^https?:\/\//, "")
-      : "Local bridge not configured";
+      : t("bridgeNotConfigured");
     if (els.pairOriginPreview.textContent !== preview) els.pairOriginPreview.textContent = preview;
   }
   if (!els.togglePair) return;
   const open = !els.pairForm.hidden;
-  const label = open ? "Hide" : (config.paired ? "Edit" : "Configure");
+  const label = open ? t("hide") : (config.paired ? t("edit") : t("configure"));
   if (els.togglePair.textContent !== label) els.togglePair.textContent = label;
   els.togglePair.setAttribute("aria-expanded", String(open));
 }
 
+function closeQuickPopovers({ restoreFocus = false } = {}) {
+  const tabOpen = els.quickTabPopover && !els.quickTabPopover.hidden;
+  const modelOpen = els.quickModelPopover && !els.quickModelPopover.hidden;
+  if (els.quickTabPopover) els.quickTabPopover.hidden = true;
+  if (els.quickModelPopover) els.quickModelPopover.hidden = true;
+  els.quickTabBtn?.setAttribute?.("aria-expanded", "false");
+  els.quickModelBtn?.setAttribute?.("aria-expanded", "false");
+  if (restoreFocus) {
+    if (tabOpen) els.quickTabBtn?.focus?.();
+    else if (modelOpen) els.quickModelBtn?.focus?.();
+  }
+}
+
+function renderQuickTabPopover() {
+  if (!els.quickTabList || els.quickTabPopover?.hidden) return;
+  const tabs = Array.isArray(target.tabs) ? target.tabs : [];
+  const blocked = Array.isArray(target.blockedTabs) ? target.blockedTabs : [];
+  const items = [];
+  if (tabs.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "quick-popover-empty";
+    empty.textContent = t("quickPickerNoTabs");
+    items.push(empty);
+  } else {
+    for (const item of tabs) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `quick-popover-item${item.id === target.targetTabId ? " active" : ""}`;
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", String(item.id === target.targetTabId));
+      btn.setAttribute("data-tab-id", String(item.id));
+      const main = document.createElement("span");
+      main.className = "quick-popover-item-main";
+      main.textContent = titleOf(item);
+      const sub = document.createElement("span");
+      sub.className = "quick-popover-item-sub";
+      const host = hostOf(item.url);
+      sub.textContent = `${host || ""}${item.active ? t("activeSuffix") : ""}`;
+      btn.append(main, sub);
+      items.push(btn);
+    }
+  }
+  if (blocked.length > 0) {
+    const heading = document.createElement("div");
+    heading.className = "quick-popover-heading";
+    heading.textContent = t("quickPickerBlockedHeading");
+    items.push(heading);
+    for (const item of blocked.slice(0, 6)) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "quick-popover-item";
+      btn.disabled = true;
+      const main = document.createElement("span");
+      main.className = "quick-popover-item-main";
+      main.textContent = `${titleOf(item)} — ${item.reason}`;
+      btn.append(main);
+      items.push(btn);
+    }
+  }
+  els.quickTabList.replaceChildren(...items);
+  if (els.quickPinActive) els.quickPinActive.hidden = els.pinActive?.hidden === true;
+}
+
+function renderQuickModelPopover() {
+  if (!els.quickModelList || els.quickModelPopover?.hidden) return;
+  const session = currentSession();
+  const selectedModel = currentModel();
+  const selectedKey = session?.selection ? modelKey(session.selection) : "";
+  const busy = Boolean(session?.busy || (sessionId && chats.get(sessionId)?.pending));
+  const locked = !bridgeReady || catalogDelayed || !session || busy || modelPending || sendPending || stopPending;
+
+  const efforts = effortsOf(selectedModel);
+  const currentEffort = activeEffortOf(selectedModel)?.id ?? "";
+  if (els.quickEffortRow && els.quickEffortPills) {
+    els.quickEffortRow.hidden = efforts.length === 0;
+    els.quickEffortPills.replaceChildren(...efforts.map((effort) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `effort-pill${effort.id === currentEffort ? " active" : ""}`;
+      btn.textContent = effort.name || effort.id;
+      btn.setAttribute("data-effort", effort.id);
+      btn.setAttribute("aria-pressed", String(effort.id === currentEffort));
+      btn.disabled = locked;
+      return btn;
+    }));
+  }
+
+  const items = [];
+  if (models.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "quick-popover-empty";
+    empty.textContent = t("quickPickerNoModels");
+    items.push(empty);
+  } else {
+    for (const item of models) {
+      const key = modelKey(item);
+      const active = key === selectedKey;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `quick-popover-item${active ? " active" : ""}`;
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", String(active));
+      btn.setAttribute("data-model-key", key);
+      btn.disabled = locked;
+      const main = document.createElement("span");
+      main.className = "quick-popover-item-main";
+      main.textContent = item.label || item.model;
+      const sub = document.createElement("span");
+      sub.className = "quick-popover-item-sub";
+      sub.textContent = [item.providerLabel || item.provider, item.vision ? t("visionBadge") : ""].filter(Boolean).join(" · ");
+      btn.append(main, sub);
+      items.push(btn);
+    }
+  }
+  els.quickModelList.replaceChildren(...items);
+}
+
+function toggleQuickPopover(kind) {
+  const isTab = kind === "tab";
+  const targetPopover = isTab ? els.quickTabPopover : els.quickModelPopover;
+  const targetBtn = isTab ? els.quickTabBtn : els.quickModelBtn;
+  if (!targetPopover) return;
+  const willOpen = targetPopover.hidden;
+  closeQuickPopovers();
+  if (!willOpen) return;
+  if (!settingsCollapsed) {
+    settingsCollapsed = true;
+    renderDrawers();
+  }
+  targetPopover.hidden = false;
+  targetBtn?.setAttribute?.("aria-expanded", "true");
+  if (isTab) renderQuickTabPopover();
+  else renderQuickModelPopover();
+}
+
 function renderDrawers() {
   const settingsOpen = !settingsCollapsed;
+  if (settingsOpen) closeQuickPopovers();
   els.settingsBody.hidden = !settingsOpen;
   els.toggleSettings?.setAttribute("aria-expanded", String(settingsOpen));
   els.openSettings?.setAttribute("aria-expanded", String(settingsOpen));
@@ -286,16 +458,30 @@ function customCssElement() {
 
 // Panel-only stylesheet. CSS is inert data, so it cannot run script; the
 // recovery pill at the corner clears it if a rule hides the panel's own UI.
+function updateCustomCssCount(value = customCss) {
+  if (!els.customCssCount) return;
+  const len = typeof value === "string" ? value.length : 0;
+  els.customCssCount.textContent = `${len.toLocaleString()} / ${CUSTOM_CSS_LIMIT.toLocaleString()}`;
+  toggleClass(els.customCssCount, "over", len > CUSTOM_CSS_LIMIT);
+}
+
 function applyCustomCss(css) {
   customCss = typeof css === "string" ? css : "";
+  const hasCss = customCss.trim() !== "";
+  const active = hasCss && customCssEnabled;
   const style = customCssElement();
-  if (style && style.textContent !== customCss) style.textContent = customCss;
-  const active = customCss.trim() !== "";
-  if (els.customCssActiveBadge) els.customCssActiveBadge.hidden = !active;
+  const effectiveCss = active ? customCss : "";
+  if (style && style.textContent !== effectiveCss) style.textContent = effectiveCss;
+  if (els.customCssActiveBadge) {
+    els.customCssActiveBadge.hidden = !hasCss;
+    els.customCssActiveBadge.textContent = active ? t("customCssActive") : t("customCssPaused");
+  }
   if (els.customCssOff) els.customCssOff.hidden = !active;
+  if (els.customCssEnable) els.customCssEnable.hidden = !(hasCss && !customCssEnabled);
   if (els.customCssInput && document.activeElement !== els.customCssInput && els.customCssInput.value !== customCss) {
     els.customCssInput.value = customCss;
   }
+  updateCustomCssCount(customCss);
   return active;
 }
 
@@ -305,20 +491,23 @@ function setCustomCssStatus(text) {
 
 async function saveCustomCss() {
   try {
-    await chrome.storage?.local?.set?.({ customCss });
+    await chrome.storage?.local?.set?.({ customCss, customCssEnabled });
   } catch {
     setCustomCssStatus("Could not save custom CSS.");
     return;
   }
-  setCustomCssStatus(customCss.trim() ? "Saved." : "");
+  if (!customCss.trim()) setCustomCssStatus("");
+  else setCustomCssStatus(customCssEnabled ? "Saved." : t("pausedCssStatus"));
 }
 
 function commitCustomCss(raw) {
   const text = typeof raw === "string" ? raw : "";
+  updateCustomCssCount(text);
   if (text.length > CUSTOM_CSS_LIMIT) {
     setCustomCssStatus(`Too long — ${CUSTOM_CSS_LIMIT.toLocaleString()} characters max.`);
     return false;
   }
+  if (text.trim()) customCssEnabled = true;
   applyCustomCss(text);
   return true;
 }
@@ -329,6 +518,69 @@ function queueCustomCssSave() {
     customCssTimer = null;
     void saveCustomCss();
   }, 400);
+}
+
+function applyLanguage(pref, { save = false, rerender = true } = {}) {
+  uiLangPref = pref === "en" || pref === "ar" ? pref : "";
+  const lang = currentUiLang();
+  for (const button of els.langPills?.querySelectorAll?.(".lang-pill") ?? []) {
+    const active = (button.getAttribute("data-lang-choice") ?? "") === uiLangPref;
+    toggleClass(button, "active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
+  applyDomTranslations(document, lang, t);
+  if (els.pairFilePath) els.pairFilePath.textContent = defaultPairingPath();
+  if (lastStatusKey) setStatus(lastStatusState, t(lastStatusKey), lastStatusDetail || t(lastStatusKey), lastStatusKey);
+  applyScreenshotMode(screenshotAutoEnabled);
+  applyReadOnlyMode(readOnlyMode);
+  if (rerender) {
+    renderPairToggleLabel();
+    renderTarget();
+    renderCatalog();
+    renderTaskCard();
+    updateChatToolbar();
+    renderSyncStatus();
+    renderQuickTabPopover();
+    renderQuickModelPopover();
+  }
+  if (save) void chrome.storage?.local?.set?.({ uiLang: uiLangPref })?.catch?.(() => {});
+}
+
+function applyScreenshotMode(enabled, { save = false } = {}) {
+  screenshotAutoEnabled = enabled !== false;
+  if (els.screenshotModeBtn) {
+    toggleClass(els.screenshotModeBtn, "active", screenshotAutoEnabled);
+    els.screenshotModeBtn.setAttribute?.("aria-pressed", String(screenshotAutoEnabled));
+    els.screenshotModeBtn.textContent = screenshotAutoEnabled ? t("screenshotAuto") : t("screenshotOff");
+  }
+  if (save) void chrome.storage?.local?.set?.({ screenshotAuto: screenshotAutoEnabled })?.catch?.(() => {});
+}
+
+function applyReadOnlyMode(enabled, { save = false } = {}) {
+  readOnlyMode = enabled === true;
+  if (els.readOnlyToggle) els.readOnlyToggle.checked = readOnlyMode;
+  if (els.readOnlyBtn) {
+    toggleClass(els.readOnlyBtn, "active", readOnlyMode);
+    toggleClass(els.readOnlyBtn, "is-warn", readOnlyMode);
+    els.readOnlyBtn.setAttribute?.("aria-pressed", String(readOnlyMode));
+  }
+  if (save) void chrome.storage?.local?.set?.({ readOnlyMode })?.catch?.(() => {});
+}
+
+async function saveSafetyPreferences() {
+  const domains = blockedDomainsText.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
+  try {
+    const res = await runtime({ type: "safety-preferences", blockedDomains: domains, allowPasswordFields });
+    const count = Array.isArray(res?.blockedDomains) ? res.blockedDomains.length : domains.length;
+    if (els.blockedDomainsStatus) {
+      els.blockedDomainsStatus.textContent = count > 0
+        ? t("domainsSaved", { n: count, s: count === 1 ? "" : "s" })
+        : t("domainsCleared");
+    }
+    void refreshTarget();
+  } catch {
+    await chrome.storage?.local?.set?.({ blockedDomains: domains, allowPasswordFields })?.catch?.(() => {});
+  }
 }
 
 // Two AI-mouse looks: the amber plane with a black beak, or the blue plane with a
@@ -369,15 +621,35 @@ function applyPastedBridgeJson(raw) {
 
 async function loadConfig() {
   // Direction is fixed to Auto by the panel markup. Ignore legacy manual choices.
-  const { origin, token, uiTheme: savedTheme, settingsCollapsed: savedCollapsed, showThinking: savedThinking, cursorTheme: savedCursorTheme, customCss: savedCustomCss } =
-    await chrome.storage.local.get(["origin", "token", "uiTheme", "settingsCollapsed", "showThinking", "cursorTheme", "customCss"]);
+  const stored = await chrome.storage.local.get([
+    "origin", "token", "uiTheme", "uiLang", "settingsCollapsed", "showThinking",
+    "cursorTheme", "customCss", "customCssEnabled", "screenshotAuto", "readOnlyMode",
+    "allowPasswordFields", "blockedDomains",
+  ]);
+  const {
+    origin, token, uiTheme: savedTheme, uiLang: savedLang, settingsCollapsed: savedCollapsed,
+    showThinking: savedThinking, cursorTheme: savedCursorTheme, customCss: savedCustomCss,
+    customCssEnabled: savedCssEnabled, screenshotAuto: savedShotAuto, readOnlyMode: savedReadOnly,
+    allowPasswordFields: savedAllowPwd, blockedDomains: savedDomains,
+  } = stored;
   const nextOrigin = typeof origin === "string" ? origin.replace(/\/+$/, "") : "";
   const nextToken = typeof token === "string" ? token : "";
   config = { origin: nextOrigin, token: nextToken, paired: LOCAL_BRIDGE_ORIGIN.test(nextOrigin) && nextToken.length >= 32 };
   els.origin.value = config.origin || "http://127.0.0.1:45917";
+  if (els.pairFilePath) els.pairFilePath.textContent = defaultPairingPath();
   applyTheme(savedTheme === "dark" || savedTheme === "light" ? savedTheme : "");
   applyCursorTheme(savedCursorTheme);
+  customCssEnabled = savedCssEnabled !== false;
   applyCustomCss(typeof savedCustomCss === "string" ? savedCustomCss : "");
+  applyScreenshotMode(savedShotAuto !== false);
+  applyReadOnlyMode(savedReadOnly === true);
+  allowPasswordFields = savedAllowPwd === true;
+  if (els.allowPasswordsToggle) els.allowPasswordsToggle.checked = allowPasswordFields;
+  if (Array.isArray(savedDomains)) {
+    blockedDomainsText = savedDomains.join("\n");
+    if (els.blockedDomainsInput) els.blockedDomainsInput.value = blockedDomainsText;
+  }
+  applyLanguage(savedLang === "en" || savedLang === "ar" ? savedLang : "", { rerender: false });
   if (typeof savedCollapsed === "boolean") setSettingsCollapsed(savedCollapsed);
   else renderDrawers();
   setShowThinking(savedThinking === true);
@@ -483,14 +755,20 @@ async function api(path, { body, signal, timeoutMs } = {}) {
   }
   const headers = { "x-dsh-token": config.token };
   if (body !== undefined) headers["content-type"] = "application/json";
-  const response = await fetch(`${config.origin}${BASE_PATH}${path}`, {
-    method: body === undefined ? "GET" : "POST", headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-    redirect: "error", cache: "no-store", signal,
-  });
+  let response;
+  try {
+    response = await fetch(`${config.origin}${BASE_PATH}${path}`, {
+      method: body === undefined ? "GET" : "POST", headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: "error", cache: "no-store", signal,
+    });
+  } catch (error) {
+    if (error?.name === "AbortError" || error?.name === "TimeoutError") throw error;
+    throw new Error(`Could not reach DSH bridge at ${config.origin}. Make sure DSH is running.`);
+  }
   const result = await response.json().catch(() => null);
   signal?.throwIfAborted();
-  if (response.status === 401 || response.status === 403) throw new Error("Pairing was rejected. Check the local bridge URL and token.");
+  if (response.status === 401 || response.status === 403) throw new Error("Pairing token rejected. Re-import browser-bridge.json and pair again.");
   if (!response.ok || result?.ok !== true) throw new Error(result?.error ?? `Bridge error (${response.status}).`);
   return result;
 }
@@ -512,7 +790,7 @@ function renderOptions(select, choices, selected) {
 }
 
 function titleOf(tab) {
-  return tab?.title?.trim() || tab?.url || "Untitled tab";
+  return tab?.title?.trim() || tab?.url || t("untitledTab");
 }
 
 function hostOf(url) {
@@ -526,22 +804,22 @@ function hostOf(url) {
 function renderSummary() {
   const { tab, targetState } = target;
   const session = currentSession();
-  const destination = session ? (session.title?.trim() || "Untitled DSH conversation") : "";
+  const destination = session ? (session.title?.trim() || t("untitledConversation")) : "";
   els.composerDestination.hidden = !session;
   els.composerSessionTitle.textContent = destination;
   els.composerSessionTitle.title = destination;
 
   const host = targetState === "ready" ? hostOf(tab?.url) : "";
-  const tabLabel = targetState === "ready" ? (tab?.title?.trim() || host || "Untitled tab") : ({
-    closed: "Tab closed",
-    unsupported: "Unsupported tab",
-  })[targetState] || "No tab pinned";
+  const tabLabel = targetState === "ready" ? (tab?.title?.trim() || host || t("untitledTab")) : ({
+    closed: t("tabClosed"),
+    unsupported: t("unsupportedTab"),
+  })[targetState] || t("noTabPinned");
   els.summaryTabHost.textContent = host;
   els.summaryTabHost.hidden = !host || tabLabel === host;
   els.summaryTabText.textContent = tabLabel;
   els.summaryTabText.title = host && !tabLabel.includes(host) ? `${tabLabel} — ${host}` : tabLabel;
-  const pinStatus = targetDelayed ? "Checking target…"
-    : targetState === "ready" ? (tab?.active ? "Pinned" : "Pinned · Background")
+  const pinStatus = targetDelayed ? t("checkingTarget")
+    : targetState === "ready" ? (tab?.active ? t("pinned") : t("pinnedBackground"))
     : "";
   els.summaryTargetState.hidden = !pinStatus;
   els.summaryTargetState.textContent = pinStatus;
@@ -549,7 +827,7 @@ function renderSummary() {
 
   const model = currentModel();
   const effort = activeEffortOf(model);
-  const base = model?.label || model?.model || session?.selection?.model || "No model";
+  const base = model?.label || model?.model || session?.selection?.model || t("noModel");
   const modelLabel = effort ? `${base} · ${effort.name || effort.id}` : base;
   els.summaryModelText.textContent = modelLabel;
   els.summaryModelText.title = modelLabel;
@@ -559,49 +837,60 @@ function renderTarget() {
   const { tab, targetTabId, targetState, tabs, groupState } = target;
   const blocked = Array.isArray(target.blockedTabs) ? target.blockedTabs : [];
   const selected = targetTabId === null ? "" : String(targetTabId);
-  const heading = targetState === "closed" ? "Pinned tab closed" : "Pinned tab unavailable";
-  const choices = [["", "Choose a tab", true]];
+  const heading = targetState === "closed" ? t("pinnedTabClosed") : t("pinnedTabUnavailable");
+  const choices = [["", t("chooseTab"), true]];
   if (selected && !tabs.some((item) => item.id === targetTabId)) {
     choices.push([selected, `${targetState === "ready" ? titleOf(tab) : heading} [${selected}]`, true]);
   }
   for (const item of tabs) {
     const host = hostOf(item.url);
     const domainSuffix = host && !titleOf(item).includes(host) ? ` (${host})` : "";
-    const suffix = `${domainSuffix} [${item.id}]${item.active ? " · active" : ""}`;
+    const suffix = `${domainSuffix} [${item.id}]${item.active ? t("activeSuffix") : ""}`;
     choices.push([String(item.id), `${titleOf(item)}${suffix}`]);
   }
   // Chrome's own pages cannot be scripted, so they are listed but cannot be pinned.
   for (const item of blocked) {
-    const suffix = item.active ? " · active" : "";
+    const suffix = item.active ? t("activeSuffix") : "";
     choices.push([`blocked:${item.id}`, `${titleOf(item)} — ${item.reason} [${item.id}]${suffix}`, true]);
   }
   renderOptions(els.target, choices, selected);
   const groupHint = ({
-    dsh: " · DSH tab group",
-    existing: " · Existing group kept",
-    pinned: " · Chrome pin kept",
-    split: " · Split view kept",
-    unavailable: " · Chrome couldn’t add the DSH group",
+    dsh: t("groupDsh"),
+    existing: t("groupExisting"),
+    pinned: t("groupPinned"),
+    split: t("groupSplit"),
+    unavailable: t("groupUnavailable"),
   })[groupState] || "";
   const blockedActive = blocked.find((item) => item.active);
-  const status = targetError || (targetDelayed ? "Couldn’t confirm the target tab. Retrying…" : ({
-    ready: `Target: ${titleOf(tab)}${groupHint}`,
-    closed: "The pinned tab was closed. Choose another tab to continue.",
-    unsupported: "The pinned tab is not an HTTP(S) page. Choose another tab or return to a web page.",
+  const status = targetError || (targetDelayed ? t("targetRetrying") : ({
+    ready: t("targetLabel", { title: titleOf(tab), group: groupHint }),
+    closed: t("targetClosedMsg"),
+    unsupported: t("targetUnsupportedMsg"),
     unselected: tabs.length
-      ? (blockedActive ? `${blockedActive.reason} — Chrome does not allow control there.` : "Choose which tab DSH can control.")
+      ? (blockedActive ? t("targetBlockedHere", { reason: blockedActive.reason }) : t("targetChooseMsg"))
       : blockedActive
-        ? `${blockedActive.reason} — Chrome does not allow control there.`
-        : "Open an HTTP(S) tab to choose a target.",
+        ? t("targetBlockedHere", { reason: blockedActive.reason })
+        : t("targetOpenWebMsg"),
   })[targetState]);
   if (els.targetStatus.textContent !== status) els.targetStatus.textContent = status;
   toggleClass(els.targetStatus, "is-error", Boolean(targetError || targetDelayed || targetState === "closed" || targetState === "unsupported"));
   els.targetStatus.title = targetState === "ready" ? tab.url : "";
   els.activate.hidden = targetDelayed || targetState !== "ready" || tab.active;
+  if (els.summaryActivate) els.summaryActivate.hidden = els.activate.hidden;
+  if (els.mouseNotice && els.mouseNoticeText) {
+    const mm = target.mouseMode;
+    const notice = mm?.needsStop
+      ? (mm.warning || t("mouseCleanupNotice"))
+      : (typeof mm?.warning === "string" && mm.warning ? mm.warning : "");
+    els.mouseNotice.hidden = !notice || targetState !== "ready";
+    if (notice) els.mouseNoticeText.textContent = notice;
+    if (els.mouseRestart) els.mouseRestart.hidden = !notice || targetState !== "ready" || !tab?.active;
+  }
   const activeWebTabs = tabs.filter((item) => item.active);
   const singleAlreadyPinned = activeWebTabs.length === 1 && activeWebTabs[0].id === targetTabId;
   els.pinActive.hidden = activeWebTabs.length === 0 || singleAlreadyPinned;
   renderSummary();
+  renderQuickTabPopover();
   updateComposer();
 }
 
@@ -770,7 +1059,7 @@ function activeChat(id = sessionId) {
 }
 
 function taskUiStrings() {
-  const isArabic = /^ar\b/i.test(globalThis.navigator?.language || "");
+  const isArabic = currentUiLang() === "ar";
   if (isArabic) {
     return {
       pause: "إيقاف",
@@ -871,9 +1160,14 @@ function renderTaskCard() {
   if (els.taskWaitingLabel) els.taskWaitingLabel.textContent = ui.waitingLabel;
   if (els.taskVerifiedLabel) els.taskVerifiedLabel.textContent = ui.verifiedLabel;
   if (els.taskNextLabel) els.taskNextLabel.textContent = ui.nextLabel;
-  const waitingText = current.status === "waiting_for_tab"
+  const localizedByCode = current.waitingForCode === "waiting_for_tab" ? t("waitingForTab")
+    : current.waitingForCode === "needs_user" ? t("waitingForUser")
+      : current.waitingForCode === "turn_interrupted" ? t("turnInterrupted")
+        : current.waitingForCode === "reconciling_restart" ? t("reconcilingRestart")
+          : "";
+  const waitingText = localizedByCode || (current.status === "waiting_for_tab"
     ? (current.waitingFor || ui.waitingForTab)
-    : (current.waitingFor || "");
+    : (current.waitingFor || ""));
   if (els.taskWaitingRow && els.taskWaitingFor) {
     els.taskWaitingRow.hidden = !waitingText;
     els.taskWaitingFor.textContent = waitingText;
@@ -1094,24 +1388,25 @@ function selectSession(id) {
 }
 
 function renderCatalog() {
-  renderOptions(els.session, [["", sessions.length ? "Choose a DSH conversation" : "No live conversation", true],
-    ...sessions.map((session) => [session.id, `${session.busy ? "● " : ""}${session.title?.trim() || "Untitled DSH conversation"}`])], sessionId);
+  renderOptions(els.session, [["", sessions.length ? t("chooseConversation") : t("noLiveConversation"), true],
+    ...sessions.map((session) => [session.id, `${session.busy ? "● " : ""}${session.title?.trim() || t("untitledConversation")}`])], sessionId);
   const selection = currentSession()?.selection;
   const selectedModel = currentModel();
   const selectedKey = selection ? modelKey(selection) : "";
-  const choices = models.map((model) => [modelKey(model), `${model.label || model.model}${model.vision ? " · Vision" : ""} — ${model.providerLabel || model.provider}`]);
-  if (!selectedModel) choices.unshift([selectedKey, selection ? `Unavailable: ${selection.model}` : "Choose a model", true]);
+  const choices = models.map((model) => [modelKey(model), `${model.label || model.model}${model.vision ? ` · ${t("visionBadge")}` : ""} — ${model.providerLabel || model.provider}`]);
+  if (!selectedModel) choices.unshift([selectedKey, selection ? `Unavailable: ${selection.model}` : t("chooseModel"), true]);
   renderOptions(els.model, choices, selectedKey);
   if (els.visionBadge) {
     if (selectedModel) {
       els.visionBadge.hidden = false;
-      els.visionBadge.textContent = selectedModel.vision ? "Vision" : "Text only";
+      els.visionBadge.textContent = selectedModel.vision ? t("visionBadge") : (currentUiLang() === "ar" ? "نص فقط" : "Text only");
       toggleClass(els.visionBadge, "text-only", !selectedModel.vision);
     } else {
       els.visionBadge.hidden = true;
     }
   }
   renderSummary();
+  renderQuickModelPopover();
   updateComposer();
 }
 
@@ -1256,7 +1551,83 @@ async function stopTurn() {
   }
 }
 
-async function refreshBridge() {
+function stopSseStream() {
+  if (sseController) {
+    sseController.abort();
+    sseController = null;
+  }
+  sseActive = false;
+}
+
+function ensureSseStream() {
+  if (sseController || !bridgeReady || !config.paired || typeof ReadableStream === "undefined") return;
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  const controller = new AbortController();
+  sseController = controller;
+  const revision = configRevision;
+  void (async () => {
+    try {
+      const res = await fetch(`${config.origin}${BASE_PATH}/events`, {
+        headers: { "x-dsh-token": config.token, accept: "text/event-stream" },
+        redirect: "error",
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (!res?.ok || !res.body || typeof res.body.getReader !== "function") return;
+      sseActive = true;
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      while (!controller.signal.aborted && revision === configRevision) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let sep;
+        while ((sep = buf.indexOf("\n\n")) !== -1) {
+          const block = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
+          let eventName = "";
+          let dataText = "";
+          for (const line of block.split("\n")) {
+            if (line.startsWith("event:")) eventName = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataText += line.slice(5).trim();
+          }
+          if (!eventName || !dataText) continue;
+          let payload = null;
+          try { payload = JSON.parse(dataText); } catch { continue; }
+          if (eventName === "catalog") {
+            if (Number.isSafeInteger(payload?.catalogRevision)) lastCatalogRevision = payload.catalogRevision;
+            void refreshCatalog();
+          } else if (eventName === "tasks") {
+            if (Number.isSafeInteger(payload?.tasksRevision)) lastTasksRevision = payload.tasksRevision;
+            if (!payload?.sessionId || payload.sessionId === sessionId) void refreshTasks();
+          } else if (eventName === "live" && payload?.sessionId === sessionId) {
+            const chat = activeChat(sessionId);
+            if (applyLiveRows(chat, payload.live, payload.liveSeq)) {
+              renderLiveRows();
+              updateComposer();
+            }
+          } else if (eventName === "chat" && payload?.sessionId === sessionId) {
+            void pollChat();
+          } else if (eventName === "tool_trace" && payload?.sessionId === sessionId && payload?.trace) {
+            applyToolTraces(sessionId, [payload.trace], payload.traceSeq);
+          } else if (eventName === "state") {
+            void refreshBridge();
+          }
+        }
+      }
+    } catch {
+      // Fallback to regular polling seamlessly.
+    } finally {
+      if (sseController === controller) {
+        sseController = null;
+        sseActive = false;
+      }
+    }
+  })();
+}
+
+async function refreshBridge({ force = false } = {}) {
   if (statusPending || !config.paired) return;
   const revision = configRevision;
   statusPending = true;
@@ -1267,6 +1638,7 @@ async function refreshBridge() {
     if (chatEpoch !== null && state.chatEpoch !== chatEpoch) {
       // A restarted Host has a new chat cursor even if its sequence is higher.
       ++configRevision;
+      stopSseStream();
       chatRequest?.abort();
       catalogRequest?.abort();
       chats.clear();
@@ -1275,20 +1647,25 @@ async function refreshBridge() {
       tailThinkingRows = [];
       tailThinkingHasLive = false;
       historyLoaded.clear();
+      clearedViewSessions.clear();
       stopConfirmations.clear();
       dismissedTasks.clear();
       sessionTasks = [];
+      lastCatalogRevision = 0;
+      lastTasksRevision = 0;
       chatDelayed = catalogDelayed = catalogLoaded = false;
       chatCursor = state.chatSeq;
-      setSendStatus("DSH restarted. The panel’s conversation view was reset.");
+      setSendStatus(t("dshRestarted"));
       renderChat();
       renderTaskCard();
     }
     chatEpoch = state.chatEpoch;
     chatCursor = state.chatSeq;
+    const wasReady = bridgeReady;
     bridgeReady = state.connected === true && state.extension?.protocol === 2;
     if (!bridgeReady) {
-      bridgeUnavailable("idle", "Connecting…");
+      stopSseStream();
+      bridgeUnavailable("idle", t("statusConnecting"), "statusConnecting");
       return;
     }
     bridgeIssue = "";
@@ -1298,18 +1675,28 @@ async function refreshBridge() {
       ? { loaded: loadedExtension, onDisk: diskExtension }
       : null;
     renderSyncStatus();
-    setStatus("ok", "Connected");
+    setStatus("ok", t("statusConnected"), t("statusConnected"), "statusConnected");
     if (pairAwaitingConnection) setPairOpen(false, { autoCloseSettings: true });
     updateComposer();
-    void refreshCatalog();
+    const nextCatRev = Number.isSafeInteger(state.catalogRevision) ? state.catalogRevision : null;
+    const nextTaskRev = Number.isSafeInteger(state.tasksRevision) ? state.tasksRevision : null;
+    const shouldFetchCatalog = force || !wasReady || !catalogLoaded || catalogDelayed || nextCatRev === null || nextCatRev !== lastCatalogRevision;
+    const shouldFetchTasks = force || !wasReady || nextTaskRev === null || nextTaskRev !== lastTasksRevision;
+    if (nextCatRev !== null) lastCatalogRevision = nextCatRev;
+    if (nextTaskRev !== null) lastTasksRevision = nextTaskRev;
+    if (shouldFetchCatalog) void refreshCatalog();
     void hydrateHistory(sessionId);
-    void refreshTasks();
+    if (shouldFetchTasks) void refreshTasks();
     void pollChat();
+    ensureSseStream();
   } catch (error) {
-    if (revision === configRevision) bridgeUnavailable("bad", messageOf(error));
+    if (revision === configRevision) {
+      stopSseStream();
+      bridgeUnavailable("bad", messageOf(error));
+    }
   } finally {
     statusPending = false;
-    if (revision !== configRevision) void refreshBridge();
+    if (revision !== configRevision) void refreshBridge({ force: true });
   }
 }
 
@@ -1372,7 +1759,7 @@ function tableAt(lines, i) {
 }
 
 function hasMarkdown(text) {
-  if (/```|`[^`\n]+`|\*\*[^*\n]+\*\*|(?<!\*)\*[^*\s][^*\n]*\*(?!\*)|^[ \t]*(?:#{1,4}\s+|>\s?|[-*]\s+|\d+\.\s+|-{3,}[ \t]*$)|\[[^\]]+\]\(https?:\/\/[^)\s]+\)/m.test(text)) return true;
+  if (/```|`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|(?<!\*)\*[^*\s][^*\n]*\*(?!\*)|^[ \t]*(?:#{1,4}\s+|>\s?|[-*]\s+|\d+\.\s+|-{3,}[ \t]*$)|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|https?:\/\/[^\s<>)\]]+/m.test(text)) return true;
   const lines = text.split(/\r?\n/);
   return lines.some((_, i) => tableAt(lines, i));
 }
@@ -1395,8 +1782,8 @@ function appendProse(parent, text) {
   if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
 }
 
-function appendInlineMarkdown(parent, text) {
-  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|(?<!\*)\*[^*\s][^*\n]*\*(?!\*)|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\))/g;
+function appendInlineMarkdown(parent, text, depth = 0) {
+  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|(?<!\*)\*[^*\s][^*\n]*\*(?!\*)|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\)|https?:\/\/[^\s<>)\]]+)/g;
   let cursor = 0;
   for (const match of text.matchAll(pattern)) {
     const index = match.index ?? 0;
@@ -1409,11 +1796,18 @@ function appendInlineMarkdown(parent, text) {
       parent.append(code);
     } else if (token.startsWith("**")) {
       const strong = document.createElement("strong");
-      appendProse(strong, token.slice(2, -2));
+      if (depth < 2) appendInlineMarkdown(strong, token.slice(2, -2), depth + 1);
+      else appendProse(strong, token.slice(2, -2));
       parent.append(strong);
+    } else if (token.startsWith("~~")) {
+      const del = document.createElement("del");
+      if (depth < 2) appendInlineMarkdown(del, token.slice(2, -2), depth + 1);
+      else appendProse(del, token.slice(2, -2));
+      parent.append(del);
     } else if (token.startsWith("*")) {
       const emphasis = document.createElement("em");
-      appendProse(emphasis, token.slice(1, -1));
+      if (depth < 2) appendInlineMarkdown(emphasis, token.slice(1, -1), depth + 1);
+      else appendProse(emphasis, token.slice(1, -1));
       parent.append(emphasis);
     } else if (token.startsWith("[")) {
       const split = token.indexOf("](");
@@ -1426,13 +1820,30 @@ function appendInlineMarkdown(parent, text) {
           link.href = parsed.href;
           link.target = "_blank";
           link.rel = "noopener noreferrer";
-          appendProse(link, label);
+          if (depth < 2) appendInlineMarkdown(link, label, depth + 1);
+          else appendProse(link, label);
           parent.append(link);
         } else {
           parent.append(document.createTextNode(token));
         }
       } catch {
         parent.append(document.createTextNode(token));
+      }
+    } else if (token.startsWith("http://") || token.startsWith("https://")) {
+      const clean = token.replace(/[.,!?;:،؛؟]+$/, "");
+      const trail = token.slice(clean.length);
+      try {
+        const parsed = new URL(clean);
+        const link = document.createElement("a");
+        link.href = parsed.href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.setAttribute("dir", "ltr");
+        link.textContent = clean;
+        parent.append(link);
+        if (trail) parent.append(document.createTextNode(trail));
+      } catch {
+        appendProse(parent, token);
       }
     }
     cursor = index + token.length;
@@ -1497,92 +1908,6 @@ function appendTable(parent, spec, lines, start) {
   return i;
 }
 
-// Fenced code gets the theme's shiki colours. The scanner is deliberately
-// small and forgiving: it only splits text into tokens, never rewrites it, so
-// the copy button and the bidi isolation keep seeing the original source.
-const CODE_KEYWORDS = new Set([
-  "as", "async", "await", "break", "case", "catch", "class", "const", "continue", "declare",
-  "default", "delete", "do", "else", "enum", "export", "extends", "finally", "for", "from",
-  "function", "get", "if", "implements", "import", "in", "instanceof", "interface", "let",
-  "namespace", "new", "of", "private", "protected", "public", "readonly", "return", "set",
-  "static", "super", "switch", "this", "throw", "try", "type", "typeof", "var", "void",
-  "while", "yield",
-  "and", "assert", "def", "del", "elif", "except", "global", "lambda", "nonlocal", "not",
-  "or", "pass", "raise", "with", "then", "fi", "done", "esac", "echo", "local", "require",
-]);
-const CODE_CONSTANTS = new Set([
-  "true", "false", "null", "undefined", "None", "True", "False", "nil", "NaN", "Infinity",
-]);
-const CODE_HASH_LANGUAGES =
-  /^(?:py|python|sh|bash|zsh|shell|yaml|yml|toml|ini|conf|cfg|env|dotenv|ps1|rb|ruby|pl|perl|r|jl|julia|nix|make|makefile|dockerfile|docker)$/;
-const CODE_PLAIN_LANGUAGES = /^(?:json|txt|text|plain|plaintext|log|md|markdown|csv|tsv)$/;
-
-function codePattern(hashComments, noComments) {
-  const parts = [
-    // Strings lead so a comment marker inside one stays literal text.
-    '"(?:\\\\.|[^"\\\\\\n])*"',
-    "'(?:\\\\.|[^'\\\\\\n])*'",
-    "`(?:\\\\.|[^`\\\\])*`",
-  ];
-  if (!noComments) parts.push("\\/\\*[\\s\\S]*?\\*\\/", "\\/\\/[^\\n]*");
-  if (hashComments) parts.push("#[^\\n]*");
-  else parts.push("#[0-9a-fA-F]{3,8}\\b");
-  parts.push("\\b(?:0[xX][0-9a-fA-F]+|\\d[\\d_]*(?:\\.[\\d_]+)?(?:[eE][+-]?\\d+)?)\\b");
-  parts.push("[A-Za-z_$][\\w$]*");
-  parts.push("[{}()\\[\\];:,.=+\\-*/%<>!?&|^~]+");
-  return new RegExp(parts.join("|"), "g");
-}
-
-function codeTextNode(text) {
-  return typeof document.createTextNode === "function"
-    ? document.createTextNode(text)
-    : Object.assign(document.createElement("span"), { textContent: text });
-}
-
-function classifyCodeToken(token, source, end, language, hashComments) {
-  const first = token[0];
-  if (first === '"' || first === "'" || first === "`") return "tok-string";
-  if (token.startsWith("//") || token.startsWith("/*")) return "tok-comment";
-  if (first === "#") return hashComments ? "tok-comment" : "tok-constant";
-  if (/^[0-9]/.test(first)) return "tok-number";
-  if (/^[A-Za-z_$]/.test(first)) {
-    if (CODE_CONSTANTS.has(token)) return "tok-constant";
-    if (CODE_KEYWORDS.has(token)) return "tok-keyword";
-    const following = source.slice(end).match(/^\s*(.)/);
-    const next = following ? following[1] : "";
-    if (next === "(") return "tok-function";
-    // Object keys in JSON and declarations in CSS read as names, not calls.
-    if (next === ":" && (/^json/.test(language) || /^(?:css|scss|less|sass)$/.test(language))) return "tok-constant";
-    return "";
-  }
-  if (/^[{}()[\];:,.=+\-*/%<>!?&|^~]+$/.test(token)) return "tok-punctuation";
-  return "";
-}
-
-function highlightSource(source, language) {
-  if (!source) return [];
-  const lang = (language || "").toLowerCase();
-  const hashComments = CODE_HASH_LANGUAGES.test(lang);
-  const pattern = codePattern(hashComments, CODE_PLAIN_LANGUAGES.test(lang));
-  const nodes = [];
-  let cursor = 0;
-  for (const match of source.matchAll(pattern)) {
-    if (match.index > cursor) nodes.push(codeTextNode(source.slice(cursor, match.index)));
-    cursor = match.index + match[0].length;
-    const className = classifyCodeToken(match[0], source, cursor, lang, hashComments);
-    if (!className) {
-      nodes.push(codeTextNode(match[0]));
-      continue;
-    }
-    const span = document.createElement("span");
-    span.className = className;
-    span.textContent = match[0];
-    nodes.push(span);
-  }
-  if (cursor < source.length) nodes.push(codeTextNode(source.slice(cursor)));
-  return nodes;
-}
-
 function makeCodeCopyButton(rawCode) {
   const button = document.createElement("button");
   button.type = "button";
@@ -1605,41 +1930,16 @@ function makeCodeCopyButton(rawCode) {
   return button;
 }
 
-function splitCodeFences(source) {
-  // Handle both closed fences and an unclosed trailing fence while streaming.
-  const out = [];
-  const normalized = source.replace(/\r\n/g, "\n");
-  let cursor = 0;
-  while (cursor < normalized.length) {
-    const start = normalized.indexOf("```", cursor);
-    if (start === -1) {
-      out.push({ type: "text", content: normalized.slice(cursor) });
-      break;
-    }
-    if (start > cursor) out.push({ type: "text", content: normalized.slice(cursor, start) });
-    const end = normalized.indexOf("```", start + 3);
-    if (end === -1) {
-      out.push({ type: "code", content: normalized.slice(start + 3), closed: false });
-      break;
-    }
-    out.push({ type: "code", content: normalized.slice(start + 3, end), closed: true });
-    cursor = end + 3;
-  }
-  return out;
-}
-
 function renderRichText(container, text) {
   const segments = splitCodeFences(text);
   for (const segment of segments) {
     if (!segment.content && segment.type !== "code") continue;
     if (segment.type === "code") {
-      const body = segment.content;
-      const fence = body.match(/^([a-z0-9_+-]*)[ \t]*\n/i);
-      const language = fence ? fence[1].toLowerCase() : "";
-      const inner = (fence ? body.slice(fence[0].length) : body).replace(/\n$/, "");
+      const language = segment.language || "";
+      const inner = String(segment.content ?? "").replace(/\n$/, "");
       const pre = document.createElement("pre");
       const code = document.createElement("code");
-      code.append(...highlightSource(inner, language));
+      highlightCodeInto(code, inner, language);
       pre.setAttribute("dir", "ltr");
       pre.className = "has-code-tools";
       pre.append(code);
@@ -1750,8 +2050,29 @@ function makeCopyButton(rawText) {
   return button;
 }
 
+function toolTraceElement(row) {
+  const details = document.createElement("details");
+  details.className = "msg tool-trace";
+  const items = Array.isArray(row.items) ? row.items : [{ summary: row.text, ok: row.ok !== false }];
+  const summary = document.createElement("summary");
+  summary.textContent = items.length === 1 ? t("toolStepsSingular") : t("toolStepsPlural", { n: items.length });
+  const list = document.createElement("ul");
+  list.className = "tool-trace-list";
+  for (const item of items) {
+    const li = document.createElement("li");
+    li.className = `tool-trace-item${item.ok === false ? " is-error" : ""}`;
+    li.textContent = item.summary || item.tool || "";
+    list.append(li);
+  }
+  details.append(summary, list);
+  const timeLabel = formatTime(row.at);
+  if (timeLabel) details.setAttribute("data-time", timeLabel);
+  return details;
+}
+
 function rowElement(row) {
   if (row.kind === "thinking") return thinkingElement(row);
+  if (row.kind === "tool-trace") return toolTraceElement(row);
   const element = document.createElement("div");
   const rich = row.kind === "assistant" && isRealDom() && hasMarkdown(row.text);
   element.className = `msg ${row.kind}${rich ? " rich" : ""}${row.live ? " live" : ""}`;
@@ -1767,14 +2088,14 @@ function rowElement(row) {
   }
   const timeLabel = formatTime(row.at);
   if (timeLabel) element.setAttribute("data-time", timeLabel);
-  if (row.kind === "assistant" && isRealDom()) {
+  if ((row.kind === "assistant" || row.kind === "user") && isRealDom()) {
     // SVG-only icon button adds zero text nodes so element.textContent stays pure.
     element.append(makeCopyButton(row.text));
   }
   if (row.screenshot) {
     const badge = document.createElement("small");
     badge.className = "attachment";
-    badge.textContent = "Viewport screenshot attached";
+    badge.textContent = t("viewportAttached");
     element.append(badge);
   }
   return element;
@@ -1796,7 +2117,7 @@ function thinkingElement(row) {
   const element = document.createElement("details");
   element.className = `msg thinking${row.live ? " live" : ""}`;
   const summary = document.createElement("summary");
-  summary.textContent = row.live ? "Thinking…" : "Thinking";
+  summary.textContent = row.live ? t("thinkingLive") : t("thinking");
   element.append(summary, thinkingBodyElement(row.text));
   const timeLabel = formatTime(row.at);
   if (timeLabel) element.setAttribute("data-time", timeLabel);
@@ -1811,7 +2132,7 @@ function thinkingGroupElement(items) {
   const summary = document.createElement("summary");
   const label = document.createElement("span");
   label.className = "thinking-group-label";
-  label.textContent = hasLive ? "Thinking…" : "Thinking";
+  label.textContent = hasLive ? t("thinkingLive") : t("thinking");
   const count = document.createElement("span");
   count.className = "thinking-group-count";
   count.textContent = String(items.length);
@@ -1827,7 +2148,7 @@ function thinkingGroupElement(items) {
     const stepSummary = document.createElement("summary");
     const stepTitle = document.createElement("span");
     stepTitle.className = "thinking-step-title";
-    stepTitle.textContent = row.live ? `Step ${index + 1}…` : `Step ${index + 1}`;
+    stepTitle.textContent = row.live ? t("thinkingStepLive", { n: index + 1 }) : t("thinkingStep", { n: index + 1 });
     stepSummary.append(stepTitle);
     const stepTime = formatTime(row.at);
     if (stepTime) {
@@ -1907,11 +2228,67 @@ function updateChatToolbar() {
   const chat = sessionId ? activeChat() : { rows: [], live: [] };
   const live = (chat.live ?? []).filter((row) => showThinking || row.kind !== "thinking");
   const rows = visibleRows(chat.rows);
-  if (els.chatToolbar) els.chatToolbar.hidden = rows.length + live.length === 0;
+  const canRestore = Boolean(sessionId && clearedViewSessions.has(sessionId) && rows.length + live.length === 0);
+  if (els.restoreHistory) els.restoreHistory.hidden = !canRestore;
+  if (els.chatToolbar) els.chatToolbar.hidden = rows.length + live.length === 0 && !canRestore;
   if (els.chatCount) {
     const count = rows.length + live.length;
-    els.chatCount.textContent = count === 1 ? "1 message" : `${count} messages`;
+    els.chatCount.textContent = count === 1 ? t("oneMessage") : t("manyMessages", { n: count });
   }
+}
+
+function applyToolTraces(id, traces, nextTraceSeq) {
+  if (!Array.isArray(traces) || !traces.length) return false;
+  const chat = activeChat(id);
+  if (Number.isSafeInteger(nextTraceSeq)) chat.traceAfter = Math.max(chat.traceAfter ?? 0, nextTraceSeq);
+  let changed = false;
+  for (const trace of traces) {
+    if (!trace || !Number.isSafeInteger(trace.seq) || trace.seq <= (chat.traceAfterSeen ?? 0)) continue;
+    chat.traceAfterSeen = trace.seq;
+    chat.traceAfter = Math.max(chat.traceAfter ?? 0, trace.seq);
+    const last = chat.rows.at(-1);
+    const item = { tool: trace.tool, summary: trace.summary || trace.tool, ok: trace.ok !== false };
+    if (last && last.kind === "tool-trace" && (!trace.requestId || last.requestId === trace.requestId)) {
+      last.items.push(item);
+      last.at = trace.at ?? Date.now();
+      changed = true;
+    } else {
+      chat.rows.push({ kind: "tool-trace", requestId: trace.requestId || "", items: [item], text: item.summary, at: trace.at ?? Date.now() });
+      changed = true;
+    }
+  }
+  if (changed && id === sessionId) renderChat();
+  return changed;
+}
+
+function patchLiveNodeInPlace(prevNode, nextNode) {
+  if (!prevNode || !nextNode || prevNode.tagName !== nextNode.tagName || typeof prevNode.replaceChildren !== "function") {
+    return false;
+  }
+  // Keep outer element mounted and skip touching unchanged leading blocks so
+  // text selected on earlier paragraphs survives live streaming updates.
+  prevNode.className = nextNode.className;
+  const prevChildren = [...(prevNode.children ?? [])];
+  const nextChildren = [...(nextNode.children ?? [])];
+  let samePrefix = 0;
+  while (
+    samePrefix < prevChildren.length - 1
+    && samePrefix < nextChildren.length - 1
+    && prevChildren[samePrefix].tagName === nextChildren[samePrefix].tagName
+    && prevChildren[samePrefix].className === nextChildren[samePrefix].className
+    && prevChildren[samePrefix].textContent === nextChildren[samePrefix].textContent
+  ) {
+    samePrefix += 1;
+  }
+  if (samePrefix === 0) {
+    prevNode.replaceChildren(...nextChildren);
+  } else {
+    for (let i = prevChildren.length - 1; i >= samePrefix; i -= 1) {
+      prevChildren[i].remove?.();
+    }
+    prevNode.append(...nextChildren.slice(samePrefix));
+  }
+  return true;
 }
 
 function liveRowOf(row) {
@@ -2010,12 +2387,20 @@ function renderLiveRows() {
     const nextNode = entry.build();
     const prevNode = liveElements.get(entry.key);
     if (prevNode && prevNode.parentNode === els.log) {
-      if (entry.isThinking) preserveGroupOpenState(prevNode, nextNode);
-      prevNode.replaceWith(nextNode);
+      if (entry.isThinking) {
+        preserveGroupOpenState(prevNode, nextNode);
+        prevNode.replaceWith(nextNode);
+        liveElements.set(entry.key, nextNode);
+      } else if (patchLiveNodeInPlace(prevNode, nextNode)) {
+        liveElements.set(entry.key, prevNode);
+      } else {
+        prevNode.replaceWith(nextNode);
+        liveElements.set(entry.key, nextNode);
+      }
     } else {
       els.log.append(nextNode);
+      liveElements.set(entry.key, nextNode);
     }
-    liveElements.set(entry.key, nextNode);
   }
   els.empty.hidden = rows.length + live.length > 0;
   updateChatToolbar();
@@ -2112,7 +2497,8 @@ function updateComposer() {
   const awaitingReply = Boolean(sessionId && chats.get(sessionId)?.pending);
   const busy = Boolean(session?.busy || awaitingReply);
   const targetReady = !targetDelayed && target.targetState === "ready";
-  const autoScreenshot = model?.vision === true && targetReady && target.tab?.active === true;
+  const visionActive = model?.vision === true;
+  const autoScreenshot = visionActive && screenshotAutoEnabled && targetReady && target.tab?.active === true;
   const length = els.input.value.trim().length;
   const tooLong = length > MAX_PROMPT_CHARS;
   const pairing = els.save.disabled;
@@ -2121,36 +2507,46 @@ function updateComposer() {
 
   els.target.disabled = controlsLocked || targetPending || target.tabs.length === 0;
   els.activate.disabled = controlsLocked || targetPending;
+  if (els.summaryActivate) els.summaryActivate.disabled = els.activate.disabled;
   els.pinActive.disabled = controlsLocked || targetPending;
   els.session.disabled = !bridgeReady || !sessions.length || editingContext;
   els.newSession.disabled = !bridgeReady || catalogDelayed || !catalogLoaded || editingContext || Boolean(preferredSessionId);
+  if (els.quickNewSession) els.quickNewSession.disabled = els.newSession.disabled;
+  if (els.screenshotModeBtn) {
+    els.screenshotModeBtn.hidden = !visionActive;
+    els.screenshotModeBtn.disabled = controlsLocked;
+  }
+  if (els.readOnlyBtn) els.readOnlyBtn.disabled = controlsLocked;
+  if (els.retrySend) els.retrySend.hidden = !lastFailedPrompt || sendPending || busy;
   els.model.disabled = !bridgeReady || catalogDelayed || !session || !models.length || busy || editingContext;
+  if (els.quickTabBtn) els.quickTabBtn.disabled = controlsLocked || targetPending;
+  if (els.quickModelBtn) els.quickModelBtn.disabled = !bridgeReady || catalogDelayed || !session || !models.length || editingContext;
   els.input.readOnly = !session || controlsLocked;
   els.input.setAttribute("aria-invalid", String(tooLong));
   els.keyboardHint.hidden = els.input.readOnly;
 
   // This guide explains what blocks Send and offers a shortcut to the next input.
   let guide = [];
-  if (tooLong) guide = [`Shorten your message to ${MAX_PROMPT_CHARS.toLocaleString()} characters (excluding surrounding whitespace).`, "", "", true];
-  else if (pairing) guide = ["Saving the DSH pairing…"];
-  else if (!config.paired) guide = ["Pair this panel with your local DSH app to start.", "pair", "Connect to DSH"];
+  if (tooLong) guide = [t("guideTooLong", { max: MAX_PROMPT_CHARS.toLocaleString() }), "", "", true];
+  else if (pairing) guide = [t("guideSavingPair")];
+  else if (!config.paired) guide = [t("guidePairStart"), "pair", t("connectToDsh")];
   else if (!bridgeReady) guide = bridgeIssue
-    ? [bridgeIssue, "pair", "Check pairing", true]
-    : ["Waiting for DSH to connect. Make sure DSH is open.", "pair", "Check pairing"];
-  else if (targetPending) guide = ["Updating the target tab…"];
-  else if (targetDelayed) guide = ["Checking the target tab. Sending will resume once it’s confirmed."];
+    ? [bridgeIssue, "pair", t("guideCheckPairing"), true]
+    : [t("guideWaitingDsh"), "pair", t("guideCheckPairing")];
+  else if (targetPending) guide = [t("guideUpdatingTarget")];
+  else if (targetDelayed) guide = [t("guideCheckingTarget")];
   else if (target.targetState !== "ready") {
-    const reason = ({ closed: "The pinned tab was closed.", unsupported: "The pinned tab is not an HTTP(S) page." })[target.targetState];
+    const reason = ({ closed: t("guideTabClosed"), unsupported: t("guideTabUnsupported") })[target.targetState];
     guide = target.tabs.length
-      ? [reason || "Pin a web tab to tell DSH which page to use.", "target", "Choose tab"]
-      : [targetError || `${reason ? `${reason} ` : ""}Open a web page to continue.`, "", "", Boolean(targetError)];
-  } else if (!catalogLoaded && !catalogDelayed) guide = ["Loading conversations and models…"];
+      ? [reason || t("guidePinTab"), "target", t("guideChooseTab")]
+      : [targetError || t("guideOpenWeb", { prefix: reason ? `${reason} ` : "" }), "", "", Boolean(targetError)];
+  } else if (!catalogLoaded && !catalogDelayed) guide = [t("guideLoadingCatalog")];
   else if (!catalogDelayed && !newSessionPending && !preferredSessionId && !session) guide = sessions.length
-    ? ["Choose the conversation that should receive your message.", "session", "Choose conversation"]
-    : ["No live conversations. Create one to start chatting.", "newSession", "Set up conversation"];
+    ? [t("guideChooseConv"), "session", t("guideChooseConvBtn")]
+    : [t("guideNoConvs"), "newSession", t("guideSetupConvBtn")];
   else if (!catalogDelayed && session && !model) guide = models.length
-    ? ["Choose an available model for this conversation.", "model", "Choose model"]
-    : ["No models available. Configure a model in DSH to continue."];
+    ? [t("guideChooseModel"), "model", t("guideChooseModelBtn")]
+    : [t("guideNoModels")];
   renderComposerGuide(guide[0] ?? "", ...guide.slice(1));
 
   els.send.disabled = Boolean(guide.length || !catalogLoaded || catalogDelayed || preferredSessionId || busy || editingContext || composingPrompt || !length);
@@ -2181,16 +2577,16 @@ function updateComposer() {
   const activeBrowserAction = browserActionActivity?.active && typeof browserActionActivity.status === "string"
     && (!target.targetTabId || !browserActionActivity.tabId || browserActionActivity.tabId === target.targetTabId)
     ? browserActionActivity : null;
-  const activity = stopPending ? "Requesting a stop in DSH…"
-    : awaitingStop ? "Stop requested. Waiting for DSH…"
-    : stopUnconfirmed ? "Stop not confirmed. Check DSH or try Stop again."
-    : sendPending ? (autoScreenshot ? "Capturing the pinned viewport…" : "Sending to DSH…")
+  const activity = stopPending ? t("actStopping")
+    : awaitingStop ? t("actStopRequested")
+    : stopUnconfirmed ? t("actStopUnconfirmed")
+    : sendPending ? (autoScreenshot ? t("actCapturing") : t("actSending"))
     : activeBrowserAction ? activeBrowserAction.status
-    : newSessionPending ? "Creating a DSH conversation…"
-    : preferredSessionId ? "Loading the new conversation…"
-    : modelPending ? "Updating the model…"
-    : awaitingReply ? "Waiting for the DSH reply…"
-    : busy ? "This DSH conversation is running a turn…"
+    : newSessionPending ? t("actCreatingSession")
+    : preferredSessionId ? t("actLoadingSession")
+    : modelPending ? t("actUpdatingModel")
+    : awaitingReply ? t("actWaitingReply")
+    : busy ? t("actTurnRunning")
     : "";
   const showBrowserAction = Boolean(activeBrowserAction && activity === activeBrowserAction.status);
   els.activityBar.hidden = !activity || Boolean(els.sendStatus.textContent);
@@ -2214,18 +2610,22 @@ async function send() {
   const id = sessionId;
   const requestId = crypto.randomUUID();
   const tabId = target.targetTabId;
-  const screenshot = currentModel()?.vision === true && target.tab?.active === true ? "auto" : false;
+  const screenshot = currentModel()?.vision === true && screenshotAutoEnabled && target.tab?.active === true ? "auto" : false;
   const revision = configRevision;
   const chat = activeChat(id);
   // Suspend the chat poll until the accepted user row is in order.
   chatRequest?.abort();
   catalogRequest?.abort();
   sendPending = true;
+  lastFailedPrompt = "";
   setSendStatus("");
   updateComposer();
   try {
-    const result = await api("/ask", { body: { text, sessionId: id, targetTabId: tabId, screenshot, requestId } });
+    const payload = { text, sessionId: id, targetTabId: tabId, screenshot, requestId, ...(readOnlyMode ? { readOnly: true } : {}) };
+    const result = await api("/ask", { body: payload });
     if (revision !== configRevision) return;
+    lastSentPrompt = text;
+    clearedViewSessions.delete(id);
     chat.pending = result.requestId ?? requestId;
     chat.live = [];
     addChatRow(id, { kind: "user", text, screenshot: result.screenshot === true, at: Date.now() });
@@ -2233,7 +2633,10 @@ async function send() {
     drafts.delete(id);
     autoResizeInput();
   } catch (error) {
-    if (revision === configRevision) setSendStatus(messageOf(error), true);
+    if (revision === configRevision) {
+      lastFailedPrompt = text;
+      setSendStatus(messageOf(error), true);
+    }
   } finally {
     sendPending = false;
     updateComposer();
@@ -2248,17 +2651,19 @@ async function pollChat() {
   const controller = new AbortController();
   chatRequest = controller;
   try {
-    const { rows, chatEpoch: epoch, live, liveSeq } = await api(
-      `/chat?after=${chat.after}&sessionId=${encodeURIComponent(id)}&epoch=${encodeURIComponent(chatEpoch)}&liveSeq=${chat.liveSeq ?? 0}`,
+    const traceParam = Number.isSafeInteger(chat.traceAfter) ? `&traceAfter=${chat.traceAfter}` : "&traceAfter=0";
+    const { rows, chatEpoch: epoch, live, liveSeq, traces, traceSeq } = await api(
+      `/chat?after=${chat.after}&sessionId=${encodeURIComponent(id)}&epoch=${encodeURIComponent(chatEpoch)}&liveSeq=${chat.liveSeq ?? 0}${traceParam}`,
       { signal: controller.signal, timeoutMs: CHAT_TIMEOUT_MS });
     if (controller.signal.aborted || sessionId !== id) return;
     if (!Array.isArray(rows) || typeof epoch !== "string") throw new Error("Unexpected reply data.");
     if (epoch !== chatEpoch) {
-      void refreshBridge();
+      void refreshBridge({ force: true });
       return;
     }
     chatDelayed = false;
     const liveChanged = applyLiveRows(chat, live, liveSeq);
+    const tracesAdded = applyToolTraces(id, traces, traceSeq);
     let rowsAdded = false;
     for (const row of rows) {
       if (!Number.isSafeInteger(row?.seq) || row.seq <= chat.after) continue;
@@ -2282,7 +2687,7 @@ async function pollChat() {
     if (liveChanged && id === sessionId) renderLiveRows();
     updateComposer();
     // Keep the long poll attached while text is still arriving.
-    if (liveChanged || rowsAdded) setTimeout(() => void pollChat(), 60);
+    if (liveChanged || rowsAdded || tracesAdded) setTimeout(() => void pollChat(), 60);
   } catch {
     if (!controller.signal.aborted && sessionId === id) {
       chatDelayed = true;
@@ -2334,16 +2739,44 @@ els.token.addEventListener("paste", (event) => {
 
 let copyPairPathTimer = null;
 els.copyPairPath?.addEventListener("click", async () => {
-  if (!await copyText("%USERPROFILE%\\.dsh\\browser-bridge.json")) return;
+  if (!await copyText(defaultPairingPath())) return;
   clearTimeout(copyPairPathTimer);
-  els.copyPairPath.textContent = "Copied";
+  els.copyPairPath.textContent = t("copied");
   copyPairPathTimer = setTimeout(() => {
     copyPairPathTimer = null;
-    els.copyPairPath.textContent = "Copy path";
+    els.copyPairPath.textContent = t("copyPath");
   }, 1400);
+});
+els.importPairFile?.addEventListener("click", () => {
+  els.pairFileInput?.click?.();
+});
+els.pairFileInput?.addEventListener("change", async () => {
+  const file = els.pairFileInput.files?.[0];
+  els.pairFileInput.value = "";
+  if (!file) return;
+  try {
+    const raw = await file.text();
+    const parsed = tryParseBridgeJson(raw);
+    if (!parsed) {
+      setPairMsg(t("fileImportFailed"), true);
+      return;
+    }
+    els.origin.value = parsed.origin;
+    els.token.value = parsed.token;
+    setPairMsg(t("fileImported"));
+    void savePair();
+  } catch {
+    setPairMsg(t("fileImportFailed"), true);
+  }
 });
 els.toggleTokenVis?.addEventListener("click", () => {
   setTokenVisible(els.token.type === "password");
+});
+els.langPills?.addEventListener("click", (event) => {
+  const button = event.target?.closest?.(".lang-pill");
+  if (!button) return;
+  const choice = button.getAttribute("data-lang-choice") ?? "";
+  applyLanguage(choice, { save: true });
 });
 els.themePills?.addEventListener("click", (event) => {
   const button = event.target?.closest?.(".theme-pill");
@@ -2360,31 +2793,169 @@ els.cursorThemePills?.addEventListener("click", (event) => {
   // Repaint the pinned cursor now instead of waiting for the next browser action.
   void runtime({ type: "cursor-theme", theme: cursorTheme }).catch(() => {});
 });
+els.customCssPresets?.addEventListener("click", (event) => {
+  const button = event.target?.closest?.("[data-css-preset]");
+  const key = button?.getAttribute?.("data-css-preset");
+  const preset = key ? CUSTOM_CSS_PRESETS[key] : null;
+  if (!preset) return;
+  customCssEnabled = true;
+  if (!commitCustomCss(preset.css)) return;
+  if (els.customCssInput) els.customCssInput.value = preset.css;
+  void saveCustomCss();
+});
 els.customCssInput?.addEventListener("input", () => {
   if (!commitCustomCss(els.customCssInput.value)) return;
   setCustomCssStatus("");
   queueCustomCssSave();
 });
+const pauseCustomCss = () => {
+  customCssEnabled = false;
+  applyCustomCss(customCss);
+  setCustomCssStatus(t("pausedCssStatus"));
+  void saveCustomCss();
+};
+const enableCustomCss = () => {
+  customCssEnabled = true;
+  applyCustomCss(customCss);
+  void saveCustomCss();
+};
 const clearCustomCss = () => {
+  const previous = customCss;
+  customCssEnabled = true;
   commitCustomCss("");
   if (els.customCssInput) els.customCssInput.value = "";
   void saveCustomCss();
+  if (previous.trim()) {
+    customCssUndoValue = previous;
+    if (els.customCssUndo) els.customCssUndo.hidden = false;
+    setCustomCssStatus(t("clearedCssStatus"));
+    clearTimeout(customCssUndoTimer);
+    customCssUndoTimer = setTimeout(() => {
+      customCssUndoTimer = null;
+      customCssUndoValue = "";
+      if (els.customCssUndo) els.customCssUndo.hidden = true;
+    }, 6_000);
+    customCssUndoTimer.unref?.();
+  }
 };
 els.customCssClear?.addEventListener("click", clearCustomCss);
-els.customCssOff?.addEventListener("click", clearCustomCss);
+els.customCssOff?.addEventListener("click", pauseCustomCss);
+els.customCssEnable?.addEventListener("click", enableCustomCss);
+els.customCssUndo?.addEventListener("click", () => {
+  if (!customCssUndoValue) return;
+  const restored = customCssUndoValue;
+  customCssUndoValue = "";
+  clearTimeout(customCssUndoTimer);
+  customCssUndoTimer = null;
+  if (els.customCssUndo) els.customCssUndo.hidden = true;
+  customCssEnabled = true;
+  commitCustomCss(restored);
+  if (els.customCssInput) els.customCssInput.value = restored;
+  setCustomCssStatus(t("restoredCssStatus"));
+  void saveCustomCss();
+});
+els.screenshotModeBtn?.addEventListener("click", () => {
+  applyScreenshotMode(!screenshotAutoEnabled, { save: true });
+  updateComposer();
+});
+els.readOnlyBtn?.addEventListener("click", () => {
+  applyReadOnlyMode(!readOnlyMode, { save: true });
+  updateComposer();
+});
+els.readOnlyToggle?.addEventListener("change", () => {
+  applyReadOnlyMode(els.readOnlyToggle.checked === true, { save: true });
+  updateComposer();
+});
+els.allowPasswordsToggle?.addEventListener("change", () => {
+  allowPasswordFields = els.allowPasswordsToggle.checked === true;
+  void saveSafetyPreferences();
+});
+els.blockedDomainsInput?.addEventListener("input", () => {
+  blockedDomainsText = els.blockedDomainsInput.value;
+  clearTimeout(blockedDomainsTimer);
+  blockedDomainsTimer = setTimeout(() => {
+    blockedDomainsTimer = null;
+    void saveSafetyPreferences();
+  }, 500);
+});
 // A second panel on another tab should follow the same stylesheet.
 chrome.storage?.onChanged?.addListener?.((changes, area) => {
-  if (area !== "local" || !changes?.customCss) return;
-  const next = typeof changes.customCss.newValue === "string" ? changes.customCss.newValue : "";
-  if (next !== customCss) applyCustomCss(next);
+  if (area !== "local") return;
+  if (changes?.customCssEnabled) {
+    customCssEnabled = changes.customCssEnabled.newValue !== false;
+    applyCustomCss(customCss);
+  }
+  if (changes?.customCss) {
+    const next = typeof changes.customCss.newValue === "string" ? changes.customCss.newValue : "";
+    if (next !== customCss) applyCustomCss(next);
+  }
 });
 els.refreshAll?.addEventListener("click", async () => {
   toggleClass(els.refreshAll, "spinning", true);
   try {
-    await Promise.all([refreshTarget(), refreshBridge(), refreshCatalog()]);
+    await Promise.all([refreshTarget(), refreshBridge({ force: true }), refreshCatalog()]);
   } finally {
     setTimeout(() => toggleClass(els.refreshAll, "spinning", false), 350);
   }
+});
+els.quickNewSession?.addEventListener("click", () => void createSession());
+els.summaryActivate?.addEventListener("click", () => void updateTarget("target-activate", target.targetTabId));
+els.quickTabBtn?.addEventListener("click", () => toggleQuickPopover("tab"));
+els.quickModelBtn?.addEventListener("click", () => toggleQuickPopover("model"));
+els.quickPinActive?.addEventListener("click", () => {
+  closeQuickPopovers();
+  void pinCurrentActiveTab();
+});
+els.quickTabList?.addEventListener("click", (event) => {
+  const button = event.target?.closest?.("[data-tab-id]");
+  const id = Number(button?.getAttribute?.("data-tab-id"));
+  if (!Number.isInteger(id)) return;
+  closeQuickPopovers();
+  void updateTarget("target-set", id);
+});
+els.quickModelList?.addEventListener("click", (event) => {
+  const button = event.target?.closest?.("[data-model-key]");
+  const key = button?.getAttribute?.("data-model-key");
+  if (!key) return;
+  closeQuickPopovers();
+  void changeModel(key);
+});
+els.quickEffortPills?.addEventListener("click", (event) => {
+  const button = event.target?.closest?.(".effort-pill");
+  const effort = button?.getAttribute?.("data-effort");
+  if (!effort) return;
+  void changeEffort(effort);
+});
+document.addEventListener?.("click", (event) => {
+  const clicked = event?.target;
+  if (!clicked) return;
+  const inQuick = els.quickTabPopover?.contains?.(clicked)
+    || els.quickModelPopover?.contains?.(clicked)
+    || els.quickTabBtn?.contains?.(clicked)
+    || els.quickModelBtn?.contains?.(clicked);
+  if (!inQuick) closeQuickPopovers();
+});
+document.addEventListener?.("keydown", (event) => {
+  if (event?.key === "Escape" && ((els.quickTabPopover && !els.quickTabPopover.hidden) || (els.quickModelPopover && !els.quickModelPopover.hidden))) {
+    event.preventDefault?.();
+    closeQuickPopovers({ restoreFocus: true });
+  }
+});
+els.mouseRestart?.addEventListener("click", async () => {
+  if (!Number.isInteger(target.targetTabId)) return;
+  try {
+    await runtime({ type: "mouse-mode-start", tabId: target.targetTabId, force: true });
+    await refreshTarget();
+  } catch (error) {
+    setSendStatus(messageOf(error), true);
+  }
+});
+els.retrySend?.addEventListener("click", () => {
+  if (!lastFailedPrompt || sendPending) return;
+  els.input.value = lastFailedPrompt;
+  autoResizeInput();
+  updateComposer();
+  void send();
 });
 function toggleUnifiedSettings(opener) {
   const next = !els.settingsBody.hidden;
@@ -2460,10 +3031,29 @@ els.input.addEventListener("compositionend", () => {
   updateComposer();
 });
 els.input.addEventListener("keydown", (event) => {
+  if (event.key === "ArrowUp" && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey
+      && !els.input.value && lastSentPrompt && !els.input.readOnly) {
+    event.preventDefault();
+    els.input.value = lastSentPrompt;
+    autoResizeInput();
+    updateComposer();
+    return;
+  }
   if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey ||
       event.isComposing || event.keyCode === 229 || composingPrompt || els.send.disabled) return;
   event.preventDefault();
   if (!event.repeat) void send();
+});
+document.addEventListener?.("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.shiftKey && String(event.key).toLowerCase() === "c") {
+    const rows = sessionId ? visibleRows(activeChat().rows) : [];
+    const lastAssistant = [...rows].reverse().find((row) => row.kind === "assistant" && row.text);
+    if (!lastAssistant) return;
+    event.preventDefault();
+    void copyText(lastAssistant.text).then((ok) => {
+      if (ok) setSendStatus(t("copied"));
+    });
+  }
 });
 els.send.addEventListener("click", () => void send());
 els.log.addEventListener("scroll", updateJumpButton);
@@ -2497,7 +3087,15 @@ els.clearChat?.addEventListener("click", () => {
   if (!sessionId) return;
   activeChat().rows = [];
   activeChat().live = [];
+  clearedViewSessions.add(sessionId);
   renderChat();
+});
+els.restoreHistory?.addEventListener("click", () => {
+  if (!sessionId) return;
+  clearedViewSessions.delete(sessionId);
+  historyLoaded.delete(sessionId);
+  updateChatToolbar();
+  void hydrateHistory(sessionId);
 });
 
 let targetTimer = null;
@@ -2521,20 +3119,33 @@ chrome.runtime?.onMessage?.addListener?.((message) => {
   }
 });
 
+document.addEventListener?.("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    stopSseStream();
+    return;
+  }
+  if (config.paired) void refreshBridge({ force: true });
+  void refreshTarget();
+});
+
 async function start() {
   await loadConfig();
   if (!config.paired) {
-    bridgeUnavailable("idle", "Not paired");
+    bridgeUnavailable("idle", t("statusNotPaired"), "statusNotPaired");
     setPairOpen(true);
   } else {
-    void refreshBridge();
+    void refreshBridge({ force: true });
   }
   await refreshTarget();
   await autoPinActiveTab();
   setInterval(() => {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     void refreshBridge();
     if (bridgeReady || targetDelayed) void refreshTarget();
-  }, 4000);
-  setInterval(() => void pollChat(), 1000);
+  }, 5000);
+  setInterval(() => {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    if (!sseActive) void pollChat();
+  }, 1500);
 }
 void start();

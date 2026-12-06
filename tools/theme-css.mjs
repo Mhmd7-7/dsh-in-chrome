@@ -34,18 +34,38 @@ function extractTokens(source) {
   return JSON.parse(source.slice(open, close + 2));
 }
 
-const plugin = extractTokens(await readFile(resolve(pluginDir, 'lib/client.js'), 'utf8'));
-const palette = JSON.parse(await readFile(palettePath, 'utf8'));
+async function readRequiredFile(path, labelName) {
+  try {
+    return await readFile(path, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      throw new Error(
+        `Missing ${labelName} at ${path}.\n`
+        + `Pass --plugin <dir> and --palette <file>, or set DSH_HOME to a DSH profile with dsh-theme-black-blue installed.`,
+      );
+    }
+    throw error;
+  }
+}
+
+const plugin = extractTokens(await readRequiredFile(resolve(pluginDir, 'lib/client.js'), 'theme plugin client.js'));
+const palette = JSON.parse(await readRequiredFile(palettePath, 'theme workshop palette.json'));
 
 const label = (key) => key.replace(/^--/, '');
 
-function build(mode) {
+function build(mode, baseline = null) {
   const base = palette[mode] ?? {};
   const keys = new Set([...Object.keys(base), ...Object.keys(plugin)]);
   const rows = new Map();
   for (const key of keys) {
     const value = plugin[key]?.[mode] ?? base[key];
-    if (typeof value === 'string' && value.trim()) rows.set(key, value.trim());
+    if (typeof value === 'string' && value.trim()) {
+      const trimmed = value.trim();
+      // Skip dark tokens whose value already matches :root (light) so static
+      // ladder values are not duplicated twice in every dark block.
+      if (baseline && baseline.get(key) === trimmed) continue;
+      rows.set(key, trimmed);
+    }
   }
   // Statics first (the ladder), then aliases, then component-specific tokens.
   const group = (key) =>
@@ -55,6 +75,8 @@ function build(mode) {
           : key.startsWith('--shiki-') ? 4 : 3;
   return [...rows.entries()].sort((a, b) => group(a[0]) - group(b[0]) || a[0].localeCompare(b[0]));
 }
+
+const lightMap = new Map(build('light'));
 
 function block(mode, indent) {
   const pad = ' '.repeat(indent);
@@ -67,7 +89,8 @@ function block(mode, indent) {
   ]);
   let out = '';
   let current = -1;
-  for (const [key, value] of build(mode)) {
+  const entries = build(mode, mode === 'dark' ? lightMap : null);
+  for (const [key, value] of entries) {
     const group = key.startsWith('--dsw-static-') ? 0
       : key.startsWith('--dsw-alias-') ? 1
         : key.startsWith('--dsw-specific-') ? 2

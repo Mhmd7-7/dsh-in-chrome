@@ -5,10 +5,23 @@ import vm from 'node:vm';
 import { test } from 'node:test';
 
 const worker = (await readFile(new URL('../extension/background.js', import.meta.url), 'utf8'))
-  .replace('import { pageActivity } from "./activity.js";', '');
+  .replace('import { pageActivity } from "./activity.js";', '')
+  .replace(/import\s*\{[\s\S]*?\}\s*from\s*"\.\/worker\/dom-scripts\.js";/, '');
+const domScripts = (await readFile(new URL('../extension/worker/dom-scripts.js', import.meta.url), 'utf8'))
+  .replace(/^export /gm, '');
 const activity = (await readFile(new URL('../extension/activity.js', import.meta.url), 'utf8'))
   .replace('export function pageActivity', 'function pageActivity');
-const panel = await readFile(new URL('../extension/sidepanel.js', import.meta.url), 'utf8');
+const panelI18n = (await readFile(new URL('../extension/panel/i18n.js', import.meta.url), 'utf8'))
+  .replace(/^export /gm, '');
+const panelMarkdown = (await readFile(new URL('../extension/panel/markdown.js', import.meta.url), 'utf8'))
+  .replace(/^export /gm, '')
+  .replace(/^function appendProse\b/m, 'function _panelMarkdownAppendProse')
+  .replace(/^function appendInlineMarkdown\b/m, 'function _panelMarkdownAppendInlineMarkdown');
+const panelPresets = (await readFile(new URL('../extension/panel/presets.js', import.meta.url), 'utf8'))
+  .replace(/^export /gm, '');
+const panelRaw = (await readFile(new URL('../extension/sidepanel.js', import.meta.url), 'utf8'))
+  .replace(/^import\s+[\s\S]*?from\s+"\.\/panel\/[^"]+";\r?\n/gm, '');
+const panel = `${panelI18n}\n${panelMarkdown}\n${panelPresets}\n${panelRaw}`;
 const html = await readFile(new URL('../extension/sidepanel.html', import.meta.url), 'utf8');
 const manifest = JSON.parse(await readFile(new URL('../extension/manifest.json', import.meta.url), 'utf8'));
 
@@ -156,7 +169,7 @@ function mockWorker() {
       },
     },
   };
-  const code = `${activity}\n${worker}\n;globalThis.commands = { executeCommand, setTarget, pageClick, pageSnapshot, pageRead, pageEval, pageType, pageScroll, cdpEvalInTab, syncTaskAlarms, resolveTaskTab };`;
+  const code = `${activity}\n${domScripts}\n${worker}\n;globalThis.commands = { executeCommand, setTarget, pageClick, pageSnapshot, pageRead, pageEval, pageType, pageScroll, cdpEvalInTab, syncTaskAlarms, resolveTaskTab, reconcileOrphanDebuggers };`;
   const globals = {
     chrome, crypto: webcrypto, atob, URL, AbortController,
     btoa: (value) => Buffer.from(value, 'binary').toString('base64'),
@@ -208,6 +221,7 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
       textContent: '', attributes,
       focus() { activeElement = this; },
       setAttribute(name, value) { attributes[name] = value; },
+      getAttribute(name) { return attributes[name] ?? null; },
       addEventListener(name, listener) { events.set(name, listener); },
       trigger(name, payload) { return events.get(name)?.(payload); },
       append(...children) {
@@ -475,7 +489,7 @@ test('the panel stores the chosen AI-mouse cursor theme and tells the worker', a
   assert.equal(run('cursorTheme'), 'orange');
 });
 
-test('custom panel CSS applies live, saves, and can be cleared from the corner switch', async () => {
+test('custom panel CSS applies live, saves, pauses from the corner switch, and supports clear with Undo', async () => {
   assert.match(html, /<details id="customCssBox"[\s\S]*id="customCssInput"[\s\S]*id="customCssClear"/);
   const storage = {};
   const { elements, run } = mockPanel({ storage });
@@ -489,13 +503,37 @@ test('custom panel CSS applies live, saves, and can be cleared from the corner s
   assert.equal(elements.get('customCssActiveBadge').hidden, false);
   assert.equal(elements.get('customCssStatus').textContent, 'Saved.');
 
-  // The pill clears CSS even when a rule hides the settings row itself.
+  // The header pill pauses CSS without deleting saved styles; Enable restores it.
   elements.get('customCssOff').trigger('click');
+  await new Promise(setImmediate);
+  assert.equal(storage.customCss, ':root { --accent: #ff7a1a }', 'saved CSS stays preserved when paused');
+  assert.equal(storage.customCssEnabled, false);
+  assert.equal(elements.get('dshCustomCss').textContent, '');
+  assert.equal(elements.get('customCssOff').hidden, true);
+  assert.equal(elements.get('customCssEnable').hidden, false);
+
+  elements.get('customCssEnable').trigger('click');
+  await new Promise(setImmediate);
+  assert.equal(storage.customCssEnabled, true);
+  assert.equal(elements.get('dshCustomCss').textContent, ':root { --accent: #ff7a1a }');
+  assert.equal(elements.get('customCssOff').hidden, false);
+
+  // Clear wipes CSS and exposes Undo to recover it cleanly.
+  elements.get('customCssClear').trigger('click');
   await new Promise(setImmediate);
   assert.equal(storage.customCss, '');
   assert.equal(elements.get('dshCustomCss').textContent, '');
-  assert.equal(elements.get('customCssOff').hidden, true);
   assert.equal(elements.get('customCssInput').value, '');
+  assert.equal(elements.get('customCssUndo').hidden, false);
+
+  elements.get('customCssUndo').trigger('click');
+  await new Promise(setImmediate);
+  assert.equal(storage.customCss, ':root { --accent: #ff7a1a }');
+  assert.equal(elements.get('dshCustomCss').textContent, ':root { --accent: #ff7a1a }');
+  assert.equal(elements.get('customCssUndo').hidden, true);
+
+  elements.get('customCssClear').trigger('click');
+  await new Promise(setImmediate);
 
   // Oversized input is refused instead of being applied or stored.
   run(`commitCustomCss(${JSON.stringify('a'.repeat(20_001))})`);
@@ -505,6 +543,7 @@ test('custom panel CSS applies live, saves, and can be cleared from the corner s
 
   // A saved stylesheet is restored when the panel opens.
   storage.customCss = 'body { letter-spacing: 0 }';
+  storage.customCssEnabled = true;
   await run('loadConfig()');
   assert.equal(elements.get('dshCustomCss').textContent, 'body { letter-spacing: 0 }');
   assert.equal(elements.get('customCssInput').value, 'body { letter-spacing: 0 }');
@@ -1441,9 +1480,8 @@ test('consecutive thinking rows collapse into one group with separated inner ste
   assert.equal(afterLive[2].children[0].children[1].textContent, '2');
 });
 
-test('the hidden direction card leaves both chat surfaces on Auto despite a saved manual mode', async () => {
-  const card = html.match(/<details\b[^>]*class="[^"]*\bdirection-settings\b[^"]*"[^>]*>/)?.[0];
-  assert.match(card ?? '', /\shidden(?=\s|>)/);
+test('dead direction card is removed and both chat surfaces stay on Auto despite a saved manual mode', async () => {
+  assert.doesNotMatch(html, /class="[^"]*\bdirection-settings\b/);
   assert.match(html, /<textarea\b[^>]*\bid="input"[^>]*\sdir="auto"[^>]*\sdata-smart-bidi="true"/);
   assert.match(html, /<main\b[^>]*\bid="log"[^>]*\sdata-message-dir="auto"[^>]*\sdata-smart-bidi="true"/);
 
@@ -2108,4 +2146,152 @@ test('pinned cursor hides after 5s idle and reappears when used', () => {
   ctx.pageActivity({ clearCursor: true });
   assert.deepEqual(shown(ctx.pageActivity({ pinnedCursor: 'show', cursorDurationMs: 0 })), { cursorShown: true, arrived: true });
   assert.deepEqual(cursorState(), ['idle', 'Idle']);
+});
+
+test('package.json and extension manifest share the same version', async () => {
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(pkg.version, manifest.version);
+});
+
+test('password field typing is blocked by default and domain blocklist blocks tabs and navigation', async () => {
+  const { setTarget, runtime, pageType, executeCommand, globals } = mockWorker();
+
+  // Password field guard (pageType runs in the worker VM context)
+  class FakeHTMLInputElement {
+    constructor(type) { this.type = type; this.isConnected = true; this.value = ''; }
+    closest() { return null; }
+    getAttribute() { return ''; }
+    scrollIntoView() {}
+    focus() {}
+    dispatchEvent() { return true; }
+    getBoundingClientRect() { return { x: 1, y: 1, width: 100, height: 24 }; }
+  }
+  const pwdField = new FakeHTMLInputElement('password');
+  globals.HTMLInputElement = FakeHTMLInputElement;
+  globals.document = { activeElement: pwdField, querySelector: () => pwdField };
+  globals.InputEvent = class { constructor(type) { this.type = type; } };
+  globals.Event = class { constructor(type) { this.type = type; } };
+  const blockedRes = pageType({ selector: 'input[type="password"]', text: 'secret', phase: 'locate' });
+  assert.match(blockedRes.invalid ?? '', /password fields is blocked/i);
+  const allowedRes = pageType({ selector: 'input[type="password"]', text: 'secret', phase: 'locate', allowPasswordFields: true });
+  assert.equal(allowedRes.found, true);
+  assert.equal(allowedRes.invalid, undefined);
+
+  // Domain blocklist
+  const saved = await runtime({ type: 'safety-preferences', blockedDomains: ['other.test'] });
+  assert.deepEqual(plain(saved.blockedDomains), ['other.test']);
+  const listed = await runtime({ type: 'target-list' });
+  assert.ok(!listed.tabs.some((tab) => tab.id === 12), 'blocked domain tab removed from selectable tabs');
+  assert.ok(listed.blockedTabs.some((tab) => tab.id === 12 && /Blocked domain \(other\.test\)/i.test(tab.reason)));
+  await assert.rejects(setTarget(12), /domain blocklist/i);
+  await setTarget(11);
+  await assert.rejects(executeCommand('navigate', { url: 'https://sub.other.test/login' }), /domain blocklist/i);
+});
+
+test('reconcileOrphanDebuggers detaches leftover attached tabs on startup', async () => {
+  const { chrome, reconcileOrphanDebuggers } = mockWorker();
+  const detached = [];
+  chrome.debugger.getTargets = async () => [
+    { tabId: 11, attached: true, type: 'page' },
+    { tabId: 12, attached: false, type: 'page' },
+  ];
+  const origDetach = chrome.debugger.detach;
+  chrome.debugger.detach = async (target) => {
+    detached.push(target.tabId);
+    return origDetach(target);
+  };
+  await reconcileOrphanDebuggers();
+  assert.deepEqual(detached, [11]);
+});
+
+test('panel supports screenshot toggle, read-only mode, inline Activate, AI mouse notice, i18n RTL, restore history, nested Markdown, and tool traces', async () => {
+  const { elements, requests, run } = mockPanel({ rich: true });
+  await run('refreshBridge({ force: true })');
+  await new Promise(setImmediate);
+  run('selectSession("session-a"); renderCatalog();');
+  await new Promise(setImmediate);
+
+  // Inline Activate mirrors background pinned tab state; AI mouse warning shows notice
+  run('target.tab.active = false; target.mouseMode = { active: false, warning: "AI mouse was stopped." }; renderTarget();');
+  assert.equal(elements.get('summaryActivate').hidden, false);
+  assert.equal(elements.get('mouseNotice').hidden, false);
+  assert.equal(elements.get('mouseNoticeText').textContent, 'AI mouse was stopped.');
+
+  // Screenshot Off + Read-only mode propagate into /ask payload
+  run('target.tab.active = true; renderTarget();');
+  elements.get('screenshotModeBtn').trigger('click');
+  elements.get('readOnlyBtn').trigger('click');
+  elements.get('input').value = 'Inspect this safely';
+  run('updateComposer()');
+  await run('send()');
+  const askReq = requests.filter((r) => r.route === 'ask').at(-1);
+  assert.equal(askReq.body.screenshot, false);
+  assert.equal(askReq.body.readOnly, true);
+
+  // Clear view exposes Restore history
+  elements.get('clearChat').trigger('click');
+  assert.equal(elements.get('restoreHistory').hidden, false);
+
+  // Arabic i18n sets lang=ar and dir=rtl
+  run('document.documentElement = { lang: "en", dir: "ltr", dataset: {} }; applyLanguage("ar")');
+  assert.equal(run('document.documentElement.lang'), 'ar');
+  assert.equal(run('document.documentElement.dir'), 'rtl');
+  run('applyLanguage("en")');
+  assert.equal(run('document.documentElement.dir'), 'ltr');
+
+  // Nested inline Markdown, strikethrough, bare URL, 4-backtick fence, and tool traces
+  const richMsg = run(`rowElement(${JSON.stringify({ kind: 'assistant', text: 'Check **`code`** and ~~old~~ at https://example.test/docs\n````md\n```js\nx = 1\n```\n````' })})`);
+  const walk = (el) => [el, ...(el.children ?? []).flatMap(walk)];
+  const nodes = walk(richMsg);
+  assert.ok(nodes.some((n) => n.tag === 'strong' && walk(n).some((c) => c.tag === 'code' && c.textContent === 'code')));
+  assert.ok(nodes.some((n) => n.tag === 'del' && n.children[0]?.textContent === 'old'));
+  assert.ok(nodes.some((n) => n.tag === 'a' && n.href === 'https://example.test/docs'));
+  assert.ok(nodes.some((n) => n.tag === 'pre' && walk(n).map((c) => c.textContent).join('').includes('```js')));
+
+  const traceNode = run(`rowElement(${JSON.stringify({ kind: 'tool-trace', items: [{ tool: 'browser_read', summary: 'Read visible page', ok: true }] })})`);
+  assert.equal(traceNode.tag, 'details');
+  assert.match(traceNode.className, /\btool-trace\b/);
+});
+
+test('quick inline popovers switch tabs and models without covering chat, and Arabic mode localizes dynamic strings', async () => {
+  assert.match(html, /id="quickTabBtn"[^>]*aria-controls="quickTabPopover"/);
+  assert.match(html, /id="quickModelBtn"[^>]*aria-controls="quickModelPopover"/);
+  const { elements, run, requests } = mockPanel({ rich: true });
+  await run('refreshBridge({ force: true })');
+  await new Promise(setImmediate);
+  run('selectSession("session-a"); renderCatalog();');
+  await new Promise(setImmediate);
+
+  // Open quick tab popover while Settings stays closed
+  elements.get('quickTabPopover').hidden = true;
+  elements.get('quickModelPopover').hidden = true;
+  elements.get('quickTabBtn').trigger('click');
+  assert.equal(elements.get('quickTabPopover').hidden, false);
+  assert.equal(elements.get('settingsBody').hidden, true);
+  assert.equal(elements.get('quickTabBtn').attributes['aria-expanded'], 'true');
+  assert.ok(elements.get('quickTabList').children.length >= 1, 'quick tab list renders available tabs');
+
+  // Opening quick model popover closes tab popover and renders models
+  elements.get('quickModelBtn').trigger('click');
+  assert.equal(elements.get('quickTabPopover').hidden, true);
+  assert.equal(elements.get('quickModelPopover').hidden, false);
+  assert.equal(elements.get('settingsBody').hidden, true);
+  assert.ok(elements.get('quickModelList').children.length >= 2, 'quick model list renders available models');
+
+  // Clicking a model inside the quick popover switches the model and closes the popover
+  const textModelBtn = elements.get('quickModelList').children.find((node) => node.attributes?.['data-model-key'] === JSON.stringify(['existing', 'text']));
+  assert.ok(textModelBtn, 'text model option exists in quick popover');
+  elements.get('quickModelList').trigger('click', { target: { closest: () => textModelBtn } });
+  await new Promise(setImmediate);
+  assert.equal(elements.get('quickModelPopover').hidden, true);
+  assert.equal(requests.filter((r) => r.route === 'model').at(-1)?.body?.model, 'text');
+
+  // Switching to Arabic localizes dynamic status, summary, composer guidance, and chat count
+  run('document.documentElement = { lang: "en", dir: "ltr", dataset: {} }; applyLanguage("ar")');
+  assert.equal(elements.get('statusText').textContent, 'متصل');
+  assert.equal(elements.get('summaryTargetState').textContent, 'مثبّت');
+  run('activeChat().pending = "req-ar"; updateComposer();');
+  assert.equal(elements.get('activityText').textContent, 'بانتظار رد DSH…');
+  run('activeChat().pending = null; activeChat().rows = [{ kind: "user", text: "مرحبا" }]; updateChatToolbar();');
+  assert.equal(elements.get('chatCount').textContent, 'رسالة واحدة');
 });
