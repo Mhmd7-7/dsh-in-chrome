@@ -19,9 +19,11 @@ const panelMarkdown = (await readFile(new URL('../extension/panel/markdown.js', 
   .replace(/^function appendInlineMarkdown\b/m, 'function _panelMarkdownAppendInlineMarkdown');
 const panelPresets = (await readFile(new URL('../extension/panel/presets.js', import.meta.url), 'utf8'))
   .replace(/^export /gm, '');
+const panelPickers = (await readFile(new URL('../extension/panel/pickers.js', import.meta.url), 'utf8'))
+  .replace(/^export /gm, '');
 const panelRaw = (await readFile(new URL('../extension/sidepanel.js', import.meta.url), 'utf8'))
   .replace(/^import\s+[\s\S]*?from\s+"\.\/panel\/[^"]+";\r?\n/gm, '');
-const panel = `${panelI18n}\n${panelMarkdown}\n${panelPresets}\n${panelRaw}`;
+const panel = `${panelI18n}\n${panelMarkdown}\n${panelPresets}\n${panelPickers}\n${panelRaw}`;
 const html = await readFile(new URL('../extension/sidepanel.html', import.meta.url), 'utf8');
 const manifest = JSON.parse(await readFile(new URL('../extension/manifest.json', import.meta.url), 'utf8'));
 
@@ -283,6 +285,7 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
   let askError = '';
   const added = [];
   const stalledRoutes = new Set();
+  const heldRoutes = new Map();
   const deadlines = [];
   const signals = manualDeadlines ? {
     any: (signals) => AbortSignal.any(signals),
@@ -316,6 +319,11 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
       const route = parsed.pathname.split('/').at(-1);
       const body = options.body && JSON.parse(options.body);
       requests.push({ route, query: parsed.searchParams, body, headers: options.headers });
+      const hold = heldRoutes.get(route);
+      if (hold) {
+        heldRoutes.delete(route);
+        await hold;
+      }
       if (stalledRoutes.has(route)) {
         assert.ok(options.signal, `${route} must have a signal`);
         options.signal.throwIfAborted();
@@ -361,6 +369,11 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
   elements.get('pairForm').contains = node => ['save', 'origin', 'token', 'toggleTokenVis', 'copyPairPath'].some(id => elements.get(id) === node);
   return {
     elements, requests, run, deadlines,
+    holdNext(route) {
+      let release;
+      heldRoutes.set(route, new Promise(resolve => { release = resolve; }));
+      return release;
+    },
     stall: (route) => stalledRoutes.add(route),
     recover: (route) => stalledRoutes.delete(route),
     setConnected: (value) => { state = { ...state, connected: value }; },
@@ -1027,6 +1040,130 @@ test('drafts stay with their conversation and quick prompts never overwrite them
   assert.ok(requests.every(({ route }) => route !== 'ask'));
 });
 
+test('retry follows the original conversation, tab and draft, and reuses the submission ID', async () => {
+  const { elements, requests, run, setAskError } = mockPanel();
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run('selectSession("session-a")');
+  const input = elements.get('input');
+  const retry = elements.get('retrySend');
+  const asks = () => requests.filter(({ route }) => route === 'ask');
+  input.value = 'سؤال عن الصفحة الأولى';
+  input.trigger('input');
+  setAskError('Connection lost');
+  await run('send()');
+  const first = asks()[0].body;
+  assert.equal(retry.hidden, false);
+  run('selectSession("session-b")');
+  assert.equal(retry.hidden, true);
+  retry.trigger('click');
+  assert.equal(input.value, '');
+  run('selectSession("session-a")');
+  assert.equal(input.value, first.text);
+  run('target.targetTabId = 22; updateComposer()');
+  assert.equal(retry.hidden, true);
+  retry.trigger('click');
+  run('target.targetTabId = 11; updateComposer()');
+  input.value = 'مسودة معدلة';
+  input.trigger('input');
+  assert.equal(retry.hidden, true);
+  retry.trigger('click');
+  assert.equal(input.value, 'مسودة معدلة');
+  assert.equal(asks().length, 1);
+  input.value = first.text;
+  input.trigger('input');
+  setAskError('');
+  retry.trigger('click');
+  await new Promise(setImmediate);
+  assert.equal(asks().length, 2);
+  assert.equal(asks()[1].body.requestId, first.requestId);
+  assert.equal(asks()[1].body.sessionId, first.sessionId);
+  assert.equal(input.value, '');
+  assert.equal(retry.hidden, true);
+  const up = (extra = {}) => input.trigger('keydown', { key: 'ArrowUp', preventDefault() {}, ...extra });
+  run('selectSession("session-b")');
+  up();
+  assert.equal(input.value, '');
+  run('selectSession("session-a")');
+  up({ isComposing: true });
+  assert.equal(input.value, '');
+  up();
+  assert.equal(input.value, first.text);
+});
+
+test('late live snapshots cannot rewind or resurrect a streamed reply', () => {
+  const { run } = mockPanel();
+  const apply = (seq, text) => run(`applyLiveRows(activeChat("a"), ${JSON.stringify(text ? [{ id: 'live', kind: 'assistant', text }] : [])}, ${seq})`);
+  assert.equal(apply(4, 'الرد الكامل'), true);
+  assert.equal(apply(3, 'الرد'), false);
+  assert.equal(run('activeChat("a").live[0].text'), 'الرد الكامل');
+  assert.equal(apply(5, ''), true);
+  assert.equal(apply(4, 'الرد الكامل'), false);
+  assert.equal(run('activeChat("a").live.length'), 0);
+  assert.equal(run('activeChat("a").liveSeq'), 5);
+});
+
+test('a timed-out send unlocks the draft and replaying its receipt inserts the question before an early reply', async () => {
+  const { elements, requests, run, deadlines, stall, recover, setRows } = mockPanel({ manualDeadlines: true });
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run('selectSession("session-a")');
+  await new Promise(setImmediate);
+  const input = elements.get('input');
+  input.value = 'Did it finish?';
+  input.trigger('input');
+  stall('ask');
+  const pending = run('send()');
+  deadlines.at(-1).expire();
+  await pending;
+  assert.equal(input.readOnly, false);
+  assert.equal(input.value, 'Did it finish?');
+  assert.match(elements.get('sendStatus').textContent, /confirm/i);
+  const requestId = requests.find(r => r.route === 'ask').body.requestId;
+  setRows([{ seq: 10, kind: 'assistant', requestId, text: 'Yes' }, { seq: 11, kind: 'done', requestId }]);
+  await new Promise(setImmediate);
+  await run('pollChat()');
+  recover('ask');
+  run(`const previousFetch = fetch; fetch = async (url, init) => {
+    const response = await previousFetch(url, init);
+    if (!url.endsWith("/ask")) return response;
+    const data = await response.json();
+    return { ok: true, json: async () => ({ ...data, replayed: true, pending: false }) };
+  }`);
+  await run('send()');
+  assert.equal(requests.filter(r => r.route === 'ask').at(-1).body.requestId, requestId);
+  assert.deepEqual(plain(run('activeChat().rows.map(row => row.text)')), ['Did it finish?', 'Yes']);
+  assert.equal(run('activeChat().pending'), null);
+});
+
+test('clearing during a history read stays cleared and Restore merges new replies exactly once', async () => {
+  const { elements, requests, run, holdNext, setHistoryRows, setRows } = mockPanel();
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  const release = holdNext('history');
+  setHistoryRows([{ kind: 'assistant', text: 'OK', eventSeq: 1 }]);
+  run('selectSession("session-a")');
+  await run('hydrateHistory(sessionId)');
+  assert.equal(requests.filter(r => r.route === 'history').length, 1);
+  elements.get('clearChat').trigger('click');
+  release();
+  await new Promise(setImmediate);
+  await run('hydrateHistory(sessionId)');
+  assert.equal(run('activeChat().rows.length'), 0);
+  assert.equal(requests.filter(r => r.route === 'history').length, 1);
+  setRows([{ seq: 10, kind: 'assistant', text: 'OK', eventSeq: 2 }]);
+  await run('pollChat()');
+  assert.equal(elements.get('restoreHistory').hidden, false);
+  setHistoryRows([1, 2, 3].map(eventSeq => ({ kind: 'assistant', text: 'OK', eventSeq })));
+  elements.get('restoreHistory').trigger('click');
+  await new Promise(setImmediate);
+  setRows([{ seq: 11, kind: 'assistant', text: 'OK', eventSeq: 3 }]);
+  await run('pollChat()');
+  assert.deepEqual(plain(run('activeChat().rows.map(row => row.eventSeq)')), [1, 2, 3]);
+  assert.equal(elements.get('restoreHistory').hidden, true);
+  assert.equal(requests.filter(r => r.route === 'history').length, 2);
+});
+
 test('composer explains the trimmed limit and leaves IME, modified and blocked Enter alone', async () => {
   const { elements, run, requests, setAskError } = mockPanel();
   await run('refreshBridge()');
@@ -1480,6 +1617,77 @@ test('consecutive thinking rows collapse into one group with separated inner ste
   assert.equal(afterLive[2].children[0].children[1].textContent, '2');
 });
 
+test('browser activity keeps thinking stages together, disclosures open, and every action in Copy chat', async () => {
+  const { run, elements } = mockPanel({ rich: true });
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run('selectSession("session-a"); setShowThinking(true)');
+  await new Promise(setImmediate);
+  const log = elements.get('log');
+  run('addChatRow(sessionId, { kind: "thinking", text: "First stage" })');
+  log.children[1].open = true;
+  const trace = seq => run(`applyToolTraces(sessionId, [{seq: ${seq}, requestId: "r", tool: "read", summary: "Read ${seq}"}], ${seq})`);
+  trace(1);
+  const actions = log.children[2];
+  actions.open = true;
+  trace(2);
+  trace(2);
+  assert.equal(log.children[2], actions);
+  assert.equal(actions.children[1].children.length, 2);
+  assert.equal(actions.open, true);
+  run('addChatRow(sessionId, { kind: "thinking", text: "Second stage" })');
+  assert.equal(log.children.length, 3);
+  assert.equal(log.children[1].open, true);
+  assert.equal(log.children[1].children[0].children[1].textContent, '2');
+  run('renderChat()');
+  assert.equal(log.children[1].open, true);
+  assert.equal(log.children[2].open, true);
+  run('addChatRow(sessionId, { kind: "assistant", text: "Answer" }); addChatRow(sessionId, { kind: "thinking", text: "Next turn" })');
+  assert.equal(log.children.length, 5);
+  assert.equal(log.children[4].open, false);
+  run('globalThis.navigator = { clipboard: { writeText: async text => { globalThis.copiedChat = text; } } }; setShowThinking(false)');
+  await elements.get('copyChat').trigger('click');
+  const copied = run('copiedChat');
+  assert.match(copied, /\*\*Browser actions:\*\*\n- Read 1\n- Read 2/);
+  assert.doesNotMatch(copied, /stage|Next turn/);
+});
+
+test('quick search matches Arabic titles, sites and model providers, and skips unavailable tabs', async () => {
+  const { run, elements, requests } = mockPanel({ rich: true });
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run(`selectSession("session-a"); target.tabs = [
+    { id: 11, title: "مُحاضَرة الشبكات", url: "https://courses.example.test/week/5" },
+    { id: 12, title: "Other", url: "https://other.example.test" }
+  ]; target.blockedTabs = [{ id: 13, title: "محاضرة قديمة", url: "chrome://settings", reason: "Internal" }];`);
+  const search = elements.get('quickTabSearch');
+  const list = elements.get('quickTabList');
+  elements.get('quickTabPopover').hidden = true;
+  elements.get('quickTabBtn').trigger('click');
+  assert.equal(run('document.activeElement === els.quickTabSearch'), true);
+  search.value = 'محاضرة COURSES';
+  search.trigger('input');
+  assert.deepEqual(list.children.map(b => b.attributes['data-tab-id']), ['11']);
+  search.trigger('keydown', { key: 'ArrowDown', target: search, preventDefault() {} });
+  assert.equal(run('document.activeElement === els.quickTabList.children[0]'), true);
+  search.value = 'قديمة';
+  search.trigger('input');
+  assert.equal(list.children.at(-1).disabled, true);
+  search.trigger('keydown', { key: 'Enter', target: search, preventDefault() { assert.fail('No enabled match'); } });
+  search.value = 'absent';
+  search.trigger('input');
+  assert.equal(list.children[0].textContent, 'No tabs match your search.');
+  elements.get('quickModelPopover').hidden = true;
+  elements.get('quickModelBtn').trigger('click');
+  const modelSearch = elements.get('quickModelSearch');
+  modelSearch.value = 'provider TEXT';
+  modelSearch.trigger('input');
+  assert.deepEqual(elements.get('quickModelList').children.map(b => b.attributes['data-model-key']), ['["existing","text"]']);
+  assert.ok(requests.every(r => r.route !== 'model' && r.route !== 'ask'));
+  run('closeQuickPopovers(); toggleQuickPopover("tab")');
+  assert.equal(search.value, '');
+});
+
 test('dead direction card is removed and both chat surfaces stay on Auto despite a saved manual mode', async () => {
   assert.doesNotMatch(html, /class="[^"]*\bdirection-settings\b/);
   assert.match(html, /<textarea\b[^>]*\bid="input"[^>]*\sdir="auto"[^>]*\sdata-smart-bidi="true"/);
@@ -1818,14 +2026,25 @@ test('browser action status appears in the chat panel instead of injecting an in
   assert.deepEqual(plain(broadcasts.at(-1)), { type: 'browser-action-activity', activity: null });
 
   // Verify the side panel renders the live browser action in #activityBar with its Stop button.
-  const { elements, run } = mockPanel();
+  const { elements, run, requests } = mockPanel();
   await run('refreshBridge()');
   await new Promise(setImmediate);
   run('selectSession("session-a"); renderCatalog();');
+  await new Promise(setImmediate);
   run('browserActionActivity = { active: true, actionId: "act-1", tabId: 11, status: "Waiting for an accessible DOM match…" }; updateComposer();');
   assert.equal(elements.get('activityBar').hidden, false);
   assert.equal(elements.get('activityText').textContent, 'Waiting for an accessible DOM match…');
   assert.equal(elements.get('activityStop').hidden, false);
+  // Another panel or DSH may own the action while the selected conversation is also busy.
+  run(`activeChat().pending = "unrelated-turn"; setSendStatus("Copied"); updateComposer();
+    globalThis.stops = []; chrome.runtime = { sendMessage: async msg => { stops.push(msg); return { ok: true }; } };`);
+  assert.equal(elements.get('activityBar').hidden, false);
+  elements.get('activityStop').trigger('click');
+  await new Promise(setImmediate);
+  assert.deepEqual(plain(run('stops')), [{ type: 'browser-action-stop', tabId: 11, actionId: 'act-1' }]);
+  assert.ok(requests.every(r => r.route !== 'cancel'));
+  assert.equal(run('stopConfirmations.has(sessionId)'), false);
+  run('activeChat().pending = null; setSendStatus("")');
 
   run('browserActionActivity = null; updateComposer();');
   assert.equal(elements.get('activityBar').hidden, true);

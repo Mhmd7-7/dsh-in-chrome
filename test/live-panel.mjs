@@ -124,10 +124,12 @@ try {
   const conversation = await until(() => document.getElementById('session').value);
   const route = JSON.stringify([process.env.DSH_TEST_PROVIDER || 'codex', process.env.DSH_TEST_MODEL || 'gpt-6.2-sol']);
   await until(choose, { id: 'model', value: route });
-  await until(route => document.getElementById('model').value === route && !document.getElementById('screenshot').disabled, route);
-  assert.equal(await panelEval(() => document.getElementById('screenshot').checked), false, 'Screenshot attachment must be off by default.');
-  await panelEval(() => document.getElementById('screenshot').click());
-  await until(() => document.getElementById('screenshot').checked);
+  await until(route => {
+    const toggle = document.getElementById('screenshotModeBtn');
+    return document.getElementById('model').value === route && !toggle.hidden && !toggle.disabled;
+  }, route);
+  assert.equal(await panelEval(() => document.getElementById('screenshotModeBtn').getAttribute('aria-pressed')), 'true',
+    'A fresh profile should use automatic screenshots for a vision model.');
   console.log(JSON.stringify({ phase: 'ready', conversationSuffix: conversation.slice(-8), route: JSON.parse(route), target: 'Canvas Fixture A' }));
   const send = async (text) => until(text => {
     const field = document.getElementById('input');
@@ -151,10 +153,10 @@ try {
   assert.match(answer, /^[a-z]+$/i, 'First answer must be exactly a color word: ' + answer);
   console.log(JSON.stringify({ phase: 'vision-answer', answer }));
   await until(() => {
-    const checkbox = document.getElementById('screenshot');
-    if (checkbox.disabled) return false;
-    if (checkbox.checked) checkbox.click();
-    return !checkbox.checked;
+    const toggle = document.getElementById('screenshotModeBtn');
+    if (toggle.disabled || toggle.hidden) return false;
+    if (toggle.getAttribute('aria-pressed') === 'true') toggle.click();
+    return toggle.getAttribute('aria-pressed') === 'false';
   });
   await send('Type that answer into the field and click Submit. Use browser_snapshot to identify Observed text and Submit, and browser_scroll if needed. Enter exactly the color word from your previous reply, click Submit, then use browser_read to verify and report what the page displays. Do not use the shell, read files, or inspect page source.');
   const submitted = target.locator('#submitted-text');

@@ -311,7 +311,7 @@ async function triggerExtensionAction(profile, id, url) {
 async function setup({ root, directory, bridge, sites, restricted }, run) {
   const profile = join(root, restricted ? 'scoped-profile' : 'full-profile');
   const context = await chromium.launchPersistentContext(profile, {
-    executablePath, headless: false, viewport: null, timeout: 15_000,
+    executablePath, headless: process.env.DSH_TEST_HEADLESS === '1', viewport: null, timeout: 15_000,
     args: [`--disable-extensions-except=${directory}`, `--load-extension=${directory}`,
       ...(restricted ? ['--enable-unsafe-extension-debugging', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1'] : []),
       '--site-per-process', '--window-size=1280,900', '--no-first-run', '--no-default-browser-check'],
@@ -369,7 +369,7 @@ async function setup({ root, directory, bridge, sites, restricted }, run) {
       if (targetTab.windowId !== settingsTab.windowId) throw new Error('Fixture tabs are not in the same window');
       await chrome.tabs.update(settingsTab.id, { active: true });
     }, announced.targetTabId);
-    await run({ target, worker, cdp, profile, id, tabId: announced.targetTabId, command, call, evidence, frameTarget, sites, bridge, panelMouse, switchAway });
+    await run({ target, settings, worker, cdp, profile, id, tabId: announced.targetTabId, command, call, evidence, frameTarget, sites, bridge, panelMouse, switchAway });
   } finally { await context.close(); }
 }
 
@@ -386,7 +386,7 @@ function interacted(events, id, site, { start = 0, trusted = false } = {}) {
   ], `Independent fixture must record exactly one press and click for ${id}`);
 }
 
-async function fullAccess({ target, cdp, command, call, evidence, frameTarget, sites, bridge }) {
+async function fullAccess({ target, settings, command, call, evidence, frameTarget, sites, bridge }) {
   const nav = await call('navigate', { url: sites.main + '/normal', waitFor: { selector: '#normal-action' }, timeoutMs: 5_000 });
   assert.equal(nav.url, sites.main + '/normal');
   assert.match(JSON.stringify(nav), /Ordinary DOM action/);
@@ -459,17 +459,8 @@ async function fullAccess({ target, cdp, command, call, evidence, frameTarget, s
   await call('navigate', { url: sites.main + '/cancel?case=' + key });
   const pending = command('click', { selector: '#late-action', timeoutMs: 9_000, verify: receipt });
   try {
-    // Locate the accessible Stop inside the closed shadow root, then send real
-    // pointer input. No evaluate(() => button.click()) or extension-private call.
-    const host = target.locator('[data-dsh-browser-overlay="activity"]');
-    await host.waitFor({ state: 'visible', timeout: 4_000 });
-    const { nodes } = await cdp.send('Accessibility.getFullAXTree');
-    const stop = nodes.find(node => !node.ignored && node.role?.value === 'button' &&
-      node.name?.value === 'Stop DSH browser action');
-    assert(stop?.backendDOMNodeId, 'The activity overlay has no accessible Stop button');
-    const { model } = await cdp.send('DOM.getBoxModel', { backendNodeId: stop.backendDOMNodeId });
-    const [x0, y0, , , x1, y1] = model.content;
-    await target.mouse.click((x0 + x1) / 2, (y0 + y1) / 2);
+    const stop = settings.locator('#activityStop');
+    await stop.click({ timeout: 4_000 });
     const canceled = await pending;
     assert.equal(canceled.ok, false, JSON.stringify(canceled));
     assert.match(canceled.error, /stopped by the user/i);
@@ -479,7 +470,7 @@ async function fullAccess({ target, cdp, command, call, evidence, frameTarget, s
     const release = await fetch(sites.main + '/release?case=' + key, { method: 'POST', signal: AbortSignal.timeout(3_000) });
     assert.equal(release.status, 200);
     await target.locator('#late-action').waitFor({ state: 'visible' });
-    await host.waitFor({ state: 'detached' });
+    await stop.waitFor({ state: 'hidden' });
     await call('snapshot', { waitFor: { selector: '#late-action' }, timeoutMs: 3_000 });
     assert.equal((await evidence()).some(event => event.id === 'late-action'), false);
     assert.equal(await target.locator('#receipt').textContent(), 'No receipt');

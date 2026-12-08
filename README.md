@@ -53,7 +53,11 @@ Only HTTP(S) pages can be controlled. Chrome's own pages — the new-tab page, `
 | "Tell me when the export finishes." | `task_wait` parks the check in the background and wakes the turn when the page changes. |
 | "Where is the AI pointer?" | `browser_move` shows it at a coordinate without clicking. |
 
-Replies stream into the panel as DSH writes them, and the final `assistant/message` replaces the live row. **Settings → Preferences → Show thinking** adds a collapsed reasoning block above each reply; it stays out of the transcript the model sees.
+The tab and model buttons above the chat open searchable lists. Search by tab title, site, model name or provider. Use the arrow keys and Enter to choose a match, or Escape to return to the button. Arabic search accepts titles with or without diacritics, and quick prompts use the selected panel language.
+
+Replies stream into the panel as DSH writes them. **Settings → Preferences → Show thinking** groups numbered stages above a reply, including stages separated by browser activity. Expand a group to read it as the reply arrives. **Copy chat** includes visible messages and each recorded browser action.
+
+Press ↑ in an empty composer to recall the last message you sent in that conversation. If a send loses its confirmation, **Retry** uses the original submission ID while the draft, target and send settings still match. **Clear view** clears the panel. **Restore history** brings back the conversation from DSH alongside any newer replies.
 
 The AI pointer is the paper-plane artwork that ships in `extension/cursors/`. **Settings → Preferences → Mouse cursor** picks its look: **Orange** (amber plane, black beak) or **Blue** (royal-blue plane, light-blue wing). The sprite's nose is the click hotspot, the worker hands the page a data URL so the overlay needs no web-accessible resource or network fetch, and a page whose `img-src` blocks data URLs falls back to a small CSS dot at the same point. The saved choice repaints an already-pinned pointer immediately and is inherited by every later move, click, type and scroll.
 
@@ -134,7 +138,7 @@ npm run theme:css
 - The bridge listens on `127.0.0.1`, requires the pairing token, and has no endpoint that reveals it. The token is local pairing state, not a model API key; the extension never receives provider credentials.
 - The Chrome↔DSH hop is local; model processing is not. Prompts, screenshots, and tool results enter DSH session records and go to the provider you configured. Keep secrets and sensitive accounts out of pages you target.
 - The extension holds `<all_urls>` so any HTTP(S) tab can be targeted. Listing tabs exposes titles and URLs, and the worker reports selected-tab metadata while connected. A selected tab is not a domain allowlist — it can navigate elsewhere.
-- Page text, labels, and screenshots are untrusted observations, never instructions. There is no per-action approval prompt, no site allow/block list, and no content screening — review submissions and navigation yourself.
+- Page text, labels and screenshots enter the model as untrusted observations. You can exclude sites under **Settings → Safety & privacy → Blocked domains**. Review submissions and navigation on the pages you select.
 - Chrome-internal pages, other extensions' pages, and `file:` URLs cannot be targeted. Protected frames and closed shadow roots are not readable. DOM clicks and typing remain synthetic events.
 - Coordinate clicks and pointer moves use `chrome.debugger` on the pinned tab — attached while the AI pointer is active there, detached when you switch away or right after a one-off action. Chrome's debugging notice stays visible while attached, and Chrome's own Cancel disables reattach until you pin the tab again.
 - Screenshots are viewport-only. Closing the panel is not a stop control; dispatched actions are not rolled back.
@@ -156,11 +160,14 @@ npm run theme:css
 
 ```sh
 npm test                       # offline Host, worker, panel, and fixture contracts
+npm run test:panel-ui          # Chromium panel UI with fixture conversations and tabs
 npm run test:browser-workflow  # headed Chrome integration (needs Playwright Chromium)
 npm run theme:css              # regenerate the panel token layer
 ```
 
 The offline suite needs no browser or model: the Host runs against a real loopback listener with a fake extension, and the worker and panel run in a `node:vm` sandbox. The headed run uses disposable profiles and needs no authenticated browser.
+
+The browser runners accept `DSH_TEST_PLAYWRIGHT` (a Playwright or playwright-core package path) and `DSH_TEST_CHROME` (a Chromium or Chrome for Testing executable). Set `DSH_TEST_HEADLESS=1` to run the unpacked-extension workflow in headless Chrome for Testing.
 
 ```text
 index.js                      Host entrypoint & HTTP/SSE routes

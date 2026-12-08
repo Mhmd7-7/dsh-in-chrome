@@ -573,6 +573,20 @@ try {
     await assert.rejects(callTool("browser_prompt", { text: "Another prompt", sessionId }), /only the human/i);
   });
 
+  await scenario("a lost send receipt can be recovered during the turn without admitting a second prompt", async () => {
+    const retry = { text: "Describe the view", requestId: visionRequest, screenshot: true, retry: true };
+    const before = chrome.observed.length;
+    const receipt = expect(await ask(retry), 200).body;
+    assert.equal(receipt.replayed, true);
+    assert.equal(receipt.pending, true);
+    assert.equal(receipt.screenshot, true);
+    for (const change of [{ text: "Changed" }, { targetTabId: OTHER_TAB.id }, { screenshot: false }, { readOnly: true }]) {
+      expect(await ask({ ...retry, ...change }), 409, /already sent/i);
+    }
+    assert.equal(calls.prompt.length, 1);
+    assert.equal(chrome.observed.length, before);
+  });
+
   await scenario("panel-turn tools stay pinned across calls and reject a changed Chrome target", async () => {
     const before = chrome.observed.length;
     await assert.rejects(callTool("browser_navigate", { url: TAB.url, tabId: OTHER_TAB.id }), /can only use the Chrome tab selected/i);
@@ -812,6 +826,8 @@ try {
     assert.equal(await guidance(), "");
     assert.equal((await sessions()).sessions[0].busy, false);
     expect(await ask({ requestId: visionRequest }), 409, /already sent/i);
+    const replay = expect(await ask({ text: "Describe the view", requestId: visionRequest, screenshot: true, retry: true }), 200).body;
+    assert.equal(replay.pending, false, "a completed turn cannot leave the composer waiting for another end event");
     assert.equal(calls.prompt.length, 1);
     assert.match(await chrome.exchange(callTool("browser_read"), ["read", {}, { ...TAB, text: "Unpinned Host tool call" }]), /Unpinned Host tool call/);
   });

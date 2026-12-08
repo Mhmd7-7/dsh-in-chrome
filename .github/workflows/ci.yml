@@ -18,3 +18,20 @@ jobs:
           node-version: ${{ matrix.node-version }}
       - name: Run syntax checks, Host harness, and extension contract tests
         run: npm test
+      - name: Exercise the panel and cursor in Chrome
+        if: matrix.node-version == 22
+        env:
+          DSH_TEST_PLAYWRIGHT: ${{ runner.temp }}/dsh-panel-tests/node_modules/playwright-core
+          DSH_TEST_CHROME: /usr/bin/google-chrome
+        run: |
+          npm install --prefix "$RUNNER_TEMP/dsh-panel-tests" --ignore-scripts --no-audit --no-fund playwright-core@1.62.0
+          npm run test:panel-ui
+          npm run test:cursor-overlay
+      - name: Check the unpacked extension in Chrome for Testing
+        if: matrix.node-version == 22
+        env:
+          DSH_TEST_PLAYWRIGHT: ${{ runner.temp }}/dsh-panel-tests/node_modules/playwright-core
+        run: |
+          node "$DSH_TEST_PLAYWRIGHT/cli.js" install --no-shell chromium
+          export DSH_TEST_CHROME="$(node -p 'require(process.env.DSH_TEST_PLAYWRIGHT).chromium.executablePath()')"
+          xvfb-run -a npm run test:browser-workflow
