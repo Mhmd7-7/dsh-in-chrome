@@ -56,7 +56,7 @@ function readPackageVersion() {
   } catch {
     // fallback below
   }
-  return "0.7.8";
+  return "0.7.9";
 }
 
 const PLUGIN_VERSION = readPackageVersion();
