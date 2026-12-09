@@ -127,6 +127,10 @@ export const STRINGS = {
     sendUnconfirmed: "DSH hasn’t confirmed receipt. Retry to check the same message.",
     jumpBottom: "Latest",
     stop: "Stop",
+    stopReplyTitle: "Stop the reply in the selected conversation",
+    stopAction: "Stop action",
+    stopActionTitle: "Stop this browser action and the turn that started it",
+    stopRejected: "DSH did not accept the stop request. Check the conversation for its current state.",
     send: "Send",
     retry: "Retry",
     screenshotAuto: "Screenshot: Auto",
@@ -344,6 +348,10 @@ export const STRINGS = {
     actionStopUnconfirmed: "إجراء المتصفح ما زال جاريًا. حاول إيقافه مجددًا.",
     jumpBottom: "الأحدث",
     stop: "إيقاف",
+    stopReplyTitle: "إيقاف الرد في المحادثة المحددة",
+    stopAction: "إيقاف الإجراء",
+    stopActionTitle: "إيقاف إجراء المتصفح والطلب الذي بدأه",
+    stopRejected: "لم يقبل DSH طلب الإيقاف. تحقّق من حالة المحادثة.",
     send: "إرسال",
     retry: "إعادة المحاولة",
     screenshotAuto: "لقطة شاشة: تلقائي",
@@ -453,6 +461,28 @@ export function createTranslator(getLang) {
     }
     return text;
   };
+}
+
+// Activity messages also come from workers loaded before the panel was updated.
+// Keep unknown messages intact so an updated worker can report new operations.
+const arabicActivities = new Map([
+  ["Opening page…", "جارٍ فتح الصفحة…"],
+  ["Typing…", "جارٍ إدخال النص…"],
+  ["Scrolling…", "جارٍ التمرير…"],
+  ["Preparing click…", "جارٍ تجهيز النقرة…"],
+  ["Checking click outcome…", "جارٍ التحقق من نتيجة النقرة…"],
+  ["Moving AI mouse…", "جارٍ تحريك المؤشر…"],
+  ["Waiting for an accessible DOM match…", "بانتظار ظهور العنصر في الصفحة…"],
+  ["Waiting for a connected snapshot ref…", "بانتظار توفر العنصر المحدد…"],
+  ["Waiting for the requested snapshot target…", "بانتظار العنصر المطلوب…"],
+  ["Waiting for navigation to finish…", "بانتظار اكتمال تحميل الصفحة…"],
+  ["Waiting for the requested content after navigation…", "بانتظار المحتوى المطلوب بعد الانتقال…"],
+  ["Waiting for the scroll target…", "بانتظار العنصر المراد تمريره…"],
+  ["Waiting for the requested content after scrolling…", "بانتظار المحتوى المطلوب بعد التمرير…"],
+]);
+
+export function browserActivityText(status, lang) {
+  return lang === "ar" ? arabicActivities.get(status) ?? status : status;
 }
 
 export function applyDomTranslations(doc, lang, t) {

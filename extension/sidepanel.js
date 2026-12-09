@@ -1,5 +1,5 @@
 // DSH's Chrome surface. Sessions, model choices and messages are owned by DSH.
-import { applyDomTranslations, createTranslator, resolveUiLanguage } from "./panel/i18n.js";
+import { applyDomTranslations, browserActivityText, createTranslator, resolveUiLanguage } from "./panel/i18n.js";
 import { highlightCodeInto, splitCodeFences } from "./panel/markdown.js";
 import { CUSTOM_CSS_PRESETS } from "./panel/presets.js";
 import { pickerMatches, replacePickerItems, wirePickerSearch } from "./panel/pickers.js";
@@ -1550,7 +1550,7 @@ async function stopTurn() {
         : sessions.some((row) => row.id === id && row.busy);
       if (stillRunning) stopConfirmations.set(id, Date.now() + STOP_CONFIRM_MS);
     } else {
-      setSendStatus("DSH did not accept the stop request. Check the conversation for its current state.", true);
+      setSendStatus(t("stopRejected"), true);
     }
   } catch (error) {
     if (revision === configRevision) setSendStatus(messageOf(error), true);
@@ -2599,18 +2599,18 @@ function updateComposer() {
   const activeBrowserAction = browserActionActivity?.active && typeof browserActionActivity.status === "string"
     && browserActionActivity.tabId === target.targetTabId
     ? browserActionActivity : null;
-  const activity = stopPending ? t("actStopping")
+  const showBrowserAction = Boolean(activeBrowserAction?.actionId && activeBrowserAction.status);
+  const activity = showBrowserAction ? browserActivityText(activeBrowserAction.status, currentUiLang())
+    : stopPending ? t("actStopping")
     : awaitingStop ? t("actStopRequested")
     : stopUnconfirmed ? t("actStopUnconfirmed")
     : sendPending ? (autoScreenshot ? t("actCapturing") : t("actSending"))
-    : activeBrowserAction ? activeBrowserAction.status
     : newSessionPending ? t("actCreatingSession")
     : preferredSessionId ? t("actLoadingSession")
     : modelPending ? t("actUpdatingModel")
     : awaitingReply ? t("actWaitingReply")
     : busy ? t("actTurnRunning")
     : "";
-  const showBrowserAction = Boolean(activeBrowserAction && activity === activeBrowserAction.status);
   els.activityBar.hidden = !activity || (!showBrowserAction && Boolean(els.sendStatus.textContent));
   toggleClass(els.activityBar, "is-browser-action", showBrowserAction);
   if (els.activityText.textContent !== activity) {
@@ -2619,7 +2619,6 @@ function updateComposer() {
   }
   if (els.activityStop) {
     els.activityStop.hidden = !showBrowserAction;
-    els.activityStop.disabled = stopPending;
   }
   renderEffort();
   renderSyncStatus();

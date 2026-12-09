@@ -30,10 +30,12 @@ try {
     let targetId = 1;
     const saved = { origin, token: 'fixture'.repeat(8), uiLang: 'ar', showThinking: true };
     const event = { addListener() {} };
+    const onMessage = { addListener(handler) { window.publishActivity = activity =>
+      handler({ type: 'browser-action-activity', activity }); } };
     Object.assign(globalThis.chrome ??= {}, {
       storage: { local: { get: async () => ({ ...saved }), set: async patch => Object.assign(saved, patch) }, onChanged: event },
       tabs: { query: async () => tabs.filter(t => t.active) },
-      runtime: { onMessage: event, async sendMessage(msg) {
+      runtime: { onMessage, async sendMessage(msg) {
         if (msg.type === 'target-set') targetId = msg.tabId;
         return { ok: true, targetState: 'ready', targetTabId: targetId, tab: tabs.find(t => t.id === targetId), tabs };
       } },
@@ -146,8 +148,18 @@ try {
     liveSeq++;
     await page.locator(`#log .assistant.live a[href="${href}"]`).waitFor();
   }
+  await page.evaluate(() => window.publishActivity({
+    active: true, tabId: 2, actionId: 'fixture-action', status: 'Opening page…',
+  }));
+  const stopAction = page.getByRole('button', { name: 'إيقاف الإجراء', exact: true });
+  await stopAction.waitFor();
+  assert.equal(await page.locator('#activityText').textContent(), 'جارٍ فتح الصفحة…');
+  assert.equal(await page.locator('#stop').getAttribute('aria-label'), 'إيقاف الرد في المحادثة المحددة');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.evaluate(() => window.publishActivity(null));
+  await stopAction.waitFor({ state: 'hidden' });
   assert.deepEqual(errors, []);
-  console.log('PASS  Arabic RTL panel, keyboard pickers, isolated retry, early reply order and numbered thinking stages');
+  console.log('PASS  Arabic RTL panel, keyboard pickers, isolated retry, early reply order, numbered thinking stages and action labels');
 } finally {
   await browser.close();
 }

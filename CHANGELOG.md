@@ -13,7 +13,7 @@ expected to be reloaded after every update.
 ### Added
 
 - Search the quick tab and model pickers by title, site, model or provider. Arabic search accepts words with or without diacritics. The arrow keys move between matches and Enter selects one.
-- Arabic quick prompts insert Arabic text into the composer.
+- Arabic quick prompts insert Arabic text into the composer. Browser activity and Stop controls have distinct Arabic labels.
 
 ### Fixed
 

@@ -520,7 +520,9 @@
         <div id="activityBar" class="activity-bar" hidden>
           <span class="pulse-dots" aria-hidden="true"><i></i><i></i><i></i></span>
           <span id="activityText" class="activity-text"></span>
-          <button id="activityStop" class="chip-btn activity-stop" type="button" hidden title="Stop current browser action">Stop</button>
+          <button id="activityStop" class="chip-btn activity-stop" type="button" hidden
+            data-i18n="stopAction" data-i18n-title="stopActionTitle"
+            title="Stop this browser action and the turn that started it">Stop action</button>
         </div>
         <div class="send-status-row">
           <p id="sendStatus" class="hint"></p>
@@ -543,7 +545,8 @@
             </svg>
             <span data-i18n="send">Send</span>
           </button>
-          <button id="stop" class="stop-btn" type="button" hidden title="Request cancellation in DSH">
+          <button id="stop" class="stop-btn" type="button" hidden data-i18n-title="stopReplyTitle"
+            title="Stop the reply in the selected conversation" aria-label="Stop the reply in the selected conversation">
             <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
               <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" />
             </svg>

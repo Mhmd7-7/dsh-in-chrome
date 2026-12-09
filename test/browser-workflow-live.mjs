@@ -523,7 +523,7 @@ async function imagePoint(target, capture, color) {
   return { x: point.x, y: point.y };
 }
 
-async function restrictedAccess({ target, worker, cdp, profile, id, tabId, command, call, evidence, frameTarget, sites, panelMouse, switchAway }) {
+async function restrictedAccess({ target, settings, worker, cdp, profile, id, tabId, command, call, evidence, frameTarget, sites, panelMouse, switchAway }) {
   const before = (await evidence()).length;
   await frameTarget();
   assert.equal(await worker.evaluate(() => chrome.permissions.contains({ origins: ['http://localhost/*'] })), false);
@@ -649,8 +649,13 @@ async function restrictedAccess({ target, worker, cdp, profile, id, tabId, comma
   // Other CDP clients (including the fixture harness) can still be attached
   // to this tab, so chrome.debugger.getTargets().attached is not an ownership test.
   assert.equal((await panelMouse('mouse-mode-status')).mouseMode.warning, 'AI mouse ended when you switched tabs.');
-  await cursor.waitFor({ state: 'detached' });
-  report('persistent-ai-mouse', { trustedHover: true, clickCountDuringMove: 0, staleAfterHover: true, detachedOnTabSwitch: true });
+  assert.equal(await settings.locator('[data-dsh-browser-overlay="cursor"]').count(), 0,
+    'the cursor must never follow focus to the unpinned tab');
+  // The debugger detaches on switch. The pinned artwork has a separate lifetime
+  // of 1.5 s of feedback + 5 s idle, plus background tab timer throttling.
+  await cursor.waitFor({ state: 'detached', timeout: 10_000 });
+  report('persistent-ai-mouse', { trustedHover: true, clickCountDuringMove: 0, staleAfterHover: true,
+    detachedOnTabSwitch: true, cursorHiddenAfterIdle: true });
 }
 
 const root = await mkdtemp(join(tmpdir(), 'dsh-browser-workflow-'));

@@ -2075,6 +2075,8 @@ test('browser action status appears in the chat panel instead of injecting an in
   await run('stopTurn()');
   assert.deepEqual(requests.filter(r => r.route === 'cancel').map(r => r.body), [{ sessionId: 'session-a' }]);
   assert.equal(run('stops.length'), 1);
+  assert.equal(elements.get('activityStop').hidden, false, 'another action must remain stoppable');
+  assert.equal(elements.get('activityStop').disabled, false);
   run('stopConfirmations.delete(sessionId); activeChat().pending = null; setSendStatus("")');
 
   run('browserActionActivity = null; updateComposer();');
