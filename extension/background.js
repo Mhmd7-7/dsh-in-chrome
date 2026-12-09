@@ -1859,12 +1859,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: false });
       return false;
     }
+    // Install the ordering barrier before abort wakes the pending action.
+    // Start the bounded network request only after the synchronous local stop.
+    action.stopNotification = Promise.resolve().then(() => action.stopRemote?.()).catch(() => {});
     action.controller.abort(new Error('Stopped by the user. Do not continue the browser workflow.'));
     if (mouseMode?.tabId === targetId) {
       pauseAutoMouse(mouseMode);
       void stopMouseMode(mouseMode);
     }
-    action.stopNotification = action.stopRemote?.().catch(() => {});
     sendResponse({ ok: true });
     return false;
   }

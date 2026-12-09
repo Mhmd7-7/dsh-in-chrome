@@ -101,10 +101,11 @@ function createBridge() {
       }
       if (req.method === 'POST' && url.pathname === `${base}/command-stop`) {
         const { id } = await json(req);
+        const pendingOnArrival = pending?.packet.id === id;
         // Delay the Host so a racing /result would settle the command too early.
         await delay(100);
         const accepted = pending?.packet.id === id && pending.delivered;
-        stopRequests.push({ id, accepted });
+        stopRequests.push({ id, pendingOnArrival, accepted });
         if (accepted) pending.stopped = true;
         return send(res, 200, { ok: true, accepted });
       }
@@ -486,7 +487,8 @@ async function fullAccess({ target, settings, cdp, command, call, evidence, fram
     assert.match(canceled.error, /stopped by the user/i);
     const hostStop = await waitFor(() => bridge.stopRequests.find(({ id }) => id === canceled.id),
       'Stop is forwarded to the loopback bridge for the pending command');
-    assert.equal(hostStop.accepted, true);
+    assert.equal(hostStop.pendingOnArrival, true, 'Command already settled before /command-stop arrived');
+    assert.equal(hostStop.accepted, true, 'Command settled while /command-stop was still being handled');
     const release = await fetch(sites.main + '/release?case=' + key, { method: 'POST', signal: AbortSignal.timeout(3_000) });
     assert.equal(release.status, 200);
     await target.locator('#late-action').waitFor({ state: 'visible' });
