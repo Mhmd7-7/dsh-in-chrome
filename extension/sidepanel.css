@@ -1442,6 +1442,13 @@ button.chip-btn[aria-expanded="true"] {
   unicode-bidi: plaintext;
 }
 
+/* Chrome defaults empty dir=auto fields to LTR. Align the placeholder with
+   the panel language and leave typed Arabic, English and code on auto. */
+:root[dir="rtl"] :is(#input, .quick-search)[dir="auto"]:placeholder-shown {
+  direction: rtl;
+  text-align: right;
+}
+
 /* Explicit modes keep their chosen alignment even when Smart bidi lets
    the text choose a base direction for reordering inside the line. */
 #input[dir="rtl"],

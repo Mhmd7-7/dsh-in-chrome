@@ -17,6 +17,7 @@ expected to be reloaded after every update.
 
 ### Fixed
 
+- In Arabic, the composer and search placeholders start on the right. Typed text still follows its own direction.
 - Retry and ↑ recall use the selected conversation. Retrying an unchanged draft after a lost connection reuses its submission ID, so the Host can return the original receipt.
 - Delayed stream updates, history loads and tool activity preserve newer replies. Clear view stays cleared until new activity or an explicit restore.
 - Browser actions can appear between numbered thinking stages without splitting the group. Copy chat includes every action in a group.

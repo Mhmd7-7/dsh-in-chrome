@@ -55,6 +55,16 @@ Only HTTP(S) pages can be controlled. Chrome's own pages — the new-tab page, `
 
 The tab and model buttons above the chat open searchable lists. Search by tab title, site, model name or provider. Use the arrow keys and Enter to choose a match, or Escape to return to the button. Arabic search accepts titles with or without diacritics, and quick prompts use the selected panel language.
 
+<details>
+<summary>معاينة الواجهة العربية · Arabic panel previews</summary>
+
+These Chromium screenshots use sample tabs and a sample conversation. The light panel shows two numbered stages in one group. The dark panel shows an Arabic search across tab titles.
+
+<img src="docs/preview-ar.png" alt="Arabic conversation with two expanded stages and a separate browser activity list" width="340" />
+<img src="docs/preview-ar-search.png" alt="Arabic tab search in dark mode with three matching lecture tabs" width="340" />
+
+</details>
+
 Replies stream into the panel as DSH writes them. **Settings → Preferences → Show thinking** groups numbered stages above a reply, including stages separated by browser activity. Expand a group to read it as the reply arrives. **Copy chat** includes visible messages and each recorded browser action.
 
 Press ↑ in an empty composer to recall the last message you sent in that conversation. If a send loses its confirmation, **Retry** uses the original submission ID while the draft, target and send settings still match. **Clear view** clears the panel. **Restore history** brings back the conversation from DSH alongside any newer replies.

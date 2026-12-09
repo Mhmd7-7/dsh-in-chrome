@@ -88,8 +88,14 @@ try {
   }
   await pickSession('a');
   assert.equal(await page.locator('html').getAttribute('dir'), 'rtl');
+  const input = page.locator('#input');
+  for (const [text, direction] of [['', 'rtl'], ['Hello', 'ltr'], ['مرحبا', 'rtl'], ['', 'rtl']]) {
+    await input.fill(text);
+    assert.equal(await input.evaluate(node => getComputedStyle(node).direction), direction);
+  }
   await page.locator('#quickTabBtn').click();
   const tabSearch = page.getByRole('searchbox', { name: 'ابحث باسم التبويب أو الموقع' });
+  assert.equal(await tabSearch.evaluate(node => getComputedStyle(node).direction), 'rtl');
   await tabSearch.fill('محاضرة courses');
   assert.equal(await page.locator('#quickTabList [role=option]').count(), 1);
   await tabSearch.press('ArrowDown');
@@ -99,6 +105,7 @@ try {
   await page.locator('#quickModelBtn').click();
   const modelSearch = page.getByRole('searchbox', { name: 'ابحث باسم النموذج أو المزوّد' });
   await modelSearch.fill('unmatched model');
+  assert.equal(await modelSearch.evaluate(node => getComputedStyle(node).direction), 'ltr');
   await page.getByText('لا توجد نماذج تطابق بحثك.').waitFor();
   await modelSearch.press('Escape');
   assert.equal(await page.locator(':focus').getAttribute('id'), 'quickModelBtn');
@@ -110,7 +117,6 @@ try {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
   await page.getByRole('button', { name: 'لخّص الصفحة' }).click();
-  const input = page.locator('#input');
   const prompt = await input.inputValue();
   assert.match(prompt, /^لخّص/);
   await input.press('Enter');
