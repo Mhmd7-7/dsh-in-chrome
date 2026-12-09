@@ -1442,6 +1442,13 @@ button.chip-btn[aria-expanded="true"] {
   unicode-bidi: plaintext;
 }
 
+/* Chrome defaults empty dir=auto fields to LTR. Align the placeholder with
+   the panel language and leave typed Arabic, English and code on auto. */
+:root[dir="rtl"] :is(#input, .quick-search)[dir="auto"]:placeholder-shown {
+  direction: rtl;
+  text-align: right;
+}
+
 /* Explicit modes keep their chosen alignment even when Smart bidi lets
    the text choose a base direction for reordering inside the line. */
 #input[dir="rtl"],
@@ -2279,6 +2286,19 @@ button.stop-btn:hover:not(:disabled) {
   border: 1px solid var(--line);
 }
 
+.quick-search {
+  width: 100%;
+  min-width: 0;
+  flex: 0 0 auto;
+  padding: 6px 8px;
+  color: var(--fg);
+  background: var(--inset);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: 12px;
+}
+
 .quick-popover-list {
   display: flex;
   flex-direction: column;
@@ -2329,7 +2349,10 @@ button.stop-btn:hover:not(:disabled) {
 }
 
 .quick-popover-item-sub {
-  flex: 0 0 auto;
+  max-width: 48%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 10.5px;
   color: var(--muted);
 }

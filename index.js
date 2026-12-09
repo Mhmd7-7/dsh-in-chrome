@@ -7,7 +7,7 @@
  * This dedicated loopback listener does not expose provider credentials.
  */
 
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
@@ -401,7 +401,7 @@ export function apply(ctx, config = {}) {
   let lastPageContext = null;
   const submitting = new Set();
   const preparing = new Map();
-  const acceptedRequests = new Set();
+  const acceptedRequests = new Map();
   const sessionTitleCache = new Map();
   const chatEpoch = randomUUID();
   let catalogPromise;
@@ -684,18 +684,26 @@ export function apply(ctx, config = {}) {
     if (!text || text.length > 16_000) throw new HttpError(400, "Enter a message of 1–16,000 characters.");
     const id = body.sessionId;
     const agent = namedAgent(id);
-    if (isBusy(agent)) throw new HttpError(409, "This DSH conversation is already running. Wait for it to finish.");
     if (!validTabId(body.targetTabId)) throw new HttpError(400, "Select a target tab before sending.");
-    if (!bridge.tabBound) throw new HttpError(409, "Connect or reload DSH in Chrome, then select the target tab.");
     const requestId = typeof body.requestId === "string" && /^[0-9a-f-]{36}$/i.test(body.requestId) ? body.requestId : randomUUID();
     const receipt = `${id}:${requestId}`;
-    if (acceptedRequests.has(receipt)) {
+    const readOnly = body.readOnly === true;
+    const signature = createHash("sha256").update(JSON.stringify([
+      text, body.targetTabId, body.screenshot ?? false, readOnly, body.pageContext ?? null,
+    ])).digest("hex");
+    const previous = acceptedRequests.get(receipt);
+    if (previous) {
+      if (body.retry === true && signature === previous.signature) {
+        sendJson(res, 200, { ...previous.result, replayed: true, pending: panelTurns.get(id)?.requestId === requestId });
+        return;
+      }
       throw new HttpError(409, "This message was already sent. Read the conversation before retrying.");
     }
+    if (isBusy(agent)) throw new HttpError(409, "This DSH conversation is already running. Wait for it to finish.");
+    if (!bridge.tabBound) throw new HttpError(409, "Connect or reload DSH in Chrome, then select the target tab.");
     submitting.add(id);
     const abort = new AbortController();
     const tabId = body.targetTabId;
-    const readOnly = body.readOnly === true;
     const turn = { agent, sessionId: id, tabId, requestId, turn: undefined, context: "", stream: new Map(), abort, startsRequestSeries: true, readOnly };
     preparing.set(id, turn);
     try {
@@ -749,8 +757,9 @@ export function apply(ctx, config = {}) {
         AbortSignal.any([abort.signal, AbortSignal.timeout(60_000)]),
       );
       if (!accepted) throw new HttpError(409, "DSH did not accept this prompt.");
-      acceptedRequests.add(receipt);
-      if (acceptedRequests.size > 2048) acceptedRequests.delete(acceptedRequests.values().next().value);
+      const result = { ok: true, sessionId: id, requestId, messageId: requestId, screenshot: attachedScreenshot, ...(readOnly ? { readOnly: true } : {}) };
+      acceptedRequests.set(receipt, { signature, result });
+      if (acceptedRequests.size > 2048) acceptedRequests.delete(acceptedRequests.keys().next().value);
       if (!sessionTitleCache.has(id)) {
         const fallback = summarizeTitleText(text);
         if (fallback) sessionTitleCache.set(id, { title: fallback, eventCount: -1 });
@@ -760,7 +769,7 @@ export function apply(ctx, config = {}) {
         await stopSession(agent, abort.signal.reason, { panelOnly: true });
         throw new HttpError(409, "Stopped in DSH in Chrome.");
       }
-      sendJson(res, 200, { ok: true, sessionId: id, requestId, messageId: requestId, screenshot: attachedScreenshot, ...(readOnly ? { readOnly: true } : {}) });
+      sendJson(res, 200, result);
     } catch (error) {
       if (panelTurns.get(id) === turn) panelTurns.delete(id);
       throw error;
@@ -847,15 +856,17 @@ export function apply(ctx, config = {}) {
           if (!event || typeof event.type !== "string") continue;
           const parsedTime = typeof event.time === "string" ? Date.parse(event.time) : NaN;
           const at = Number.isFinite(event.time) ? event.time : (Number.isFinite(parsedTime) ? parsedTime : undefined);
+          const stamp = { eventSeq: event.seq, at };
           if (event.type === "user/message") {
             const msg = userMessagePayload(event);
-            if (msg) rows.push({ kind: "user", text: msg.text, ...(msg.screenshot ? { screenshot: true } : {}), ...(at ? { at } : {}) });
+            const source = event.data?.source ?? event.data?.message?.source;
+            if (msg) rows.push({ ...stamp, kind: "user", text: msg.text, requestId: source?.rpcId, ...(msg.screenshot ? { screenshot: true } : {}) });
           } else if (event.type === "assistant/message") {
             const content = event.data?.message?.content;
             const thinking = reasoningOfContent(content);
-            if (thinking) rows.push({ kind: "thinking", text: thinking, ...(at ? { at } : {}) });
+            if (thinking) rows.push({ ...stamp, kind: "thinking", text: thinking });
             const text = textOfContent(content);
-            if (text) rows.push({ kind: "assistant", text, ...(at ? { at } : {}) });
+            if (text) rows.push({ ...stamp, kind: "assistant", text });
           }
         }
       } catch {
@@ -866,7 +877,8 @@ export function apply(ctx, config = {}) {
       for (const row of bridge.chat) {
         if (row.sessionId !== sessionId || row.kind === "done") continue;
         if (typeof row.text === "string" && row.text) {
-          rows.push({ kind: row.kind === "task_event" ? "task-event" : row.kind, text: row.text, at: row.at });
+          rows.push({ kind: row.kind === "task_event" ? "task-event" : row.kind, text: row.text, at: row.at,
+            seq: row.seq, eventSeq: row.eventSeq, requestId: row.requestId });
         }
       }
     }

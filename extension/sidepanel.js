@@ -1,7 +1,8 @@
 // DSH's Chrome surface. Sessions, model choices and messages are owned by DSH.
-import { applyDomTranslations, createTranslator, resolveUiLanguage } from "./panel/i18n.js";
+import { applyDomTranslations, browserActivityText, createTranslator, resolveUiLanguage } from "./panel/i18n.js";
 import { highlightCodeInto, splitCodeFences } from "./panel/markdown.js";
 import { CUSTOM_CSS_PRESETS } from "./panel/presets.js";
+import { pickerMatches, replacePickerItems, wirePickerSearch } from "./panel/pickers.js";
 
 const BASE_PATH = "/api/dsh/browser-control";
 const LOCAL_BRIDGE_ORIGIN = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/;
@@ -11,12 +12,14 @@ const CATALOG_TIMEOUT_MS = 8_000;
 const STOP_TIMEOUT_MS = 8_000;
 const STOP_CONFIRM_MS = 12_000;
 const CHAT_TIMEOUT_MS = 32_000; // The Host normally holds a chat poll for up to 25 seconds.
+const ASK_TIMEOUT_MS = 120_000; // Includes tab checks, optional capture, page context and DSH admission.
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 const els = Object.fromEntries([
   "log", "empty", "input", "send", "stop", "dot", "statusText", "pairForm", "origin", "token", "save", "pairMsg", "togglePair", "pairStatusBadge", "pairOriginPreview",
   "target", "targetStatus", "activate", "summaryActivate", "session", "newSession", "quickNewSession", "model", "effortRow", "effortPills", "sendStatus", "retrySend",
   "quickTabBtn", "quickModelBtn", "quickTabPopover", "quickTabList", "quickPinActive", "quickModelPopover", "quickModelList", "quickEffortRow", "quickEffortPills",
+  "quickTabSearch", "quickModelSearch",
   "showThinking", "thinkingHint",
   "refreshAll", "themePills", "langPills", "cursorThemePills", "copyPairPath", "importPairFile", "pairFileInput", "pairFilePath", "toggleTokenVis",
   "customCssInput", "customCssClear", "customCssUndo", "customCssEnable", "customCssPresets", "customCssCount", "customCssStatus", "customCssBox", "customCssActiveBadge", "customCssOff",
@@ -83,9 +86,6 @@ let readOnlyMode = false;
 let allowPasswordFields = false;
 let blockedDomainsText = "";
 let blockedDomainsTimer = null;
-let lastSentPrompt = "";
-let lastFailedPrompt = "";
-let clearedViewSessions = new Set();
 let lastCatalogRevision = 0;
 let lastTasksRevision = 0;
 let sseController = null;
@@ -97,10 +97,10 @@ let extensionUpdate = null;
 const dismissedTasks = new Map();
 let taskCountdownTimer = null;
 const liveElements = new Map();
+const disclosureNodes = new WeakMap();
 let tailThinkingEl = null;
 let tailThinkingRows = [];
 let tailThinkingHasLive = false;
-const historyLoaded = new Set();
 
 const currentUiLang = () => resolveUiLanguage(uiLangPref);
 const t = createTranslator(currentUiLang);
@@ -221,14 +221,17 @@ function closeQuickPopovers({ restoreFocus = false } = {}) {
 
 function renderQuickTabPopover() {
   if (!els.quickTabList || els.quickTabPopover?.hidden) return;
-  const tabs = Array.isArray(target.tabs) ? target.tabs : [];
-  const blocked = Array.isArray(target.blockedTabs) ? target.blockedTabs : [];
+  const query = els.quickTabSearch.value.trim();
+  const matches = pickerMatches(query);
+  const matchTab = item => matches(titleOf(item), hostOf(item.url));
+  const tabs = (target.tabs ?? []).filter(matchTab);
+  const blocked = (target.blockedTabs ?? []).filter(matchTab);
   const items = [];
   if (tabs.length === 0) {
     const empty = document.createElement("div");
     empty.className = "quick-popover-empty";
-    empty.textContent = t("quickPickerNoTabs");
-    items.push(empty);
+    empty.textContent = t(query ? "noMatchingTabs" : "quickPickerNoTabs");
+    if (!query || !blocked.length) items.push(empty);
   } else {
     for (const item of tabs) {
       const btn = document.createElement("button");
@@ -253,11 +256,13 @@ function renderQuickTabPopover() {
     heading.className = "quick-popover-heading";
     heading.textContent = t("quickPickerBlockedHeading");
     items.push(heading);
-    for (const item of blocked.slice(0, 6)) {
+    for (const item of (query ? blocked : blocked.slice(0, 6))) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "quick-popover-item";
       btn.disabled = true;
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", "false");
       const main = document.createElement("span");
       main.className = "quick-popover-item-main";
       main.textContent = `${titleOf(item)} — ${item.reason}`;
@@ -265,7 +270,7 @@ function renderQuickTabPopover() {
       items.push(btn);
     }
   }
-  els.quickTabList.replaceChildren(...items);
+  replacePickerItems(els.quickTabList, items, "data-tab-id", els.quickTabSearch);
   if (els.quickPinActive) els.quickPinActive.hidden = els.pinActive?.hidden === true;
 }
 
@@ -281,7 +286,7 @@ function renderQuickModelPopover() {
   const currentEffort = activeEffortOf(selectedModel)?.id ?? "";
   if (els.quickEffortRow && els.quickEffortPills) {
     els.quickEffortRow.hidden = efforts.length === 0;
-    els.quickEffortPills.replaceChildren(...efforts.map((effort) => {
+    replacePickerItems(els.quickEffortPills, efforts.map((effort) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `effort-pill${effort.id === currentEffort ? " active" : ""}`;
@@ -290,17 +295,20 @@ function renderQuickModelPopover() {
       btn.setAttribute("aria-pressed", String(effort.id === currentEffort));
       btn.disabled = locked;
       return btn;
-    }));
+    }), "data-effort", els.quickModelSearch);
   }
 
   const items = [];
-  if (models.length === 0) {
+  const query = els.quickModelSearch.value.trim();
+  const matches = pickerMatches(query);
+  const filtered = models.filter(item => matches(item.model, item.label, item.provider, item.providerLabel));
+  if (filtered.length === 0) {
     const empty = document.createElement("div");
     empty.className = "quick-popover-empty";
-    empty.textContent = t("quickPickerNoModels");
+    empty.textContent = t(query ? "noMatchingModels" : "quickPickerNoModels");
     items.push(empty);
   } else {
-    for (const item of models) {
+    for (const item of filtered) {
       const key = modelKey(item);
       const active = key === selectedKey;
       const btn = document.createElement("button");
@@ -320,7 +328,7 @@ function renderQuickModelPopover() {
       items.push(btn);
     }
   }
-  els.quickModelList.replaceChildren(...items);
+  replacePickerItems(els.quickModelList, items, "data-model-key", els.quickModelSearch);
 }
 
 function toggleQuickPopover(kind) {
@@ -337,8 +345,12 @@ function toggleQuickPopover(kind) {
   }
   targetPopover.hidden = false;
   targetBtn?.setAttribute?.("aria-expanded", "true");
+  const search = isTab ? els.quickTabSearch : els.quickModelSearch;
+  search.value = "";
   if (isTab) renderQuickTabPopover();
   else renderQuickModelPopover();
+  (isTab ? els.quickTabList : els.quickModelList).scrollTop = 0;
+  search.focus();
 }
 
 function renderDrawers() {
@@ -538,10 +550,8 @@ function applyLanguage(pref, { save = false, rerender = true } = {}) {
     renderTarget();
     renderCatalog();
     renderTaskCard();
-    updateChatToolbar();
+    renderChat();
     renderSyncStatus();
-    renderQuickTabPopover();
-    renderQuickModelPopover();
   }
   if (save) void chrome.storage?.local?.set?.({ uiLang: uiLangPref })?.catch?.(() => {});
 }
@@ -695,6 +705,7 @@ async function savePair() {
     await runtime({ type: "pair", origin, token });
     if (!config.paired || config.origin !== origin || config.token !== token) {
       ++configRevision;
+      stopSseStream();
       chatRequest?.abort();
       catalogRequest?.abort();
       chats.clear();
@@ -702,11 +713,11 @@ async function savePair() {
       tailThinkingEl = null;
       tailThinkingRows = [];
       tailThinkingHasLive = false;
-      historyLoaded.clear();
       stopConfirmations.clear();
       dismissedTasks.clear();
       chatCursor = null;
       chatEpoch = null;
+      lastCatalogRevision = lastTasksRevision = 0;
       chatDelayed = catalogDelayed = catalogLoaded = false;
       sessions = [];
       models = [];
@@ -1271,49 +1282,45 @@ function dismissTaskCard() {
   renderTaskCard();
 }
 
-async function hydrateHistory(id) {
-  if (!bridgeReady || !id || historyLoaded.has(id)) return;
+function sameChatRow(a, b, allowTextMatch = false) {
+  if (a.kind !== b.kind) return false;
+  if (Number.isSafeInteger(a.eventSeq) && Number.isSafeInteger(b.eventSeq)) return a.eventSeq === b.eventSeq;
+  if (Number.isSafeInteger(a.seq) && Number.isSafeInteger(b.seq)) return a.seq === b.seq;
+  if (a.kind === "user" && a.requestId && b.requestId) return a.requestId === b.requestId;
+  return allowTextMatch && a.text === b.text; // Older Hosts omit event IDs from history.
+}
+
+async function hydrateHistory(id, { restore = false } = {}) {
+  if (!bridgeReady || !id) return;
   const chat = activeChat(id);
-  if (chat.rows.length > 0) {
-    historyLoaded.add(id);
-    return;
-  }
+  if (chat.historyRequest || chat.historyLoaded || (chat.viewCleared && !restore)) return;
   const revision = configRevision;
+  const controller = new AbortController();
+  chat.historyRequest = controller;
   try {
-    const result = await api(`/history?sessionId=${encodeURIComponent(id)}&limit=80`, { timeoutMs: STATE_TIMEOUT_MS });
-    if (revision !== configRevision) return;
-    historyLoaded.add(id);
-    if (!Array.isArray(result.rows) || result.rows.length === 0) return;
-    const targetChat = activeChat(id);
-    const hydrated = [];
+    const result = await api(`/history?sessionId=${encodeURIComponent(id)}&limit=80`, { signal: controller.signal, timeoutMs: STATE_TIMEOUT_MS });
+    if (controller.signal.aborted || revision !== configRevision || (result.chatEpoch && result.chatEpoch !== chatEpoch) || !Array.isArray(result.rows)) return;
+    // A poll or send may already have placed some of this snapshot in the view.
+    let position = 0;
+    let inserted = false;
     for (const row of result.rows) {
       if (typeof row?.text !== "string" || !row.text) continue;
-      hydrated.push({
-        kind: row.kind || "assistant",
-        text: row.text,
-        ...(row.screenshot ? { screenshot: true } : {}),
-        at: row.at ?? Date.now(),
-      });
-    }
-    if (!hydrated.length) return;
-    if (targetChat.rows.length === 0) {
-      targetChat.rows.push(...hydrated);
-    } else {
-      // If pollChat() appended a live turn while /history was in flight, prepend only earlier history.
-      const firstExisting = targetChat.rows[0];
-      let cut = hydrated.length;
-      for (let i = hydrated.length - 1; i >= 0; i -= 1) {
-        if (hydrated[i].kind === firstExisting.kind && hydrated[i].text === firstExisting.text) {
-          cut = i;
-          break;
-        }
+      const entry = { ...row, kind: row.kind || "assistant", at: row.at ?? Date.now() };
+      const match = chat.rows.findIndex((other, i) => i >= position && sameChatRow(entry, other, true));
+      if (match >= 0) {
+        position = match + 1;
+      } else {
+        chat.rows.splice(position++, 0, entry);
+        inserted = true;
       }
-      if (cut === 0) return;
-      targetChat.rows.unshift(...hydrated.slice(0, cut));
     }
-    if (id === sessionId) renderChat();
+    chat.historyLoaded = true;
+    chat.viewCleared = false;
+    if (id === sessionId && (inserted || restore)) renderChat();
   } catch {
-    // Older Host or mock without /history; ignore quietly.
+    if (restore && !controller.signal.aborted && revision === configRevision && id === sessionId) setSendStatus(t("historyRetry"), true);
+  } finally {
+    if (chat.historyRequest === controller) chat.historyRequest = null;
   }
 }
 
@@ -1514,10 +1521,13 @@ async function changeEffort(effortId) {
 
 async function stopBrowserActionNow() {
   const active = browserActionActivity;
-  if (!active?.active) return;
+  if (!active?.active || !active.actionId || active.tabId !== target.targetTabId) return;
   try {
     await runtime({ type: "browser-action-stop", tabId: active.tabId, actionId: active.actionId });
-  } catch { /* action may have already finished */ }
+  } catch {
+    await refreshTarget();
+    if (browserActionActivity?.actionId === active.actionId) setSendStatus(t("actionStopUnconfirmed"), true);
+  }
 }
 
 async function stopTurn() {
@@ -1529,7 +1539,8 @@ async function stopTurn() {
   stopPending = true;
   setSendStatus("");
   updateComposer();
-  void stopBrowserActionNow();
+  // The Host aborts commands owned by this session. The tab's current action
+  // may belong to another conversation, even when this one is busy.
   try {
     const { accepted } = await api("/cancel", { body: { sessionId: id }, timeoutMs: STOP_TIMEOUT_MS });
     if (revision !== configRevision) return;
@@ -1539,7 +1550,7 @@ async function stopTurn() {
         : sessions.some((row) => row.id === id && row.busy);
       if (stillRunning) stopConfirmations.set(id, Date.now() + STOP_CONFIRM_MS);
     } else {
-      setSendStatus("DSH did not accept the stop request. Check the conversation for its current state.", true);
+      setSendStatus(t("stopRejected"), true);
     }
   } catch (error) {
     if (revision === configRevision) setSendStatus(messageOf(error), true);
@@ -1580,7 +1591,7 @@ function ensureSseStream() {
       let buf = "";
       while (!controller.signal.aborted && revision === configRevision) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done || controller.signal.aborted || revision !== configRevision) break;
         buf += decoder.decode(value, { stream: true });
         let sep;
         while ((sep = buf.indexOf("\n\n")) !== -1) {
@@ -1609,8 +1620,9 @@ function ensureSseStream() {
             }
           } else if (eventName === "chat" && payload?.sessionId === sessionId) {
             void pollChat();
-          } else if (eventName === "tool_trace" && payload?.sessionId === sessionId && payload?.trace) {
-            applyToolTraces(sessionId, [payload.trace], payload.traceSeq);
+          } else if (eventName === "tool_trace" && payload?.sessionId === sessionId) {
+            // /chat returns the ordered backlog, including traces missed during reconnect.
+            void pollChat();
           } else if (eventName === "state") {
             void refreshBridge();
           }
@@ -1646,8 +1658,6 @@ async function refreshBridge({ force = false } = {}) {
       tailThinkingEl = null;
       tailThinkingRows = [];
       tailThinkingHasLive = false;
-      historyLoaded.clear();
-      clearedViewSessions.clear();
       stopConfirmations.clear();
       dismissedTasks.clear();
       sessionTasks = [];
@@ -1908,16 +1918,16 @@ function appendTable(parent, spec, lines, start) {
   return i;
 }
 
-function makeCodeCopyButton(rawCode) {
+function makeCopyButton(text, code = false) {
   const button = document.createElement("button");
   button.type = "button";
-  button.className = "code-copy";
-  button.title = "Copy code";
-  button.setAttribute("aria-label", "Copy code");
+  button.className = code ? "code-copy" : "msg-copy";
+  button.title = t(code ? "copyCode" : "copyMessage");
+  button.setAttribute("aria-label", button.title);
   button.append(svgIcon(COPY_PATHS));
   let resetTimer = null;
   button.addEventListener("click", async () => {
-    if (!await copyText(rawCode)) return;
+    if (!await copyText(text)) return;
     clearTimeout(resetTimer);
     button.replaceChildren(svgIcon(CHECK_PATHS));
     toggleClass(button, "copied", true);
@@ -1950,7 +1960,7 @@ function renderRichText(container, text) {
         label.textContent = language;
         pre.append(label);
       }
-      pre.append(makeCodeCopyButton(inner));
+      pre.append(makeCopyButton(inner, true));
       container.append(pre);
       continue;
     }
@@ -2028,26 +2038,21 @@ function renderRichText(container, text) {
   }
 }
 
-function makeCopyButton(rawText) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "msg-copy";
-  button.title = "Copy message";
-  button.setAttribute("aria-label", "Copy message");
-  button.append(svgIcon(COPY_PATHS));
-  let resetTimer = null;
-  button.addEventListener("click", async () => {
-    if (!await copyText(rawText)) return;
-    clearTimeout(resetTimer);
-    button.replaceChildren(svgIcon(CHECK_PATHS));
-    toggleClass(button, "copied", true);
-    resetTimer = setTimeout(() => {
-      resetTimer = null;
-      button.replaceChildren(svgIcon(COPY_PATHS));
-      toggleClass(button, "copied", false);
-    }, 1500);
-  });
-  return button;
+function traceItemElement(item) {
+  const li = document.createElement("li");
+  li.className = `tool-trace-item${item.ok === false ? " is-error" : ""}`;
+  li.textContent = item.summary || item.tool || "";
+  return li;
+}
+
+function traceCount(count) {
+  return count === 1 ? t("toolStepsSingular") : t("toolStepsPlural", { n: count });
+}
+
+function trackDisclosure(row, node) {
+  preserveGroupOpenState(disclosureNodes.get(row), node);
+  disclosureNodes.set(row, node);
+  return node;
 }
 
 function toolTraceElement(row) {
@@ -2055,19 +2060,14 @@ function toolTraceElement(row) {
   details.className = "msg tool-trace";
   const items = Array.isArray(row.items) ? row.items : [{ summary: row.text, ok: row.ok !== false }];
   const summary = document.createElement("summary");
-  summary.textContent = items.length === 1 ? t("toolStepsSingular") : t("toolStepsPlural", { n: items.length });
+  summary.textContent = traceCount(items.length);
   const list = document.createElement("ul");
   list.className = "tool-trace-list";
-  for (const item of items) {
-    const li = document.createElement("li");
-    li.className = `tool-trace-item${item.ok === false ? " is-error" : ""}`;
-    li.textContent = item.summary || item.tool || "";
-    list.append(li);
-  }
+  list.append(...items.map(traceItemElement));
   details.append(summary, list);
   const timeLabel = formatTime(row.at);
   if (timeLabel) details.setAttribute("data-time", timeLabel);
-  return details;
+  return trackDisclosure(row, details);
 }
 
 function rowElement(row) {
@@ -2121,7 +2121,7 @@ function thinkingElement(row) {
   element.append(summary, thinkingBodyElement(row.text));
   const timeLabel = formatTime(row.at);
   if (timeLabel) element.setAttribute("data-time", timeLabel);
-  return element;
+  return trackDisclosure(row, element);
 }
 
 function thinkingGroupElement(items) {
@@ -2165,35 +2165,30 @@ function thinkingGroupElement(items) {
   const lastAt = [...items].reverse().find((row) => Number.isFinite(row.at))?.at;
   const timeLabel = formatTime(lastAt);
   if (timeLabel) element.setAttribute("data-time", timeLabel);
-  return element;
+  return trackDisclosure(items[0], element);
 }
 
-function buildRowNodes(rows) {
+function buildRowNodes(rows, live) {
   const nodes = [];
-  let lastThinkingEl = null;
-  let lastThinkingRun = [];
+  let groupIndex = -1;
   let run = [];
-  const flushRun = (isTail) => {
-    if (!run.length) return;
-    const node = thinkingGroupElement(run);
-    nodes.push(node);
-    if (isTail) {
-      lastThinkingEl = node;
-      lastThinkingRun = [...run];
-    }
-    run = [];
-  };
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i];
+  for (const row of rows) {
     if (row.kind === "thinking") {
+      // Reserve the position of the first stage. Tool activity stays in its own row.
+      if (!run.length) groupIndex = nodes.push(null) - 1;
       run.push(row);
     } else {
-      flushRun(false);
+      if (run.length && row.kind !== "tool-trace") {
+        nodes[groupIndex] = thinkingGroupElement(run);
+        run = [];
+        groupIndex = -1;
+      }
       nodes.push(rowElement(row));
     }
   }
-  flushRun(true);
-  return { nodes, lastThinkingEl, lastThinkingRun };
+  const { entries, tailMergedCount } = buildLiveEntries(live, run);
+  if (run.length) nodes[groupIndex] = thinkingGroupElement([...run, ...live.slice(0, tailMergedCount)]);
+  return { nodes, lastThinkingEl: nodes[groupIndex] ?? null, lastThinkingRun: run, entries, tailMergedCount };
 }
 
 function preserveGroupOpenState(prevNode, nextNode) {
@@ -2205,6 +2200,14 @@ function preserveGroupOpenState(prevNode, nextNode) {
   for (let i = 0; i < prevSteps.length && i < nextSteps.length; i++) {
     nextSteps[i].open = prevSteps[i].open;
   }
+}
+
+function replaceThinkingNode(previous, next) {
+  preserveGroupOpenState(previous, next);
+  const focused = document.activeElement;
+  const index = previous.contains?.(focused) ? [...previous.querySelectorAll("summary")].indexOf(focused) : -1;
+  previous.replaceWith(next);
+  if (index >= 0) (next.querySelectorAll("summary")[index] ?? next.firstElementChild).focus({ preventScroll: true });
 }
 
 function isNearBottom() {
@@ -2228,7 +2231,7 @@ function updateChatToolbar() {
   const chat = sessionId ? activeChat() : { rows: [], live: [] };
   const live = (chat.live ?? []).filter((row) => showThinking || row.kind !== "thinking");
   const rows = visibleRows(chat.rows);
-  const canRestore = Boolean(sessionId && clearedViewSessions.has(sessionId) && rows.length + live.length === 0);
+  const canRestore = Boolean(chat.viewCleared);
   if (els.restoreHistory) els.restoreHistory.hidden = !canRestore;
   if (els.chatToolbar) els.chatToolbar.hidden = rows.length + live.length === 0 && !canRestore;
   if (els.chatCount) {
@@ -2238,26 +2241,32 @@ function updateChatToolbar() {
 }
 
 function applyToolTraces(id, traces, nextTraceSeq) {
-  if (!Array.isArray(traces) || !traces.length) return false;
+  if (!Array.isArray(traces)) return false;
   const chat = activeChat(id);
-  if (Number.isSafeInteger(nextTraceSeq)) chat.traceAfter = Math.max(chat.traceAfter ?? 0, nextTraceSeq);
   let changed = false;
   for (const trace of traces) {
-    if (!trace || !Number.isSafeInteger(trace.seq) || trace.seq <= (chat.traceAfterSeen ?? 0)) continue;
-    chat.traceAfterSeen = trace.seq;
-    chat.traceAfter = Math.max(chat.traceAfter ?? 0, trace.seq);
+    if (!trace || !Number.isSafeInteger(trace.seq) || trace.seq <= (chat.traceAfter ?? 0)) continue;
+    chat.traceAfter = trace.seq;
     const last = chat.rows.at(-1);
     const item = { tool: trace.tool, summary: trace.summary || trace.tool, ok: trace.ok !== false };
-    if (last && last.kind === "tool-trace" && (!trace.requestId || last.requestId === trace.requestId)) {
+    if (last?.kind === "tool-trace" && last.requestId === (trace.requestId || "")) {
       last.items.push(item);
       last.at = trace.at ?? Date.now();
-      changed = true;
+      const details = disclosureNodes.get(last);
+      if (id === sessionId && details?.parentNode === els.log) {
+        const stick = isNearBottom();
+        details.children[0].textContent = traceCount(last.items.length);
+        details.children[1].append(traceItemElement(item));
+        details.setAttribute("data-time", formatTime(last.at));
+        if (stick) scrollLogToBottom();
+        else updateJumpButton();
+      }
     } else {
-      chat.rows.push({ kind: "tool-trace", requestId: trace.requestId || "", items: [item], text: item.summary, at: trace.at ?? Date.now() });
-      changed = true;
+      addChatRow(id, { kind: "tool-trace", requestId: trace.requestId || "", items: [item], text: item.summary, at: trace.at ?? Date.now() });
     }
+    changed = true;
   }
-  if (changed && id === sessionId) renderChat();
+  if (Number.isSafeInteger(nextTraceSeq)) chat.traceAfter = Math.max(chat.traceAfter ?? 0, nextTraceSeq);
   return changed;
 }
 
@@ -2274,9 +2283,7 @@ function patchLiveNodeInPlace(prevNode, nextNode) {
   while (
     samePrefix < prevChildren.length - 1
     && samePrefix < nextChildren.length - 1
-    && prevChildren[samePrefix].tagName === nextChildren[samePrefix].tagName
-    && prevChildren[samePrefix].className === nextChildren[samePrefix].className
-    && prevChildren[samePrefix].textContent === nextChildren[samePrefix].textContent
+    && prevChildren[samePrefix].isEqualNode?.(nextChildren[samePrefix])
   ) {
     samePrefix += 1;
   }
@@ -2294,17 +2301,20 @@ function patchLiveNodeInPlace(prevNode, nextNode) {
 function liveRowOf(row) {
   if (!row || typeof row.text !== "string" || row.text === "") return null;
   const kind = row.kind === "thinking" ? "thinking" : "assistant";
-  return { id: typeof row.id === "string" ? row.id : `${kind}:${row.at ?? 0}`, kind, text: row.text, live: true };
+  return { id: typeof row.id === "string" ? row.id : `${kind}:${row.at ?? 0}`, kind, text: row.text, at: row.at, live: true };
 }
 
 // The Host re-sends the whole in-flight snapshot, so live rows are replaced, never appended.
 function applyLiveRows(chat, live, nextLiveSeq) {
   if (!Array.isArray(live)) return false;
+  // Polling and SSE deliver the same snapshots and can arrive in either order.
+  if (Number.isSafeInteger(nextLiveSeq) && nextLiveSeq <= chat.liveSeq) return false;
   const rows = live.map(liveRowOf).filter(Boolean);
-  const before = (chat.live ?? []).map((row) => `${row.id}\u0000${row.text}`).join("\u0001");
-  const after = rows.map((row) => `${row.id}\u0000${row.text}`).join("\u0001");
   if (Number.isSafeInteger(nextLiveSeq)) chat.liveSeq = nextLiveSeq;
-  if (before === after) return false;
+  if (rows.length === chat.live.length && rows.every((row, i) => {
+    const prev = chat.live[i];
+    return row.id === prev.id && row.kind === prev.kind && row.text === prev.text;
+  })) return false;
   chat.live = rows;
   return true;
 }
@@ -2316,40 +2326,47 @@ function canPatchLiveDom() {
 function addChatRow(id, row) {
   const stamped = row.at ? row : { ...row, at: Date.now() };
   const chat = activeChat(id);
+  if (chat.rows.some((other) => sameChatRow(stamped, other))) return false;
+  if (row.kind === "user" && row.requestId) {
+    const replyIndex = chat.rows.findIndex((other) => other.requestId === row.requestId);
+    if (replyIndex >= 0) {
+      chat.rows.splice(replyIndex, 0, stamped);
+      if (id === sessionId) renderChat();
+      return true;
+    }
+  }
   chat.rows.push(stamped);
   if (id !== sessionId) return false;
+  if (!showThinking && stamped.kind === "thinking") return true;
   const stick = !els.empty.hidden || isNearBottom();
   els.empty.hidden = true;
-  if (visibleRows([stamped]).length) {
-    const firstLive = canPatchLiveDom() ? liveElements.values().next().value : null;
-    if (stamped.kind === "thinking" && tailThinkingEl) {
-      if (tailThinkingEl.parentNode === els.log && typeof tailThinkingEl.replaceWith === "function") {
-        tailThinkingRows = [...tailThinkingRows, stamped];
-        const nextNode = thinkingGroupElement(tailThinkingRows);
-        preserveGroupOpenState(tailThinkingEl, nextNode);
-        tailThinkingEl.replaceWith(nextNode);
-        tailThinkingEl = nextNode;
-        tailThinkingHasLive = false;
-      } else {
-        renderChat();
-        return true;
-      }
+  const firstLive = canPatchLiveDom() ? liveElements.values().next().value : null;
+  if (stamped.kind === "thinking" && tailThinkingEl) {
+    if (tailThinkingEl.parentNode === els.log && typeof tailThinkingEl.replaceWith === "function") {
+      tailThinkingRows = [...tailThinkingRows, stamped];
+      const nextNode = thinkingGroupElement(tailThinkingRows);
+      replaceThinkingNode(tailThinkingEl, nextNode);
+      tailThinkingEl = nextNode;
+      tailThinkingHasLive = false;
     } else {
-      const node = rowElement(stamped);
-      if (stamped.kind === "thinking" && (firstLive?.tagName === "DETAILS" || firstLive?.tag === "details") && firstLive.open) {
-        node.open = true;
-      }
-      if (firstLive && firstLive.parentNode === els.log) els.log.insertBefore(node, firstLive);
-      else els.log.append(node);
-      if (stamped.kind === "thinking") {
-        tailThinkingEl = node;
-        tailThinkingRows = [stamped];
-        tailThinkingHasLive = false;
-      } else {
-        tailThinkingEl = null;
-        tailThinkingRows = [];
-        tailThinkingHasLive = false;
-      }
+      renderChat();
+      return true;
+    }
+  } else {
+    const node = rowElement(stamped);
+    if (stamped.kind === "thinking" && (firstLive?.tagName === "DETAILS" || firstLive?.tag === "details") && firstLive.open) {
+      node.open = true;
+    }
+    if (firstLive && firstLive.parentNode === els.log) els.log.insertBefore(node, firstLive);
+    else els.log.append(node);
+    if (stamped.kind === "thinking") {
+      tailThinkingEl = node;
+      tailThinkingRows = [stamped];
+      tailThinkingHasLive = false;
+    } else if (stamped.kind !== "tool-trace") {
+      tailThinkingEl = null;
+      tailThinkingRows = [];
+      tailThinkingHasLive = false;
     }
   }
   updateChatToolbar();
@@ -2378,8 +2395,7 @@ function renderLiveRows() {
   if ((tailMergedCount > 0 || tailThinkingHasLive) && tailThinkingEl && tailThinkingEl.parentNode === els.log && typeof tailThinkingEl.replaceWith === "function") {
     const combinedTail = tailMergedCount > 0 ? [...tailThinkingRows, ...live.slice(0, tailMergedCount)] : tailThinkingRows;
     const nextTail = thinkingGroupElement(combinedTail);
-    preserveGroupOpenState(tailThinkingEl, nextTail);
-    tailThinkingEl.replaceWith(nextTail);
+    replaceThinkingNode(tailThinkingEl, nextTail);
     tailThinkingEl = nextTail;
     tailThinkingHasLive = tailMergedCount > 0;
   }
@@ -2388,8 +2404,7 @@ function renderLiveRows() {
     const prevNode = liveElements.get(entry.key);
     if (prevNode && prevNode.parentNode === els.log) {
       if (entry.isThinking) {
-        preserveGroupOpenState(prevNode, nextNode);
-        prevNode.replaceWith(nextNode);
+        replaceThinkingNode(prevNode, nextNode);
         liveElements.set(entry.key, nextNode);
       } else if (patchLiveNodeInPlace(prevNode, nextNode)) {
         liveElements.set(entry.key, prevNode);
@@ -2424,7 +2439,7 @@ function buildLiveEntries(live, committedTailThinking) {
     if (live[i].kind === "thinking") {
       const run = [];
       while (i < live.length && live[i].kind === "thinking") run.push(live[i++]);
-      const key = run.length === 1 ? run[0].id : `thinking-live:${run[0].id}`;
+      const key = `thinking-live:${run[0].id}`;
       entries.push({ key, isThinking: true, build: () => thinkingGroupElement(run) });
     } else {
       const row = live[i++];
@@ -2443,19 +2458,11 @@ function renderChat() {
   for (const [key, node] of liveElements) {
     if (node) prevLiveStates.set(key, node);
   }
-  const prevTail = tailThinkingEl;
   liveElements.clear();
-  const { nodes: rowNodes, lastThinkingEl, lastThinkingRun } = buildRowNodes(rows);
+  const { nodes: rowNodes, lastThinkingEl, lastThinkingRun, entries: liveEntries, tailMergedCount } = buildRowNodes(rows, live);
   tailThinkingEl = lastThinkingEl;
   tailThinkingRows = lastThinkingRun;
-  const { entries: liveEntries, tailMergedCount } = buildLiveEntries(live, tailThinkingRows);
-  tailThinkingHasLive = tailMergedCount > 0 && Boolean(tailThinkingEl);
-  if (tailThinkingHasLive) {
-    const mergedNode = thinkingGroupElement([...tailThinkingRows, ...live.slice(0, tailMergedCount)]);
-    preserveGroupOpenState(prevTail, mergedNode);
-    rowNodes[rowNodes.length - 1] = mergedNode;
-    tailThinkingEl = mergedNode;
-  }
+  tailThinkingHasLive = tailMergedCount > 0;
   const liveNodes = liveEntries.map((entry) => {
     const node = entry.build();
     const prevNode = prevLiveStates.get(entry.key);
@@ -2491,6 +2498,21 @@ function renderComposerGuide(hint, destination = "", label = "", isError = false
   if (els.setupAction.textContent !== actionLabel) els.setupAction.textContent = actionLabel;
 }
 
+function sendContextKey() {
+  const selection = currentSession()?.selection;
+  return JSON.stringify([target.targetTabId, selection?.provider, selection?.model,
+    selection?.reasoningEffort, screenshotForSend(), readOnlyMode]);
+}
+
+function screenshotForSend() {
+  return currentModel()?.vision === true && screenshotAutoEnabled && target.tab?.active === true ? "auto" : false;
+}
+
+function retryForDraft() {
+  const failed = chats.get(sessionId)?.failedSend;
+  return failed && failed.text === els.input.value.trim() && failed.context === sendContextKey() ? failed : null;
+}
+
 function updateComposer() {
   const session = currentSession();
   const model = currentModel();
@@ -2517,7 +2539,6 @@ function updateComposer() {
     els.screenshotModeBtn.disabled = controlsLocked;
   }
   if (els.readOnlyBtn) els.readOnlyBtn.disabled = controlsLocked;
-  if (els.retrySend) els.retrySend.hidden = !lastFailedPrompt || sendPending || busy;
   els.model.disabled = !bridgeReady || catalogDelayed || !session || !models.length || busy || editingContext;
   if (els.quickTabBtn) els.quickTabBtn.disabled = controlsLocked || targetPending;
   if (els.quickModelBtn) els.quickModelBtn.disabled = !bridgeReady || catalogDelayed || !session || !models.length || editingContext;
@@ -2550,6 +2571,7 @@ function updateComposer() {
   renderComposerGuide(guide[0] ?? "", ...guide.slice(1));
 
   els.send.disabled = Boolean(guide.length || !catalogLoaded || catalogDelayed || preferredSessionId || busy || editingContext || composingPrompt || !length);
+  if (els.retrySend) els.retrySend.hidden = els.send.disabled || !retryForDraft();
   const canSuggest = bridgeReady && catalogLoaded && !catalogDelayed && targetReady && Boolean(model);
   els.quickPrompts.hidden = !canSuggest;
   for (const chip of els.quickPrompts.querySelectorAll?.(".prompt-chip") ?? []) {
@@ -2575,21 +2597,21 @@ function updateComposer() {
 
   const stopUnconfirmed = stopDeadline !== undefined && !awaitingStop;
   const activeBrowserAction = browserActionActivity?.active && typeof browserActionActivity.status === "string"
-    && (!target.targetTabId || !browserActionActivity.tabId || browserActionActivity.tabId === target.targetTabId)
+    && browserActionActivity.tabId === target.targetTabId
     ? browserActionActivity : null;
-  const activity = stopPending ? t("actStopping")
+  const showBrowserAction = Boolean(activeBrowserAction?.actionId && activeBrowserAction.status);
+  const activity = showBrowserAction ? browserActivityText(activeBrowserAction.status, currentUiLang())
+    : stopPending ? t("actStopping")
     : awaitingStop ? t("actStopRequested")
     : stopUnconfirmed ? t("actStopUnconfirmed")
     : sendPending ? (autoScreenshot ? t("actCapturing") : t("actSending"))
-    : activeBrowserAction ? activeBrowserAction.status
     : newSessionPending ? t("actCreatingSession")
     : preferredSessionId ? t("actLoadingSession")
     : modelPending ? t("actUpdatingModel")
     : awaitingReply ? t("actWaitingReply")
     : busy ? t("actTurnRunning")
     : "";
-  const showBrowserAction = Boolean(activeBrowserAction && activity === activeBrowserAction.status);
-  els.activityBar.hidden = !activity || Boolean(els.sendStatus.textContent);
+  els.activityBar.hidden = !activity || (!showBrowserAction && Boolean(els.sendStatus.textContent));
   toggleClass(els.activityBar, "is-browser-action", showBrowserAction);
   if (els.activityText.textContent !== activity) {
     els.activityText.textContent = activity;
@@ -2597,7 +2619,6 @@ function updateComposer() {
   }
   if (els.activityStop) {
     els.activityStop.hidden = !showBrowserAction;
-    els.activityStop.disabled = stopPending;
   }
   renderEffort();
   renderSyncStatus();
@@ -2608,34 +2629,34 @@ async function send() {
   if (document.activeElement === els.send) els.input.focus?.();
   const text = els.input.value.trim();
   const id = sessionId;
-  const requestId = crypto.randomUUID();
   const tabId = target.targetTabId;
-  const screenshot = currentModel()?.vision === true && screenshotAutoEnabled && target.tab?.active === true ? "auto" : false;
+  const screenshot = screenshotForSend();
   const revision = configRevision;
   const chat = activeChat(id);
+  const retry = retryForDraft();
+  const attempt = retry ?? { requestId: crypto.randomUUID(), context: sendContextKey(), text, at: Date.now() };
+  const { requestId } = attempt;
   // Suspend the chat poll until the accepted user row is in order.
   chatRequest?.abort();
   catalogRequest?.abort();
   sendPending = true;
-  lastFailedPrompt = "";
   setSendStatus("");
   updateComposer();
   try {
-    const payload = { text, sessionId: id, targetTabId: tabId, screenshot, requestId, ...(readOnlyMode ? { readOnly: true } : {}) };
-    const result = await api("/ask", { body: payload });
+    const payload = { text, sessionId: id, targetTabId: tabId, screenshot, requestId, ...(readOnlyMode ? { readOnly: true } : {}), ...(retry ? { retry: true } : {}) };
+    const result = await api("/ask", { body: payload, timeoutMs: ASK_TIMEOUT_MS });
     if (revision !== configRevision) return;
-    lastSentPrompt = text;
-    clearedViewSessions.delete(id);
-    chat.pending = result.requestId ?? requestId;
-    chat.live = [];
-    addChatRow(id, { kind: "user", text, screenshot: result.screenshot === true, at: Date.now() });
-    els.input.value = "";
+    chat.failedSend = null;
+    chat.pending = result.pending === false ? null : result.requestId ?? requestId;
+    if (!result.replayed) chat.live = [];
+    addChatRow(id, { kind: "user", requestId, text, screenshot: result.screenshot === true, at: attempt.at });
+    if (sessionId === id) els.input.value = "";
     drafts.delete(id);
     autoResizeInput();
   } catch (error) {
     if (revision === configRevision) {
-      lastFailedPrompt = text;
-      setSendStatus(messageOf(error), true);
+      chat.failedSend = attempt;
+      if (sessionId === id) setSendStatus(error?.name === "TimeoutError" ? t("sendUnconfirmed") : messageOf(error), true);
     }
   } finally {
     sendPending = false;
@@ -2680,7 +2701,7 @@ async function pollChat() {
           : row.kind === "note" ? "note"
             : row.kind === "task_event" ? "task-event"
               : row.kind === "thinking" ? "thinking" : "assistant";
-        if (addChatRow(id, { kind, text: row.text, at: row.at ?? Date.now() })) rowsAdded = true;
+        if (addChatRow(id, { kind, requestId: row.requestId, eventSeq: row.eventSeq, seq: row.seq, text: row.text, at: row.at ?? Date.now() })) rowsAdded = true;
         if (row.kind === "task_event") void refreshTasks();
       }
     }
@@ -2902,22 +2923,25 @@ els.quickNewSession?.addEventListener("click", () => void createSession());
 els.summaryActivate?.addEventListener("click", () => void updateTarget("target-activate", target.targetTabId));
 els.quickTabBtn?.addEventListener("click", () => toggleQuickPopover("tab"));
 els.quickModelBtn?.addEventListener("click", () => toggleQuickPopover("model"));
+wirePickerSearch(els.quickTabSearch, els.quickTabList, renderQuickTabPopover);
+wirePickerSearch(els.quickModelSearch, els.quickModelList, renderQuickModelPopover);
 els.quickPinActive?.addEventListener("click", () => {
-  closeQuickPopovers();
+  closeQuickPopovers({ restoreFocus: true });
   void pinCurrentActiveTab();
 });
 els.quickTabList?.addEventListener("click", (event) => {
   const button = event.target?.closest?.("[data-tab-id]");
+  if (!button || button.disabled) return;
   const id = Number(button?.getAttribute?.("data-tab-id"));
   if (!Number.isInteger(id)) return;
-  closeQuickPopovers();
+  closeQuickPopovers({ restoreFocus: true });
   void updateTarget("target-set", id);
 });
 els.quickModelList?.addEventListener("click", (event) => {
   const button = event.target?.closest?.("[data-model-key]");
   const key = button?.getAttribute?.("data-model-key");
-  if (!key) return;
-  closeQuickPopovers();
+  if (!key || button.disabled) return;
+  closeQuickPopovers({ restoreFocus: true });
   void changeModel(key);
 });
 els.quickEffortPills?.addEventListener("click", (event) => {
@@ -2951,11 +2975,7 @@ els.mouseRestart?.addEventListener("click", async () => {
   }
 });
 els.retrySend?.addEventListener("click", () => {
-  if (!lastFailedPrompt || sendPending) return;
-  els.input.value = lastFailedPrompt;
-  autoResizeInput();
-  updateComposer();
-  void send();
+  if (retryForDraft()) void send();
 });
 function toggleUnifiedSettings(opener) {
   const next = !els.settingsBody.hidden;
@@ -2987,10 +3007,7 @@ els.effortPills?.addEventListener("click", (event) => {
   if (effort) void changeEffort(effort);
 });
 els.stop?.addEventListener("click", () => void stopTurn());
-els.activityStop?.addEventListener("click", () => {
-  void stopBrowserActionNow();
-  if (bridgeReady && sessionId && !stopPending) void stopTurn();
-});
+els.activityStop?.addEventListener("click", () => void stopBrowserActionNow());
 els.taskPause?.addEventListener("click", () => void controlTask("pause"));
 els.taskResume?.addEventListener("click", () => void controlTask("resume"));
 els.taskCancel?.addEventListener("click", () => void controlTask("cancel"));
@@ -3031,16 +3048,19 @@ els.input.addEventListener("compositionend", () => {
   updateComposer();
 });
 els.input.addEventListener("keydown", (event) => {
+  if (event.isComposing || event.keyCode === 229 || composingPrompt) return;
   if (event.key === "ArrowUp" && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey
-      && !els.input.value && lastSentPrompt && !els.input.readOnly) {
+      && !els.input.value && !els.input.readOnly) {
+    const previous = chats.get(sessionId)?.rows.findLast((row) => row.kind === "user");
+    if (!previous) return;
     event.preventDefault();
-    els.input.value = lastSentPrompt;
+    els.input.value = previous.text;
     autoResizeInput();
     updateComposer();
     return;
   }
   if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey ||
-      event.isComposing || event.keyCode === 229 || composingPrompt || els.send.disabled) return;
+      els.send.disabled) return;
   event.preventDefault();
   if (!event.repeat) void send();
 });
@@ -3060,9 +3080,9 @@ els.log.addEventListener("scroll", updateJumpButton);
 els.jumpBottom?.addEventListener("click", scrollLogToBottom);
 els.quickPrompts?.addEventListener("click", (event) => {
   const button = event.target?.closest?.(".prompt-chip");
-  const prompt = button?.getAttribute?.("data-prompt");
-  if (!prompt || els.quickPrompts.hidden || els.input.readOnly || composingPrompt || els.input.value) return;
-  els.input.value = prompt;
+  const key = button?.getAttribute?.("data-prompt");
+  if (!key || els.quickPrompts.hidden || els.input.readOnly || composingPrompt || els.input.value) return;
+  els.input.value = t(key);
   autoResizeInput();
   updateComposer();
   els.input.focus?.();
@@ -3077,9 +3097,14 @@ els.copyChat?.addEventListener("click", async () => {
     thinking: t("speakerThinking"),
     note: t("speakerNote"),
     "task-event": t("speakerTask"),
+    "tool-trace": t("speakerTools"),
   })[kind] ?? "DSH";
   const formatted = rows
-    .map((row) => `**${speaker(row.kind)}:**\n${row.text}`)
+    .map((row) => {
+      const body = row.kind === "tool-trace" && row.items
+        ? row.items.map(item => `- ${item.summary || item.tool}`).join("\n") : row.text;
+      return `**${speaker(row.kind)}:**\n${body}`;
+    })
     .join("\n\n---\n\n");
   if (!await copyText(formatted)) return;
   clearTimeout(copyChatTimer);
@@ -3091,17 +3116,18 @@ els.copyChat?.addEventListener("click", async () => {
 });
 els.clearChat?.addEventListener("click", () => {
   if (!sessionId) return;
-  activeChat().rows = [];
-  activeChat().live = [];
-  clearedViewSessions.add(sessionId);
+  const chat = activeChat();
+  chat.historyRequest?.abort();
+  chat.historyRequest = null;
+  chat.historyLoaded = false;
+  chat.viewCleared = true;
+  chat.rows = [];
+  chat.live = [];
   renderChat();
 });
 els.restoreHistory?.addEventListener("click", () => {
   if (!sessionId) return;
-  clearedViewSessions.delete(sessionId);
-  historyLoaded.delete(sessionId);
-  updateChatToolbar();
-  void hydrateHistory(sessionId);
+  void hydrateHistory(sessionId, { restore: true });
 });
 
 let targetTimer = null;

@@ -30,6 +30,10 @@ export const STRINGS = {
     quickPickerModelsTitle: "Switch model & reasoning effort",
     quickPickerNoTabs: "No controllable HTTP(S) tabs open.",
     quickPickerNoModels: "No models available.",
+    searchTabs: "Search by tab title or site",
+    searchModels: "Search by model or provider",
+    noMatchingTabs: "No tabs match your search.",
+    noMatchingModels: "No models match your search.",
     quickPickerBlockedHeading: "Unavailable tabs",
     activate: "Activate",
     activateTitle: "Switch Chrome to the pinned tab",
@@ -119,8 +123,14 @@ export const STRINGS = {
     copyChat: "Copy chat",
     clearView: "Clear view",
     restoreHistory: "Restore history",
+    historyRetry: "Couldn’t load this conversation. Choose Restore history to try again.",
+    sendUnconfirmed: "DSH hasn’t confirmed receipt. Retry to check the same message.",
     jumpBottom: "Latest",
     stop: "Stop",
+    stopReplyTitle: "Stop the reply in the selected conversation",
+    stopAction: "Stop action",
+    stopActionTitle: "Stop this browser action and the turn that started it",
+    stopRejected: "DSH did not accept the stop request. Check the conversation for its current state.",
     send: "Send",
     retry: "Retry",
     screenshotAuto: "Screenshot: Auto",
@@ -137,6 +147,12 @@ export const STRINGS = {
     quickExtract: "Extract key info",
     quickDescribe: "Describe view",
     quickInspect: "Inspect controls",
+    promptSummarize: "Summarize the main points of this page without clicking or typing.",
+    promptExtract: "Extract the key information, figures, and links visible on this page.",
+    promptDescribe: "Describe what is visibly shown in the current viewport.",
+    promptInspect: "Use browser_snapshot to list the main interactive buttons and form fields on this page without clicking anything.",
+    copyCode: "Copy code",
+    copyMessage: "Copy message",
     oneMessage: "1 message",
     manyMessages: "{n} messages",
     viewportAttached: "Viewport screenshot attached",
@@ -153,6 +169,7 @@ export const STRINGS = {
     speakerThinking: "Thinking",
     speakerNote: "Note",
     speakerTask: "Task",
+    speakerTools: "Browser actions",
     domainsSaved: "Blocklist saved ({n} domain{s}).",
     domainsCleared: "Blocklist cleared.",
     fileImported: "Imported pairing details. Connecting…",
@@ -188,6 +205,7 @@ export const STRINGS = {
     actStopping: "Requesting a stop in DSH…",
     actStopRequested: "Stop requested. Waiting for DSH…",
     actStopUnconfirmed: "Stop not confirmed. Check DSH or try Stop again.",
+    actionStopUnconfirmed: "The browser action is still active. Try Stop again.",
     actCapturing: "Capturing the pinned viewport…",
     actSending: "Sending to DSH…",
     actCreatingSession: "Creating a DSH conversation…",
@@ -232,6 +250,10 @@ export const STRINGS = {
     quickPickerModelsTitle: "اختر النموذج وجهد الاستدلال",
     quickPickerNoTabs: "لا توجد تبويبات ويب HTTP(S) مفتوحة.",
     quickPickerNoModels: "لا توجد نماذج متاحة.",
+    searchTabs: "ابحث باسم التبويب أو الموقع",
+    searchModels: "ابحث باسم النموذج أو المزوّد",
+    noMatchingTabs: "لا توجد تبويبات تطابق بحثك.",
+    noMatchingModels: "لا توجد نماذج تطابق بحثك.",
     quickPickerBlockedHeading: "تبويبات غير قابلة للتحكم",
     activate: "تنشيط",
     activateTitle: "الانتقال إلى التبويب المثبّت في كروم",
@@ -321,8 +343,15 @@ export const STRINGS = {
     copyChat: "نسخ المحادثة",
     clearView: "مسح العرض",
     restoreHistory: "استعادة السجل",
+    historyRetry: "تعذّر تحميل المحادثة. اختر «استعادة السجل» للمحاولة مجددًا.",
+    sendUnconfirmed: "لم يؤكد DSH استلام الرسالة. اختر «إعادة المحاولة» للتحقق من الرسالة نفسها.",
+    actionStopUnconfirmed: "إجراء المتصفح ما زال جاريًا. حاول إيقافه مجددًا.",
     jumpBottom: "الأحدث",
     stop: "إيقاف",
+    stopReplyTitle: "إيقاف الرد في المحادثة المحددة",
+    stopAction: "إيقاف الإجراء",
+    stopActionTitle: "إيقاف إجراء المتصفح والطلب الذي بدأه",
+    stopRejected: "لم يقبل DSH طلب الإيقاف. تحقّق من حالة المحادثة.",
     send: "إرسال",
     retry: "إعادة المحاولة",
     screenshotAuto: "لقطة شاشة: تلقائي",
@@ -339,11 +368,17 @@ export const STRINGS = {
     quickExtract: "استخرج أهم المعلومات",
     quickDescribe: "صِف ما يظهر",
     quickInspect: "افحص عناصر التحكم",
+    promptSummarize: "لخّص أهم نقاط هذه الصفحة دون النقر أو الكتابة فيها.",
+    promptExtract: "استخرج أهم المعلومات والأرقام والروابط الظاهرة في هذه الصفحة.",
+    promptDescribe: "صِف الجزء الظاهر الآن من الصفحة.",
+    promptInspect: "استخدم browser_snapshot لسرد الأزرار وحقول الإدخال الرئيسية في هذه الصفحة دون النقر على أي عنصر.",
+    copyCode: "نسخ الكود",
+    copyMessage: "نسخ الرسالة",
     oneMessage: "رسالة واحدة",
-    manyMessages: "{n} رسائل",
+    manyMessages: "الرسائل ({n})",
     viewportAttached: "تم إرفاق لقطة الشاشة",
-    toolStepsSingular: "إجراء متصفح واحد",
-    toolStepsPlural: "{n} إجراءات متصفح",
+    toolStepsSingular: "إجراء واحد في المتصفح",
+    toolStepsPlural: "إجراءات المتصفح ({n})",
     saved: "تم الحفظ.",
     customCssSaveFailed: "تعذّر حفظ CSS المخصّص.",
     customCssTooLong: "طويل جداً — الحد الأقصى {max} حرفاً.",
@@ -355,6 +390,7 @@ export const STRINGS = {
     speakerThinking: "التفكير",
     speakerNote: "ملاحظة",
     speakerTask: "مهمة",
+    speakerTools: "إجراءات المتصفح",
     domainsSaved: "تم حفظ قائمة الحظر ({n}).",
     domainsCleared: "تم مسح قائمة الحظر.",
     fileImported: "تم استيراد بيانات الاقتران. جارٍ الاتصال…",
@@ -427,6 +463,28 @@ export function createTranslator(getLang) {
   };
 }
 
+// Activity messages also come from workers loaded before the panel was updated.
+// Keep unknown messages intact so an updated worker can report new operations.
+const arabicActivities = new Map([
+  ["Opening page…", "جارٍ فتح الصفحة…"],
+  ["Typing…", "جارٍ إدخال النص…"],
+  ["Scrolling…", "جارٍ التمرير…"],
+  ["Preparing click…", "جارٍ تجهيز النقرة…"],
+  ["Checking click outcome…", "جارٍ التحقق من نتيجة النقرة…"],
+  ["Moving AI mouse…", "جارٍ تحريك المؤشر…"],
+  ["Waiting for an accessible DOM match…", "بانتظار ظهور العنصر في الصفحة…"],
+  ["Waiting for a connected snapshot ref…", "بانتظار توفر العنصر المحدد…"],
+  ["Waiting for the requested snapshot target…", "بانتظار العنصر المطلوب…"],
+  ["Waiting for navigation to finish…", "بانتظار اكتمال تحميل الصفحة…"],
+  ["Waiting for the requested content after navigation…", "بانتظار المحتوى المطلوب بعد الانتقال…"],
+  ["Waiting for the scroll target…", "بانتظار العنصر المراد تمريره…"],
+  ["Waiting for the requested content after scrolling…", "بانتظار المحتوى المطلوب بعد التمرير…"],
+]);
+
+export function browserActivityText(status, lang) {
+  return lang === "ar" ? arabicActivities.get(status) ?? status : status;
+}
+
 export function applyDomTranslations(doc, lang, t) {
   if (!doc) return;
   if (doc.documentElement) {
@@ -434,6 +492,9 @@ export function applyDomTranslations(doc, lang, t) {
     doc.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
   }
   if (typeof doc.querySelectorAll !== "function") return;
+  for (const el of doc.querySelectorAll("[data-i18n-aria]")) {
+    el.setAttribute("aria-label", t(el.getAttribute("data-i18n-aria")));
+  }
   for (const el of doc.querySelectorAll("[data-i18n]")) {
     const key = el.getAttribute?.("data-i18n");
     if (key) el.textContent = t(key);

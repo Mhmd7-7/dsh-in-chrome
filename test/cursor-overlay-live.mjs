@@ -1,6 +1,7 @@
 // Opt-in real Chromium test of the page-side renderer. No DSH or browser input bridge.
 // DSH_TEST_PLAYWRIGHT and DSH_TEST_CHROME are the same as browser-workflow-live.mjs.
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { pageActivity } from '../extension/activity.js';
 
@@ -20,7 +21,14 @@ const fixture = `<!doctype html><style>
 try {
   const page = await browser.newPage({ viewport: { width: 600, height: 420 }, locale: 'ar', reducedMotion: 'no-preference' });
   await page.setContent(fixture);
-  const show = (cursor) => page.evaluate(pageActivity, { cursor, cursorDurationMs: 0 });
+  const sprites = {};
+  for (const theme of ['orange', 'blue']) {
+    const png = await readFile(new URL(`../extension/cursors/plane-${theme}.png`, import.meta.url));
+    sprites[theme] = `data:image/png;base64,${png.toString('base64')}`;
+  }
+  const show = (cursor, theme = 'orange') => page.evaluate(pageActivity, {
+    cursor, cursorDurationMs: 0, cursorTheme: theme, cursorImage: sprites[theme],
+  });
   const clear = () => page.evaluate(pageActivity, { clearCursor: true });
   const point = { x: 120, y: 96 };
   // A fixture-only visibility probe: compare actual pixels around the arrow, not just CSS declarations.
@@ -39,9 +47,14 @@ try {
   }
   assert.deepEqual(await pixel(127, 106), [255, 255, 255, 255]);
   await show(point);
-  assert.notDeepEqual(await pixel(127, 106), [255, 255, 255, 255]);
-  await show({ x: 280, y: 130, awaitArrival: true });
-  assert.deepEqual(await pixel(287, 140).then(p => p.slice(0, 3)), [53, 191, 255]);
+  const decodeSprite = () => page.evaluate(key => globalThis[Symbol.for(key)].cursor.art.decode(), key);
+  await decodeSprite();
+  const [r, g, b] = await pixel(127, 105);
+  assert.ok(r > 200 && g > 65 && b < 65, 'orange plane is visible over the light button');
+  await show({ x: 280, y: 130, awaitArrival: true }, 'blue');
+  await decodeSprite();
+  const blue = await pixel(287, 139);
+  assert.ok(blue[0] < 65 && blue[2] > 200, 'blue plane is visible over the dark page');
   const info = await page.evaluate(({ key, x, y }) => {
     const { host, anchor, label } = globalThis[Symbol.for(key)].cursor;
     const css = getComputedStyle(host);
@@ -56,7 +69,7 @@ try {
 
   const state = async () => await page.evaluate(key => {
     const { anchor, badge, label, travel, effects } = globalThis[Symbol.for(key)].cursor;
-    return { color: getComputedStyle(anchor).getPropertyValue('--signal').trim(), mode: anchor.dataset.state,
+    return { color: getComputedStyle(anchor.querySelector('.brand')).color, opacity: getComputedStyle(anchor).opacity, mode: anchor.dataset.state,
       badgeHidden: getComputedStyle(badge).display === 'none', label: label.textContent,
       transform: anchor.style.transform, traveling: Boolean(travel),
       feedback: [...effects.children].map(node => ({ kind: node.className, transform: node.style.transform,
@@ -118,15 +131,16 @@ try {
   assert.equal((await state()).transform, 'translate3d(300px, 260px, 0px)');
   await show({ x: 160, y: 198, kind: 'type', awaitArrival: true, rect: { x: 100, y: 180, width: 140, height: 40 } });
   assert.ok((await state()).feedback.some(({ kind, transform }) => kind === 'effect glow' && transform === 'translate3d(100px, 180px, 0px)'));
-  const colors = new Set();
+  const colors = {};
   for (const mode of ['active', 'idle', 'waiting', 'error']) {
     await show({ state: mode, label: false });
     const observed = await state();
     assert.equal(observed.mode, mode);
     assert.equal(observed.badgeHidden, true);
-    colors.add(observed.color);
+    colors[mode] = observed.color;
+    assert.equal(Number(observed.opacity), mode === 'idle' ? 0.8 : 1);
   }
-  assert.equal(colors.size, 4);
+  assert.equal(new Set([colors.active, colors.waiting, colors.error]).size, 3);
   assert.equal(await page.evaluate(() => document.activeElement.tagName), 'BODY');
   console.log('PASS  drag trail, direction and scroll stability, input glow, four states and optional badge');
 

@@ -82,22 +82,24 @@
           <button id="summaryActivate" class="chip-btn warn-btn summary-activate-btn" type="button" hidden data-i18n="activate" data-i18n-title="activateTitle" title="Switch Chrome to the pinned tab">Activate</button>
         </div>
       </div>
-      <section id="quickTabPopover" class="quick-popover" hidden aria-label="Switch target tab">
+      <section id="quickTabPopover" class="quick-popover" hidden aria-labelledby="quickTabsTitle">
         <div class="quick-popover-head">
-          <span class="quick-popover-title" data-i18n="quickPickerTabsTitle">Switch target tab</span>
+          <span id="quickTabsTitle" class="quick-popover-title" data-i18n="quickPickerTabsTitle">Switch target tab</span>
           <button id="quickPinActive" class="chip-btn" type="button" data-i18n="useActive">Use active</button>
         </div>
-        <div id="quickTabList" class="quick-popover-list" role="listbox" aria-label="Available tabs"></div>
+        <input id="quickTabSearch" class="quick-search" type="search" dir="auto" autocomplete="off" spellcheck="false" aria-controls="quickTabList" data-i18n-aria="searchTabs" aria-label="Search by tab title or site" data-i18n-placeholder="searchTabs" placeholder="Search by tab title or site" />
+        <div id="quickTabList" class="quick-popover-list" role="listbox" aria-labelledby="quickTabsTitle"></div>
       </section>
-      <section id="quickModelPopover" class="quick-popover" hidden aria-label="Switch model &amp; reasoning effort">
+      <section id="quickModelPopover" class="quick-popover" hidden aria-labelledby="quickModelsTitle">
         <div class="quick-popover-head">
-          <span class="quick-popover-title" data-i18n="quickPickerModelsTitle">Switch model &amp; reasoning effort</span>
+          <span id="quickModelsTitle" class="quick-popover-title" data-i18n="quickPickerModelsTitle">Switch model &amp; reasoning effort</span>
         </div>
+        <input id="quickModelSearch" class="quick-search" type="search" dir="auto" autocomplete="off" spellcheck="false" aria-controls="quickModelList" data-i18n-aria="searchModels" aria-label="Search by model or provider" data-i18n-placeholder="searchModels" placeholder="Search by model or provider" />
         <div id="quickEffortRow" class="quick-popover-effort" hidden>
-          <span class="effort-label" data-i18n="reasoningEffort">Reasoning effort</span>
-          <div id="quickEffortPills" class="effort-pills" role="group" aria-label="Reasoning effort"></div>
+          <span id="quickEffortLabel" class="effort-label" data-i18n="reasoningEffort">Reasoning effort</span>
+          <div id="quickEffortPills" class="effort-pills" role="group" aria-labelledby="quickEffortLabel"></div>
         </div>
-        <div id="quickModelList" class="quick-popover-list" role="listbox" aria-label="Available models"></div>
+        <div id="quickModelList" class="quick-popover-list" role="listbox" aria-labelledby="quickModelsTitle"></div>
       </section>
       <div id="mouseNotice" class="mouse-notice" hidden role="status">
         <span id="mouseNoticeText" class="mouse-notice-text"></span>
@@ -306,7 +308,7 @@
                     </span>
                     <div class="setting-text">
                       <span class="setting-title" data-i18n="showThinking">Show thinking</span>
-                      <span id="thinkingHint" class="setting-desc">Show reasoning above replies</span>
+                      <span id="thinkingHint" class="setting-desc" data-i18n="thinkingDesc">Show reasoning above replies</span>
                     </div>
                   </div>
                   <span class="vision">
@@ -493,10 +495,10 @@
             <h1 class="empty-title" data-i18n="emptyTitle">Chat beside the page</h1>
             <p class="hint empty-description" data-i18n="emptyCopy">Ask DSH about the web tab you choose. Keep that tab active for navigation, scrolling, clicks, and screenshots.</p>
             <div class="quick-prompts" id="quickPrompts" role="group" aria-label="Quick prompts" title="Insert a suggestion into an empty message box" hidden>
-              <button class="prompt-chip" type="button" data-i18n="quickSummarize" data-prompt="Summarize the main points of this page without clicking or typing.">Summarize page</button>
-              <button class="prompt-chip" type="button" data-i18n="quickExtract" data-prompt="Extract the key information, figures, and links visible on this page.">Extract key info</button>
-              <button class="prompt-chip" type="button" data-i18n="quickDescribe" data-prompt="Describe what is visibly shown in the current viewport.">Describe view</button>
-              <button class="prompt-chip" type="button" data-i18n="quickInspect" data-prompt="Use browser_snapshot to list the main interactive buttons and form fields on this page without clicking anything.">Inspect controls</button>
+              <button class="prompt-chip" type="button" data-i18n="quickSummarize" data-prompt="promptSummarize">Summarize page</button>
+              <button class="prompt-chip" type="button" data-i18n="quickExtract" data-prompt="promptExtract">Extract key info</button>
+              <button class="prompt-chip" type="button" data-i18n="quickDescribe" data-prompt="promptDescribe">Describe view</button>
+              <button class="prompt-chip" type="button" data-i18n="quickInspect" data-prompt="promptInspect">Inspect controls</button>
             </div>
           </div>
         </main>
@@ -518,7 +520,9 @@
         <div id="activityBar" class="activity-bar" hidden>
           <span class="pulse-dots" aria-hidden="true"><i></i><i></i><i></i></span>
           <span id="activityText" class="activity-text"></span>
-          <button id="activityStop" class="chip-btn activity-stop" type="button" hidden title="Stop current browser action">Stop</button>
+          <button id="activityStop" class="chip-btn activity-stop" type="button" hidden
+            data-i18n="stopAction" data-i18n-title="stopActionTitle"
+            title="Stop this browser action and the turn that started it">Stop action</button>
         </div>
         <div class="send-status-row">
           <p id="sendStatus" class="hint"></p>
@@ -541,7 +545,8 @@
             </svg>
             <span data-i18n="send">Send</span>
           </button>
-          <button id="stop" class="stop-btn" type="button" hidden title="Request cancellation in DSH">
+          <button id="stop" class="stop-btn" type="button" hidden data-i18n-title="stopReplyTitle"
+            title="Stop the reply in the selected conversation" aria-label="Stop the reply in the selected conversation">
             <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
               <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" />
             </svg>

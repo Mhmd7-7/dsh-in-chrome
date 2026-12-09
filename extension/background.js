@@ -830,6 +830,9 @@ async function browserAction({ tab, binding }, deadlineAt, remote, work, { allow
     if (heartbeat) await heartbeat;
     browserActions.delete(tab.id);
     publishActionActivity(currentActionActivity());
+    // /result settles the Host's pending entry. Give /command-stop its bounded
+    // chance to cancel the owning turn first, without delaying the local abort.
+    if (action.stopNotification) await action.stopNotification;
   }
 }
 
@@ -1856,12 +1859,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: false });
       return false;
     }
+    // Install the ordering barrier before abort wakes the pending action.
+    // Start the bounded network request only after the synchronous local stop.
+    action.stopNotification = Promise.resolve().then(() => action.stopRemote?.()).catch(() => {});
     action.controller.abort(new Error('Stopped by the user. Do not continue the browser workflow.'));
     if (mouseMode?.tabId === targetId) {
       pauseAutoMouse(mouseMode);
       void stopMouseMode(mouseMode);
     }
-    void action.stopRemote?.().catch(() => {});
     sendResponse({ ok: true });
     return false;
   }

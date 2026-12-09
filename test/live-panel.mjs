@@ -1,6 +1,7 @@
 // Opt-in integration test: isolated Chromium + an already running DSH Host.
 // Use a fresh canvas fixture. No Chrome user profile data is read or modified.
 import assert from 'node:assert/strict';
+import { openDockedPanel } from './docked-panel.mjs';
 import { readFile, mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -33,49 +34,9 @@ try {
   await target.getByText('Swatch ready.', { exact: true }).waitFor();
   const control = await context.newPage();
   await control.goto(origin + '/sidepanel.html');
-  // One real user gesture opens Chrome's tab-specific docked side panel for the fixture tab.
-  // This test-only button is placed in a disposable helper tab, never in the docked panel.
-  await control.evaluate(async (fixtureUrl) => {
-    const [fixtureTab] = await chrome.tabs.query({ url: fixtureUrl });
-    const tabId = fixtureTab.id;
-    await chrome.sidePanel.setOptions({ tabId, path: 'sidepanel.html', enabled: true });
-    const button = document.createElement('button');
-    button.textContent = 'Open docked panel for test';
-    button.addEventListener('click', () => chrome.sidePanel.open({ tabId }));
-    document.body.prepend(button);
-  }, fixture.href);
-  await control.getByRole('button', { name: 'Open docked panel for test' }).click();
   const cdp = await context.newCDPSession(target);
-  const controlCdp = await context.newCDPSession(control);
-  const { targetInfo: controlInfo } = await controlCdp.send('Target.getTargetInfo');
-  const targets = (await cdp.send('Target.getTargets')).targetInfos;
-  const docked = targets.find(info => info.url === origin + '/sidepanel.html' && info.targetId !== controlInfo.targetId);
-  console.log(JSON.stringify({ phase: 'panel-open', targetTypes: targets.filter(info => info.url === origin + '/sidepanel.html').map(info => info.type), docked: Boolean(docked), claudeExtensionPresent: targets.some(info => info.url.startsWith('chrome-extension://fcoeoabgfenejglbffodgkkbkcdhcgfn/')) }));
-  assert(docked, 'Chrome did not expose a docked panel target.');
-  await control.close();
-  await target.bringToFront();
-  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: docked.targetId, flatten: false });
-  let id = 0;
-  const replies = new Map();
-  cdp.on('Target.receivedMessageFromTarget', event => {
-    if (event.sessionId !== sessionId) return;
-    const msg = JSON.parse(event.message);
-    const complete = replies.get(msg.id);
-    if (complete) { replies.delete(msg.id); complete(msg); }
-  });
-  async function panelEval(fn, arg) {
-    const msgId = ++id;
-    const response = new Promise((res, rej) => {
-      const timer = setTimeout(() => { replies.delete(msgId); rej(new Error('docked panel evaluation timeout')); }, 7000);
-      replies.set(msgId, (msg) => { clearTimeout(timer); res(msg); });
-    });
-    await cdp.send('Target.sendMessageToTarget', { sessionId, message: JSON.stringify({ id: msgId, method: 'Runtime.evaluate',
-      params: { expression: `(${fn.toString()})(${JSON.stringify(arg ?? null)})`, awaitPromise: true, returnByValue: true } }) });
-    const reply = await response;
-    assert(!reply.error, reply.error?.message);
-    assert(!reply.result.exceptionDetails, reply.result.result?.description ?? 'panel script error');
-    return reply.result.result.value;
-  }
+  const { evaluate: panelEval, type } = await openDockedPanel(target, control, cdp);
+  console.log(JSON.stringify({ phase: 'panel-open', type, docked: true }));
   async function until(fn, arg, timeout = 25000) {
     const end = Date.now() + timeout;
     while (Date.now() < end) {
@@ -124,10 +85,12 @@ try {
   const conversation = await until(() => document.getElementById('session').value);
   const route = JSON.stringify([process.env.DSH_TEST_PROVIDER || 'codex', process.env.DSH_TEST_MODEL || 'gpt-6.2-sol']);
   await until(choose, { id: 'model', value: route });
-  await until(route => document.getElementById('model').value === route && !document.getElementById('screenshot').disabled, route);
-  assert.equal(await panelEval(() => document.getElementById('screenshot').checked), false, 'Screenshot attachment must be off by default.');
-  await panelEval(() => document.getElementById('screenshot').click());
-  await until(() => document.getElementById('screenshot').checked);
+  await until(route => {
+    const toggle = document.getElementById('screenshotModeBtn');
+    return document.getElementById('model').value === route && !toggle.hidden && !toggle.disabled;
+  }, route);
+  assert.equal(await panelEval(() => document.getElementById('screenshotModeBtn').getAttribute('aria-pressed')), 'true',
+    'A fresh profile should use automatic screenshots for a vision model.');
   console.log(JSON.stringify({ phase: 'ready', conversationSuffix: conversation.slice(-8), route: JSON.parse(route), target: 'Canvas Fixture A' }));
   const send = async (text) => until(text => {
     const field = document.getElementById('input');
@@ -151,10 +114,10 @@ try {
   assert.match(answer, /^[a-z]+$/i, 'First answer must be exactly a color word: ' + answer);
   console.log(JSON.stringify({ phase: 'vision-answer', answer }));
   await until(() => {
-    const checkbox = document.getElementById('screenshot');
-    if (checkbox.disabled) return false;
-    if (checkbox.checked) checkbox.click();
-    return !checkbox.checked;
+    const toggle = document.getElementById('screenshotModeBtn');
+    if (toggle.disabled || toggle.hidden) return false;
+    if (toggle.getAttribute('aria-pressed') === 'true') toggle.click();
+    return toggle.getAttribute('aria-pressed') === 'false';
   });
   await send('Type that answer into the field and click Submit. Use browser_snapshot to identify Observed text and Submit, and browser_scroll if needed. Enter exactly the color word from your previous reply, click Submit, then use browser_read to verify and report what the page displays. Do not use the shell, read files, or inspect page source.');
   const submitted = target.locator('#submitted-text');

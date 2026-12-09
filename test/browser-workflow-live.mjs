@@ -3,6 +3,7 @@
 // DSH_TEST_PLAYWRIGHT: Playwright/playwright-core module or absolute package path.
 // DSH_TEST_CHROME: optional absolute executable (Chrome for Testing or Chromium).
 import assert from 'node:assert/strict';
+import { openDockedPanel } from './docked-panel.mjs';
 import { randomUUID } from 'node:crypto';
 import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -100,8 +101,11 @@ function createBridge() {
       }
       if (req.method === 'POST' && url.pathname === `${base}/command-stop`) {
         const { id } = await json(req);
+        const pendingOnArrival = pending?.packet.id === id;
+        // Delay the Host so a racing /result would settle the command too early.
+        await delay(100);
         const accepted = pending?.packet.id === id && pending.delivered;
-        stopRequests.push({ id, accepted });
+        stopRequests.push({ id, pendingOnArrival, accepted });
         if (accepted) pending.stopped = true;
         return send(res, 200, { ok: true, accepted });
       }
@@ -311,7 +315,7 @@ async function triggerExtensionAction(profile, id, url) {
 async function setup({ root, directory, bridge, sites, restricted }, run) {
   const profile = join(root, restricted ? 'scoped-profile' : 'full-profile');
   const context = await chromium.launchPersistentContext(profile, {
-    executablePath, headless: false, viewport: null, timeout: 15_000,
+    executablePath, headless: process.env.DSH_TEST_HEADLESS === '1', viewport: null, timeout: 15_000,
     args: [`--disable-extensions-except=${directory}`, `--load-extension=${directory}`,
       ...(restricted ? ['--enable-unsafe-extension-debugging', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1'] : []),
       '--site-per-process', '--window-size=1280,900', '--no-first-run', '--no-default-browser-check'],
@@ -369,7 +373,7 @@ async function setup({ root, directory, bridge, sites, restricted }, run) {
       if (targetTab.windowId !== settingsTab.windowId) throw new Error('Fixture tabs are not in the same window');
       await chrome.tabs.update(settingsTab.id, { active: true });
     }, announced.targetTabId);
-    await run({ target, worker, cdp, profile, id, tabId: announced.targetTabId, command, call, evidence, frameTarget, sites, bridge, panelMouse, switchAway });
+    await run({ target, settings, worker, cdp, profile, id, tabId: announced.targetTabId, command, call, evidence, frameTarget, sites, bridge, panelMouse, switchAway });
   } finally { await context.close(); }
 }
 
@@ -386,7 +390,7 @@ function interacted(events, id, site, { start = 0, trusted = false } = {}) {
   ], `Independent fixture must record exactly one press and click for ${id}`);
 }
 
-async function fullAccess({ target, cdp, command, call, evidence, frameTarget, sites, bridge }) {
+async function fullAccess({ target, settings, cdp, command, call, evidence, frameTarget, sites, bridge }) {
   const nav = await call('navigate', { url: sites.main + '/normal', waitFor: { selector: '#normal-action' }, timeoutMs: 5_000 });
   assert.equal(nav.url, sites.main + '/normal');
   assert.match(JSON.stringify(nav), /Ordinary DOM action/);
@@ -457,29 +461,38 @@ async function fullAccess({ target, cdp, command, call, evidence, frameTarget, s
 
   const key = randomUUID();
   await call('navigate', { url: sites.main + '/cancel?case=' + key });
+  // Opening a helper tab during the command would cancel it by switching tabs.
+  const panel = await openDockedPanel(target, settings, cdp);
+  await waitFor(() => panel.evaluate(() => document.visibilityState === 'visible' &&
+    !!document.getElementById('activityStop')), 'visible docked panel');
+  report('panel-open', { type: panel.type, docked: true });
   const pending = command('click', { selector: '#late-action', timeoutMs: 9_000, verify: receipt });
   try {
-    // Locate the accessible Stop inside the closed shadow root, then send real
-    // pointer input. No evaluate(() => button.click()) or extension-private call.
-    const host = target.locator('[data-dsh-browser-overlay="activity"]');
-    await host.waitFor({ state: 'visible', timeout: 4_000 });
-    const { nodes } = await cdp.send('Accessibility.getFullAXTree');
-    const stop = nodes.find(node => !node.ignored && node.role?.value === 'button' &&
-      node.name?.value === 'Stop DSH browser action');
-    assert(stop?.backendDOMNodeId, 'The activity overlay has no accessible Stop button');
-    const { model } = await cdp.send('DOM.getBoxModel', { backendNodeId: stop.backendDOMNodeId });
-    const [x0, y0, , , x1, y1] = model.content;
-    await target.mouse.click((x0 + x1) / 2, (y0 + y1) / 2);
+    const point = await waitFor(() => panel.evaluate(() => {
+      const stop = document.getElementById('activityStop');
+      if (stop.disabled || !stop.getClientRects().length) return false;
+      stop.scrollIntoView({ block: 'nearest' });
+      const box = stop.getBoundingClientRect();
+      const x = box.x + box.width / 2, y = box.y + box.height / 2;
+      if (document.elementFromPoint(x, y) !== stop) return false;
+      stop.addEventListener('click', event => { stop.dataset.trusted = String(event.isTrusted); }, { once: true });
+      return { x, y };
+    }), 'clickable browser action Stop button', 4_000);
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await panel.send('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 });
+    }
+    assert.equal(await panel.evaluate(() => document.getElementById('activityStop').dataset.trusted), 'true');
     const canceled = await pending;
     assert.equal(canceled.ok, false, JSON.stringify(canceled));
     assert.match(canceled.error, /stopped by the user/i);
     const hostStop = await waitFor(() => bridge.stopRequests.find(({ id }) => id === canceled.id),
       'Stop is forwarded to the loopback bridge for the pending command');
-    assert.equal(hostStop.accepted, true);
+    assert.equal(hostStop.pendingOnArrival, true, 'Command already settled before /command-stop arrived');
+    assert.equal(hostStop.accepted, true, 'Command settled while /command-stop was still being handled');
     const release = await fetch(sites.main + '/release?case=' + key, { method: 'POST', signal: AbortSignal.timeout(3_000) });
     assert.equal(release.status, 200);
     await target.locator('#late-action').waitFor({ state: 'visible' });
-    await host.waitFor({ state: 'detached' });
+    await waitFor(() => panel.evaluate(() => document.getElementById('activityStop').hidden), 'Stop hides after cancellation');
     await call('snapshot', { waitFor: { selector: '#late-action' }, timeoutMs: 3_000 });
     assert.equal((await evidence()).some(event => event.id === 'late-action'), false);
     assert.equal(await target.locator('#receipt').textContent(), 'No receipt');
@@ -510,18 +523,17 @@ async function imagePoint(target, capture, color) {
   return { x: point.x, y: point.y };
 }
 
-async function restrictedAccess({ target, worker, cdp, profile, id, tabId, command, call, evidence, frameTarget, sites, panelMouse, switchAway }) {
+async function restrictedAccess({ target, settings, worker, cdp, profile, id, tabId, command, call, evidence, frameTarget, sites, panelMouse, switchAway }) {
   const before = (await evidence()).length;
   await frameTarget();
   assert.equal(await worker.evaluate(() => chrome.permissions.contains({ origins: ['http://localhost/*'] })), false);
   // Invokes the extension's real action on the fixture tab, which grants Chrome's
   // temporary activeTab permission. Scoped host_permissions alone cannot capture.
   await triggerExtensionAction(profile, id, sites.main + '/frames');
-  // The real action may open the docked panel. Wait for its geometry to settle before capture.
-  await waitFor(async () => {
-    const { targetInfos: infos } = await cdp.send('Target.getTargets');
-    return infos.some(info => info.url === `chrome-extension://${id}/sidepanel.html`);
-  }, 'extension action opens the fixture side panel');
+  // A regular helper tab has the same URL. Only a native panel can resize the fixture.
+  await waitFor(() => worker.evaluate(async () =>
+    (await chrome.runtime.getContexts({ contextTypes: ['SIDE_PANEL'] })).length > 0),
+  'extension action opens the fixture side panel');
   await target.bringToFront();
 
   const snapshot = await call('snapshot');
@@ -637,8 +649,13 @@ async function restrictedAccess({ target, worker, cdp, profile, id, tabId, comma
   // Other CDP clients (including the fixture harness) can still be attached
   // to this tab, so chrome.debugger.getTargets().attached is not an ownership test.
   assert.equal((await panelMouse('mouse-mode-status')).mouseMode.warning, 'AI mouse ended when you switched tabs.');
-  await cursor.waitFor({ state: 'detached' });
-  report('persistent-ai-mouse', { trustedHover: true, clickCountDuringMove: 0, staleAfterHover: true, detachedOnTabSwitch: true });
+  assert.equal(await settings.locator('[data-dsh-browser-overlay="cursor"]').count(), 0,
+    'the cursor must never follow focus to the unpinned tab');
+  // The debugger detaches on switch. The pinned artwork has a separate lifetime
+  // of 1.5 s of feedback + 5 s idle, plus background tab timer throttling.
+  await cursor.waitFor({ state: 'detached', timeout: 10_000 });
+  report('persistent-ai-mouse', { trustedHover: true, clickCountDuringMove: 0, staleAfterHover: true,
+    detachedOnTabSwitch: true, cursorHiddenAfterIdle: true });
 }
 
 const root = await mkdtemp(join(tmpdir(), 'dsh-browser-workflow-'));

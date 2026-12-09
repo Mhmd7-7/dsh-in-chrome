@@ -10,8 +10,9 @@
     "url": "git+https://github.com/Mhmd7-7/dsh-in-chrome.git"
   },
   "scripts": {
-    "test": "node --check index.js && node --check src/host/bridge.js && node --check src/host/dsh-compat.js && node --check src/host/tasks.js && node --check src/host/tools.js && node --check extension/background.js && node --check extension/worker/dom-scripts.js && node --check extension/activity.js && node --check extension/sidepanel.js && node --check extension/panel/i18n.js && node --check extension/panel/markdown.js && node --check extension/panel/presets.js && node --check test/live-panel.mjs && node --check test/browser-workflow-live.mjs && node --check test/cursor-overlay-live.mjs && node --check test/lessons-fixture.mjs && node --check test/long-task-live.mjs && node test/harness.mjs && node --test test/extension-target-contract.test.mjs test/canvas-smoke.mjs",
+    "test": "node --check index.js && node --check src/host/bridge.js && node --check src/host/dsh-compat.js && node --check src/host/tasks.js && node --check src/host/tools.js && node --check extension/background.js && node --check extension/worker/dom-scripts.js && node --check extension/activity.js && node --check extension/sidepanel.js && node --check extension/panel/i18n.js && node --check extension/panel/markdown.js && node --check extension/panel/presets.js && node --check extension/panel/pickers.js && node --check test/panel-ui.mjs && node --check test/docked-panel.mjs && node --check test/live-panel.mjs && node --check test/browser-workflow-live.mjs && node --check test/cursor-overlay-live.mjs && node --check test/lessons-fixture.mjs && node --check test/long-task-live.mjs && node test/harness.mjs && node --test test/extension-target-contract.test.mjs test/canvas-smoke.mjs",
     "test:long-task": "node test/long-task-live.mjs",
+    "test:panel-ui": "node test/panel-ui.mjs",
     "test:browser-workflow": "node test/browser-workflow-live.mjs",
     "test:cursor-overlay": "node test/cursor-overlay-live.mjs",
     "theme:css": "node tools/theme-css.mjs"
