@@ -20,7 +20,7 @@ expected to be reloaded after every update.
 - Retry and ↑ recall use the selected conversation. Retrying an unchanged draft after a lost connection reuses its submission ID, so the Host can return the original receipt.
 - Delayed stream updates, history loads and tool activity preserve newer replies. Clear view stays cleared until new activity or an explicit restore.
 - Browser actions can appear between numbered thinking stages without splitting the group. Copy chat includes every action in a group.
-- The activity bar’s Stop button cancels the displayed browser action. The composer’s Stop button cancels the selected conversation.
+- The activity bar’s Stop button cancels the displayed browser action and its owning turn. The composer’s Stop button only cancels the selected conversation. The worker waits for the stop request before reporting the command result.
 
 ## [0.7.9] - 2026-12-08
 

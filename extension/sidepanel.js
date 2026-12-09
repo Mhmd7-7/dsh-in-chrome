@@ -1539,7 +1539,8 @@ async function stopTurn() {
   stopPending = true;
   setSendStatus("");
   updateComposer();
-  void stopBrowserActionNow();
+  // The Host aborts commands owned by this session. The tab's current action
+  // may belong to another conversation, even when this one is busy.
   try {
     const { accepted } = await api("/cancel", { body: { sessionId: id }, timeoutMs: STOP_TIMEOUT_MS });
     if (revision !== configRevision) return;

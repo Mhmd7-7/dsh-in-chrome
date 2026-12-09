@@ -101,6 +101,8 @@ function createBridge() {
       }
       if (req.method === 'POST' && url.pathname === `${base}/command-stop`) {
         const { id } = await json(req);
+        // Delay the Host so a racing /result would settle the command too early.
+        await delay(100);
         const accepted = pending?.packet.id === id && pending.delivered;
         stopRequests.push({ id, accepted });
         if (accepted) pending.stopped = true;

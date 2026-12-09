@@ -2006,6 +2006,33 @@ test('surgical live updates keep committed nodes and open Thinking intact, rende
   assert.ok(committedUserNode && committedAssistantNode);
 });
 
+test('Stop aborts input immediately and lets the Host process cancellation before the result', async () => {
+  const { setTarget, executeCommand, chrome, runtime, called } = mockWorker();
+  await setTarget(11);
+  let release, stopReply, message, completed = false, notices = 0;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const remote = Object.assign(async () => true, { stop: async () => { notices++; await delayed; } });
+  chrome.runtime.sendMessage = async ({ activity }) => {
+    if (!activity?.active || message) return;
+    message = { type: 'browser-action-stop', tabId: 11, actionId: activity.actionId };
+    stopReply = runtime(message);
+  };
+  const action = executeCommand('click', { selector: 'button' }, Date.now() + 4_000, remote);
+  const stopped = assert.rejects(action, /Stopped by the user/).then(() => { completed = true; });
+  try {
+    await new Promise(setImmediate);
+    assert.deepEqual(plain(await stopReply), { ok: true });
+    assert.equal(called.scripts.some(s => s.name === 'pageClick'), false);
+    assert.equal(completed, false, 'posting /result early would remove the pending command from the Host');
+    assert.deepEqual(plain(await runtime(message)), { ok: false });
+    assert.equal(notices, 1);
+  } finally {
+    release();
+    await stopped;
+  }
+  assert.equal(completed, true);
+});
+
 test('browser action status appears in the chat panel instead of injecting an in-page activity banner', async () => {
   const { setTarget, executeCommand, called, chrome } = mockWorker();
   await setTarget(11);
@@ -2044,7 +2071,11 @@ test('browser action status appears in the chat panel instead of injecting an in
   assert.deepEqual(plain(run('stops')), [{ type: 'browser-action-stop', tabId: 11, actionId: 'act-1' }]);
   assert.ok(requests.every(r => r.route !== 'cancel'));
   assert.equal(run('stopConfirmations.has(sessionId)'), false);
-  run('activeChat().pending = null; setSendStatus("")');
+  // The reverse must hold as well. Stopping this chat cannot abort another owner's action.
+  await run('stopTurn()');
+  assert.deepEqual(requests.filter(r => r.route === 'cancel').map(r => r.body), [{ sessionId: 'session-a' }]);
+  assert.equal(run('stops.length'), 1);
+  run('stopConfirmations.delete(sessionId); activeChat().pending = null; setSendStatus("")');
 
   run('browserActionActivity = null; updateComposer();');
   assert.equal(elements.get('activityBar').hidden, true);

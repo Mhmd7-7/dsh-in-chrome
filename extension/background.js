@@ -830,6 +830,9 @@ async function browserAction({ tab, binding }, deadlineAt, remote, work, { allow
     if (heartbeat) await heartbeat;
     browserActions.delete(tab.id);
     publishActionActivity(currentActionActivity());
+    // /result settles the Host's pending entry. Give /command-stop its bounded
+    // chance to cancel the owning turn first, without delaying the local abort.
+    if (action.stopNotification) await action.stopNotification;
   }
 }
 
@@ -1861,7 +1864,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       pauseAutoMouse(mouseMode);
       void stopMouseMode(mouseMode);
     }
-    void action.stopRemote?.().catch(() => {});
+    action.stopNotification = action.stopRemote?.().catch(() => {});
     sendResponse({ ok: true });
     return false;
   }

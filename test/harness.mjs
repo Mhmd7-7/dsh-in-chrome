@@ -968,7 +968,7 @@ try {
     assert.equal(await guidance(), "");
   });
 
-  await scenario("tab-overlay Stop is exact-command scoped and stops its owning panel turn", async () => {
+  await scenario("activity bar Stop targets the exact command and stops its owning panel turn", async () => {
     const stoppedRequest = randomUUID();
     expect(await chrome.exchange(ask({ requestId: stoppedRequest }), ["status", { tabId: TAB.id }], readStep()), 200);
     host.claim(main, 31);
