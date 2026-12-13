@@ -13,13 +13,14 @@ import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Bridge, HttpError } from "./src/host/bridge.js";
-import { installPanelScope, loadDshPackage } from "./src/host/dsh-compat.js";
-import { TaskManager } from "./src/host/tasks.js";
+import { measureContextUsage } from "./src/host/context-usage.js";
+import { installPanelScope, loadDshPackage, panelToolSchemas } from "./src/host/dsh-compat.js";
+import { ACTIVE_TASK_STATUSES, TaskManager } from "./src/host/tasks.js";
 import { makeTools, screenshotDetails } from "./src/host/tools.js";
+import { createWorkTracker, describeTurn, toolDetail, turnOutcome } from "./src/host/work-status.js";
 
 const { createSystemMessage, createUserMessage } = await loadDshPackage("@deepseek-ai/dsh-llm");
 const { defineTool } = await loadDshPackage("@deepseek-ai/dsh-tools");
-const { NativeToolExecutor } = await loadDshPackage("@deepseek-ai/dsh-tool-executor-native");
 
 export const name = "@local/browser-control";
 export const inject = ["tools", "systemPrompt", "llm"];
@@ -44,6 +45,10 @@ const PANEL_GUIDANCE = [
 
 const sessionIdOf = (agent) => agent?.session?.id ?? agent?.id;
 const validTabId = (value) => Number.isSafeInteger(value) && value >= 0;
+// The manifest pins this extension ID with a "key", so the host can hand the pairing
+// token to this extension (and only it) without any copying by the user.
+const EXTENSION_ID = "fjdmaliaakebkchohhnfhkhefeolpaho";
+const PAIRING_ORIGIN = `chrome-extension://${EXTENSION_ID}`;
 const extensionOrigin = (origin) => typeof origin === "string" && /^chrome-extension:\/\/[a-p]{32}$/.test(origin);
 
 function readPackageVersion() {
@@ -89,14 +94,20 @@ function screenshotInput(payload) {
   return { type: "image", mediaType: "image/png", name: "Chrome viewport.png", data };
 }
 
-async function imageCapable(ctx, selection) {
-  if (!selection?.provider || !selection?.model) return false;
+/** Adapter metadata for one route, or null when it cannot be resolved. */
+async function modelInfo(ctx, selection) {
+  if (!selection?.provider || !selection?.model) return null;
   try {
-    const info = await ctx.get("llm").resolveModelInfo(selection.provider, selection.model);
-    return info.inputModalities?.includes("image") === true;
+    return await ctx.get("llm").resolveModelInfo(selection.provider, selection.model);
   } catch {
-    return false;
+    return null;
   }
+}
+
+const acceptsImages = (info) => info?.inputModalities?.includes("image") === true;
+
+async function imageCapable(ctx, selection) {
+  return acceptsImages(await modelInfo(ctx, selection));
 }
 
 /** Accept the panel's send-time page snapshot only in the shape the bridge can produce. */
@@ -389,6 +400,10 @@ function applyLiveChunk(bridge, pending, sessionId, data) {
 export function apply(ctx, config = {}) {
   const token = loadOrCreateToken();
   const bridge = new Bridge();
+  const work = createWorkTracker({ onChange: (sessionId) => {
+    bridge.emitSse("work", { sessionId }, sessionId);
+    refreshWorking();
+  } });
   const configuredPort = Number(config?.port);
   const requestedPort = Number.isInteger(configuredPort) && configuredPort > 0 && configuredPort < 65_536 ? configuredPort : DEFAULT_PORT;
 
@@ -427,19 +442,47 @@ export function apply(ctx, config = {}) {
     return service;
   }
 
+  /**
+   * The provider-grouped model catalog. DSH 0.3 publishes it on the model
+   * controller; earlier builds kept it on the session controller.
+   */
+  async function loadModelCatalog() {
+    const models = ctx.get("modelController");
+    if (typeof models?.catalog === "function") return models.catalog();
+    const session = controller();
+    if (typeof session.modelCatalog === "function") return session.modelCatalog();
+    throw new HttpError(503, "DSH's model catalog is not available in this profile.");
+  }
+
+  /** Whether an agent is a subagent of another conversation rather than a conversation of its own. */
+  function isSubagent(agent) {
+    const subagents = ctx.get("subagents");
+    try {
+      if (typeof subagents?.parentOf === "function") return subagents.parentOf(agent) != null;
+      if (typeof subagents?.rootOf === "function") return subagents.rootOf(agent) !== agent;
+    } catch {
+      // An agent outside any subagent tree is a conversation of its own.
+    }
+    return false;
+  }
+
   function modelCatalog() {
     if (Date.now() < catalogUntil && catalogPromise) return catalogPromise;
     catalogUntil = Date.now() + 10_000;
     catalogPromise = (async () => {
-      const catalog = await controller().modelCatalog();
-      return Promise.all(catalog.groups.flatMap((group) => group.models.map(async (model) => ({
-        provider: group.id,
-        providerLabel: group.name,
-        model: model.id,
-        label: model.name,
-        vision: await imageCapable(ctx, { provider: group.id, model: model.id }),
-        ...(Array.isArray(model.reasoning?.efforts) && model.reasoning.efforts.length > 0 ? { reasoning: model.reasoning } : {}),
-      }))));
+      const catalog = await loadModelCatalog();
+      return Promise.all(catalog.groups.flatMap((group) => group.models.map(async (model) => {
+        const info = await modelInfo(ctx, { provider: group.id, model: model.id });
+        return {
+          provider: group.id,
+          providerLabel: group.name,
+          model: model.id,
+          label: model.name,
+          vision: acceptsImages(info),
+          ...(info?.context?.contextWindow ? { contextWindow: info.context.contextWindow } : {}),
+          ...(Array.isArray(model.reasoning?.efforts) && model.reasoning.efforts.length > 0 ? { reasoning: model.reasoning } : {}),
+        };
+      })));
     })().catch((error) => { catalogUntil = 0; throw error; });
     return catalogPromise;
   }
@@ -534,6 +577,7 @@ export function apply(ctx, config = {}) {
       cancelled = result?.accepted === true || cancelled;
     } else if (!cancelled && pending) {
       panelTurns.delete(id);
+      work.finish(id, "cancelled");
       bridge.bumpCatalogRevision();
       bridge.pushChat({ sessionId: id, requestId: pending.requestId, kind: "note", text: "Stopped." });
       cancelled = true;
@@ -542,6 +586,35 @@ export function apply(ctx, config = {}) {
       cancelled = result?.accepted === true;
     }
     return cancelled;
+  }
+
+  // Sessions that touched a page this turn without a panel prompt (started in DSH itself).
+  const toolTabs = new Map();
+  const PAGE_TOOLS = /^browser_(status|navigate|snapshot|click|move|type|read|scroll|screenshot|eval)$/;
+
+  /** Which sessions are working on which tab, from live turns only. */
+  function sessionsByTab() {
+    const owners = new Map();
+    for (const [id, tabId] of toolTabs) {
+      if (resolveAgent(id)?.status === "running") owners.set(id, tabId);
+      else toolTabs.delete(id);
+    }
+    for (const [id, turn] of panelTurns) owners.set(id, turn.tabId);
+    for (const [id, turn] of preparing) owners.set(id, turn.tabId);
+    const tabs = new Map();
+    for (const [id, tabId] of owners) {
+      if (!validTabId(tabId)) continue;
+      if (!tabs.has(tabId)) tabs.set(tabId, []);
+      tabs.get(tabId).push(id);
+    }
+    return tabs;
+  }
+
+  function refreshWorking() {
+    bridge.setWorking([...sessionsByTab()].map(([tabId, ids]) => ({
+      tabId,
+      state: ids.every((id) => work.get(id).approval) ? "approval" : "working",
+    })));
   }
 
   const handlers = new Map();
@@ -587,7 +660,9 @@ export function apply(ctx, config = {}) {
       throw new HttpError(409, "Reload the DSH in Chrome extension to use tab-bound controls.");
     }
     bridge.helloFrom(bridge.hello);
-    const command = await bridge.takeCommand();
+    const presence = url.searchParams.has("presence") ? Number(url.searchParams.get("presence")) : null;
+    refreshWorking();
+    const command = await bridge.takeCommand(undefined, presence);
     const entry = command === null ? undefined : bridge.pending.get(command.id);
     if (res.destroyed) {
       if (entry) bridge.pushCommand(command);
@@ -595,8 +670,8 @@ export function apply(ctx, config = {}) {
     }
     if (entry && entry.deadlineAt > Date.now()) {
       entry.delivered = true;
-      sendJson(res, 200, { type: "command", ...command });
-    } else sendJson(res, 200, { type: "idle" });
+      sendJson(res, 200, { type: "command", ...command, working: bridge.working });
+    } else sendJson(res, 200, { type: "idle", working: bridge.working });
   });
 
   route("POST", "/result", async (req, res) => {
@@ -609,7 +684,7 @@ export function apply(ctx, config = {}) {
     const models = await modelCatalog();
     const agentList = ctx.get("agents")?.list?.() ?? [];
     const titleService = ctx.get("sessionTitle");
-    const sessions = agentList.filter((agent) => ctx.get("subagents")?.parentOf?.(agent) == null).map((agent) => {
+    const sessions = agentList.filter((agent) => !isSubagent(agent)).map((agent) => {
       const id = sessionIdOf(agent);
       return {
         id,
@@ -652,10 +727,41 @@ export function apply(ctx, config = {}) {
     }
   });
 
+  route("GET", "/usage", async (_req, res, url) => {
+    const agent = namedAgent(url.searchParams.get("sessionId"));
+    const usage = await measureContextUsage({
+      agent,
+      llm: ctx.get("llm"),
+      meter: ctx.get("tokenMeter"),
+      toolSchemas: () => panelToolSchemas(browserTools, url.searchParams.get("readOnly") === "1"),
+      guidance: PANEL_GUIDANCE,
+    });
+    sendJson(res, 200, { ok: true, ...usage });
+  });
+
   route("POST", "/cancel", async (req, res) => {
     const body = await readJsonBody(req, 4096);
     const accepted = await stopSession(namedAgent(body.sessionId), new Error("Stopped in DSH in Chrome. Do not continue the browser task."));
     sendJson(res, 200, { ok: true, accepted });
+  });
+
+  // The Stop button on the page: ends every turn and background task working on that tab.
+  route("POST", "/stop-work", async (req, res) => {
+    const { tabId } = await readJsonBody(req, 4096);
+    if (!validTabId(tabId)) throw new HttpError(400, "Pass the tab ID to stop work on.");
+    const stop = new Error("Stopped on the page in Chrome. Do not continue the browser task.");
+    const tasks = taskManager.activeTasks().filter((task) => task.tabId === tabId && task.status !== "paused");
+    const owners = sessionsByTab().get(tabId) ?? [];
+    // Pause first, so a task cannot wake again while its turn is being cancelled.
+    for (const task of tasks) taskManager.pauseTask(task.id, "Stopped by the user on the page.");
+    let stopped = tasks.length > 0 || owners.length > 0;
+    for (const id of owners) {
+      const agent = resolveAgent(id);
+      if (!agent || !await stopSession(agent, stop)) stopped = false;
+      else toolTabs.delete(id);
+    }
+    refreshWorking();
+    sendJson(res, 200, { ok: true, stopped });
   });
 
   route("POST", "/command-stop", async (req, res) => {
@@ -698,6 +804,7 @@ export function apply(ctx, config = {}) {
     const readOnly = body.readOnly === true;
     const turn = { agent, sessionId: id, tabId, requestId, turn: undefined, context: "", stream: new Map(), abort, startsRequestSeries: true, readOnly };
     preparing.set(id, turn);
+    work.begin(id);
     try {
       const selection = agent.model?.current();
       if (!selection) throw new HttpError(409, "Choose a connected DSH model before sending.");
@@ -763,10 +870,14 @@ export function apply(ctx, config = {}) {
       sendJson(res, 200, { ok: true, sessionId: id, requestId, messageId: requestId, screenshot: attachedScreenshot, ...(readOnly ? { readOnly: true } : {}) });
     } catch (error) {
       if (panelTurns.get(id) === turn) panelTurns.delete(id);
+      // A stop already recorded its own outcome.
+      if (!abort.signal.aborted) work.discard(id);
+      else if (!work.get(id).last) work.finish(id, "cancelled");
       throw error;
     } finally {
       preparing.delete(id);
       submitting.delete(id);
+      refreshWorking();
     }
   });
 
@@ -879,6 +990,36 @@ export function apply(ctx, config = {}) {
     sendJson(res, 200, { ok: true, tasks, tasksRevision: bridge.tasksRevision });
   });
 
+  // Everything the status area shows for one conversation, read in one step so a
+  // finished reply can never be shown beside a stale background task.
+  route("GET", "/work", async (_req, res, url) => {
+    const sessionId = url.searchParams.get("sessionId");
+    if (!sessionId) throw new HttpError(400, "Select an exact DSH conversation.");
+    const agent = resolveAgent(sessionId);
+    const info = work.get(sessionId);
+    const turn = agent ? describeTurn({ agent, admission: preparing.get(sessionId), pending: panelTurns.get(sessionId), info }) : null;
+    const elsewhere = [];
+    for (const other of ctx.get("agents")?.list?.() ?? []) {
+      const id = sessionIdOf(other);
+      if (id === sessionId || isSubagent(other)) continue;
+      const tasks = taskManager.listForSession(id);
+      const state = work.get(id).approval || tasks.some((task) => task.status === "paused" && task.waitingForCode === "needs_user") ? "input"
+        : isBusy(other) ? "working"
+          : tasks.some((task) => ACTIVE_TASK_STATUSES.has(task.status)) ? "waiting" : "";
+      if (state) elsewhere.push({ sessionId: id, state });
+    }
+    sendJson(res, 200, {
+      ok: true,
+      sessionId,
+      at: Date.now(),
+      live: Boolean(agent),
+      turn,
+      last: turn ? null : info.last,
+      tasks: taskManager.listForSession(sessionId).map((task) => taskManager.publicTask(task)),
+      elsewhere,
+    });
+  });
+
   route("POST", "/task-pause", async (req, res) => {
     const body = await readJsonBody(req, 4096);
     if (typeof body.taskId !== "string" || !body.taskId.trim()) throw new HttpError(400, "Pass a valid taskId.");
@@ -980,6 +1121,16 @@ export function apply(ctx, config = {}) {
       try {
         if (!setCors(req, res)) throw new HttpError(403, "Only DSH in Chrome can use this local browser bridge.");
         if (req.method === "OPTIONS") { res.writeHead(204).end(); return; }
+        // Automatic pairing: the browser sets Origin and a web page cannot forge
+        // it, so only this exact extension (pinned by the manifest key) gets the token.
+        if (new URL(req.url ?? "/", "http://127.0.0.1").pathname === `${BASE}/pair`) {
+          if (req.method !== "POST") throw new HttpError(405, "Method not allowed.");
+          if (req.headers.origin !== PAIRING_ORIGIN) throw new HttpError(403, "Only DSH in Chrome can pair automatically.");
+          const address = server.address();
+          const origin = typeof address === "object" && address !== null ? `http://127.0.0.1:${address.port}` : bridge.origin;
+          sendJson(res, 200, { ok: true, origin, token });
+          return;
+        }
         if (!authorized(req)) throw new HttpError(401, "Invalid pairing token. Open the local pairing file and pair again.");
         const url = new URL(req.url ?? "/", "http://127.0.0.1");
         const matchedRoute = handlers.get(url.pathname);
@@ -1028,13 +1179,18 @@ export function apply(ctx, config = {}) {
     extensionVersionOnDisk,
     imageCapable,
     screenshotInput,
+    trackTool: (sessionId, name, args) => {
+      if (PAGE_TOOLS.test(name) && !panelTurns.has(sessionId)) {
+        toolTabs.set(sessionId, validTabId(args?.tabId) ? args.tabId : bridge.hello?.targetTabId);
+      }
+      return work.startTool(sessionId, name, toolDetail(name, args));
+    },
   });
   for (const tool of browserTools) {
     ctx.effect(() => ctx.tools.register(tool), "browser-control: tool " + tool.name);
   }
   installPanelScope({
     ctx,
-    native: new NativeToolExecutor(ctx),
     definitions: browserTools,
     panelFor,
     panelById: (id) => (id === undefined ? undefined : panelFor(resolveAgent(id))),
@@ -1054,6 +1210,7 @@ export function apply(ctx, config = {}) {
     if (pending && message.source?.rpcId === pending.requestId) {
       clearLiveTimers(pending);
       panelTurns.delete(sessionId);
+      work.finish(sessionId, "failed", "DSH cancelled the queued message.");
       bridge.clearLive(sessionId);
       bridge.bumpCatalogRevision();
       if (pending.isTaskWakeup && pending.taskId) {
@@ -1063,8 +1220,37 @@ export function apply(ctx, config = {}) {
         }
       }
       bridge.pushChat({ sessionId, requestId: pending.requestId, kind: "error", text: "DSH cancelled the queued message." });
+      refreshWorking();
     }
   }), "browser-control: queued prompt cancellation");
+
+  // DSH 0.3 no longer logs model chunks as session events. It publishes the live
+  // stream as process-local frames: `start` names the turn and step once, then
+  // `chunk` frames carry only the attempt. Earlier builds still emit
+  // `assistant/chunk` events, which the session handler below keeps serving.
+  const streamAttempts = new Map();
+  ctx.effect(() => ctx.on("agent/assistant-stream", ({ agent, frame }) => {
+    const sessionId = sessionIdOf(agent);
+    if (!sessionId || !frame) return;
+    if (frame.type === "start") {
+      streamAttempts.set(frame.attemptId, { turn: frame.turn, step: frame.step });
+      if (streamAttempts.size > 64) streamAttempts.delete(streamAttempts.keys().next().value);
+      return;
+    }
+    if (frame.type === "end") {
+      streamAttempts.delete(frame.attemptId);
+      return;
+    }
+    const attempt = streamAttempts.get(frame.attemptId);
+    if (frame.type !== "chunk" || !attempt) return;
+    work.observe(sessionId, { type: "assistant/chunk", data: { chunk: frame.chunk } });
+    const pending = panelTurns.get(sessionId);
+    if (!pending) return;
+    bridge.countEvent("assistant/chunk");
+    if (pending.turn !== undefined && attempt.turn === pending.turn) {
+      applyLiveChunk(bridge, pending, sessionId, { step: attempt.step, chunk: frame.chunk });
+    }
+  }), "browser-control: relay live model stream");
 
   ctx.effect(() => ctx.on("session/event", (session, event) => {
     const sessionId = session?.id ?? session?.sessionId;
@@ -1081,8 +1267,15 @@ export function apply(ctx, config = {}) {
         }
       }
     }
+    // Turns started in DSH itself are tracked too, so a reopened panel sees them.
+    if (event?.type === "turn/end") toolTabs.delete(sessionId);
+    work.observe(sessionId, event);
     const pending = panelTurns.get(sessionId);
-    if (!pending) return;
+    if (!pending) {
+      if (event?.type === "turn/end") refreshWorking();
+      if (event?.type === "turn/start" || event?.type === "turn/end") bridge.bumpCatalogRevision();
+      return;
+    }
     bridge.countEvent(event?.type);
     const entry = { sessionId, requestId: pending.requestId, eventSeq: event.seq };
     const panelTurn = pending.turn !== undefined && event.data?.turn === pending.turn;
@@ -1099,10 +1292,12 @@ export function apply(ctx, config = {}) {
     } else if (event.type === "turn/end" && panelTurn) {
       clearLiveTimers(pending);
       panelTurns.delete(sessionId);
+      refreshWorking();
       bridge.clearLive(sessionId);
       bridge.bumpCatalogRevision();
       const reason = event.data.reason;
-      const wasCancelled = !reason?.error?.message && (reason?.kind === "cancelled" || reason?.kind === "canceled" || reason?.kind === "aborted" || reason?.kind === "interrupted");
+      const { outcome, message } = turnOutcome(reason);
+      const wasCancelled = outcome === "cancelled";
       if (pending.enteredWaitTaskId) {
         taskManager.onTurnEnded(sessionId, pending);
       } else if (pending.isTaskWakeup && pending.taskId) {
@@ -1125,8 +1320,8 @@ export function apply(ctx, config = {}) {
       }
       if (wasCancelled) {
         bridge.pushChat({ ...entry, kind: "note", text: "Stopped." });
-      } else if (reason?.kind && reason.kind !== "completed") {
-        bridge.pushChat({ ...entry, kind: "error", text: reason.error?.message ?? ("DSH did not finish this turn (" + reason.kind + ").") });
+      } else if (outcome === "failed") {
+        bridge.pushChat({ ...entry, kind: "error", text: message });
       } else {
         bridge.pushChat({ ...entry, kind: "done", text: "" });
       }

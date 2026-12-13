@@ -292,6 +292,7 @@ export function makeTools({
   extensionVersionOnDisk,
   imageCapable,
   screenshotInput,
+  trackTool,
 }) {
   const stringOutput = { schema: { type: "string" }, render: textRender((value) => value) };
   const moveOutput = {
@@ -363,6 +364,7 @@ export function makeTools({
         if (turn?.readOnly && READ_ONLY_BLOCKED_TOOLS.has(spec.name)) {
           throw new Error(`Tool "${spec.name}" is disabled while Read-only mode is active in DSH in Chrome.`);
         }
+        const finished = sid ? trackTool?.(sid, spec.name, args) : undefined;
         try {
           const result = await rawExecute(args, exec);
           if (turn) {
@@ -386,6 +388,8 @@ export function makeTools({
             });
           }
           throw error;
+        } finally {
+          finished?.();
         }
       },
     });

@@ -929,7 +929,7 @@ code {
 .context-summary {
   width: 100%;
   display: grid;
-  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 9px;
   padding: 7px 9px;
   text-align: start;
@@ -943,11 +943,6 @@ code {
   gap: 2px;
   min-width: 0;
   align-self: stretch;
-}
-
-.summary-item + .summary-item {
-  padding-inline-start: 9px;
-  border-inline-start: 1px solid var(--line);
 }
 
 .summary-label {
@@ -1736,84 +1731,6 @@ button.chip-btn[aria-expanded="true"] {
   background: var(--float-hover);
 }
 
-/* A single status line for the active operation, separate from errors. */
-.activity-bar {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  color: var(--accent);
-  font-size: 11.5px;
-  font-weight: 600;
-}
-
-.activity-bar.is-browser-action {
-  padding: 6px 9px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--line-strong);
-  background: var(--surface-2);
-  color: var(--fg);
-  font-weight: 500;
-}
-
-.activity-bar.is-browser-action .pulse-dots {
-  color: var(--accent);
-}
-
-.activity-text {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.activity-stop {
-  flex: 0 0 auto;
-  color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 35%, var(--line-strong));
-  background: transparent;
-}
-
-.activity-stop:hover:not(:disabled) {
-  background: var(--danger-soft);
-  border-color: var(--danger);
-  color: var(--danger);
-}
-
-.pulse-dots {
-  display: inline-flex;
-  gap: 3px;
-  align-items: center;
-}
-
-.pulse-dots i {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: currentColor;
-  display: block;
-  animation: pulseDot 1.2s ease-in-out infinite;
-}
-
-.pulse-dots i:nth-child(2) {
-  animation-delay: 0.2s;
-}
-
-.pulse-dots i:nth-child(3) {
-  animation-delay: 0.4s;
-}
-
-@keyframes pulseDot {
-  0%, 80%, 100% {
-    opacity: 0.28;
-    transform: scale(0.8);
-  }
-  40% {
-    opacity: 1;
-    transform: scale(1.1);
-  }
-}
-
 /* Stay at the bottom while setup and the transcript scroll above. */
 .composer {
   display: grid;
@@ -1850,7 +1767,6 @@ button#setupAction {
 
 /* Keep announcement regions mounted without taking a grid gap when empty. */
 .composer-guidance:has(> p:empty):has(> button[hidden]),
-.composer-feedback:has(> [hidden]):has(> .send-status-row > p:empty):has(> .send-status-row > button[hidden]),
 .sync-status:empty {
   position: absolute;
 }
@@ -1918,20 +1834,6 @@ button#setupAction {
 .vision input:focus-visible + .switch {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-}
-
-.composer-destination {
-  display: flex;
-  align-items: baseline;
-  gap: 5px;
-}
-
-.composer-destination bdi {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--fg);
 }
 
 .composer-box {
@@ -2534,3 +2436,539 @@ button.stop-btn:hover:not(:disabled) {
     scroll-behavior: auto !important;
   }
 }
+
+/* Composer bar: model picker, context indicator and Send, below the input. */
+.composer-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 0 1px;
+}
+
+.composer-bar-pickers {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+button.composer-bar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-soft);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+button.composer-bar-btn:hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: var(--line);
+}
+
+button.composer-bar-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+button.composer-bar-btn[aria-expanded="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* Only the model name gives way when the panel is narrow. */
+button.model-trigger {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+#composerModelName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+button.context-trigger {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.context-percent { white-space: nowrap; }
+
+.context-ring {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  transform: rotate(-90deg);
+}
+
+.context-ring circle {
+  fill: none;
+  stroke-width: 2.5;
+}
+
+.context-ring-track { stroke: var(--line-strong); }
+.context-ring-value { stroke: var(--accent); }
+.context-trigger.is-high .context-ring-value { stroke: var(--warn); }
+.context-trigger.is-over { color: var(--danger); }
+.context-trigger.is-over .context-ring-value { stroke: var(--danger); }
+
+/* Both popups open upward, so they never reach the Send button in the bar. */
+.quick-popover.composer-popup {
+  top: auto;
+  bottom: calc(100% + 6px);
+  inset-inline: auto;
+  inset-inline-start: 0;
+  width: min(100%, 320px);
+  max-height: min(60dvh, 380px);
+  overflow-y: auto;
+  text-align: start;
+}
+
+.quick-popover.composer-popup[hidden] { display: none; }
+
+.composer-popup > * { flex: 0 0 auto; }
+
+.composer-popup .quick-popover-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.composer-popup .quick-popover-list {
+  flex: 0 1 auto;
+  min-height: 64px;
+  max-height: none;
+}
+
+.composer-popup-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.composer-popup-note:empty,
+.composer-popup-note[hidden] { display: none; }
+
+.model-option-copy {
+  display: grid;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.model-option-capacity {
+  flex: 0 1 auto;
+  max-width: 45%;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  text-align: end;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.model-option-capacity.is-unknown { white-space: normal; }
+
+.model-option-check {
+  flex: 0 0 12px;
+  text-align: center;
+}
+
+.context-popover { gap: 4px; }
+
+.context-model {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--fg-soft);
+}
+
+.context-headline {
+  font-size: 17px;
+  line-height: 1.3;
+  color: var(--fg);
+}
+
+.context-tokens {
+  font-size: 12px;
+  color: var(--fg-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.context-tokens:empty { display: none; }
+
+.context-meter {
+  height: 6px;
+  margin: 3px 0;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--inset);
+}
+
+.context-meter[hidden],
+.context-breakdown-block[hidden],
+.context-popover .badge[hidden] { display: none; }
+
+.context-meter > span {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: var(--accent-fill);
+}
+
+.context-meter.is-over > span { background: var(--danger-fill); }
+
+.context-breakdown {
+  margin: 0;
+  padding: 0 4px;
+  list-style: none;
+  font-size: 11.5px;
+}
+
+.context-breakdown li {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 1px 0;
+  color: var(--fg-soft);
+}
+
+.context-breakdown-value {
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+}
+
+@media (max-width: 300px) {
+  .composer-bar .send-btn span,
+  .composer-bar .stop-btn span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+/* ---- Work status: the one place that says what the agent is doing ---- */
+.work-status {
+  --work-tone: var(--fg-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 42dvh;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-inline-start: 3px solid var(--work-tone);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+}
+
+.work-status > * { flex: 0 0 auto; min-width: 0; margin: 0; }
+.work-status[data-state="processing"],
+.work-status[data-state="action"],
+.work-status[data-state="waiting"] { --work-tone: var(--accent); }
+.work-status[data-state="input"],
+.work-status[data-state="unknown"] { --work-tone: var(--warn); }
+.work-status[data-state="completed"] { --work-tone: var(--ok); }
+.work-status[data-state="failed"] { --work-tone: var(--danger); }
+.work-status[data-state="input"] { background: var(--warn-soft); }
+
+/* Nothing is happening: one quiet line. */
+.work-status[data-state="ready"],
+.work-status[data-state="none"] {
+  --work-tone: var(--ok);
+  padding: 0 2px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.work-status[data-state="none"] .work-head { display: none; }
+
+.work-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.work-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  color: var(--work-tone);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.work-icon::before { content: "●"; }
+.work-status[data-state="ready"] .work-icon::before { font-size: 9px; }
+.work-status[data-state="action"] .work-icon::before { content: "➤"; }
+.work-status[data-state="waiting"] .work-icon::before { content: "◔"; font-size: 15px; }
+.work-status[data-state="input"] .work-icon::before { content: "?"; }
+.work-status[data-state="paused"] .work-icon::before { content: "❚❚"; font-size: 9px; }
+.work-status[data-state="stopping"] .work-icon::before { content: "■"; }
+.work-status[data-state="completed"] .work-icon::before { content: "✓"; }
+.work-status[data-state="failed"] .work-icon::before { content: "✕"; }
+.work-status[data-state="cancelled"] .work-icon::before { content: "⊘"; }
+.work-status[data-state="unknown"] .work-icon::before { content: "!"; }
+
+/* Motion means the work is confirmed to be going on. */
+.work-status.is-active .work-icon { animation: workPulse 1.5s ease-in-out infinite; }
+
+@keyframes workPulse {
+  50% { opacity: 0.3; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .work-status.is-active .work-icon { animation: none; }
+}
+
+.work-title {
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.work-time {
+  margin-inline-start: auto;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.work-detail {
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.work-meta {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.work-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.work-actions:not(:has(> :not([hidden]))) { display: none; }
+.work-actions > button { min-height: 28px; }
+
+.work-actions button.stop-btn {
+  min-height: 28px;
+  padding-block: 2px;
+  background: transparent;
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.work-actions button.stop-btn:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+}
+
+.work-btn { padding: 2px 12px; font-size: 12px; }
+
+.work-elsewhere,
+.task-others {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.work-elsewhere:empty,
+.task-others:empty { display: none; }
+
+button.work-link {
+  max-width: 100%;
+  min-height: 24px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11.5px;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+details.task-card {
+  display: block;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.task-card > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.task-card > :not(summary) { margin-top: 6px; }
+
+/* ---- First-time setup ---- */
+.setup-view {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 14px;
+}
+
+.setup-view > * { flex: 0 0 auto; margin: 0; }
+
+.panel-main:has(> #setupView:not([hidden])) > :is(.chat-toolbar, .log-wrap) { display: none; }
+
+.setup-progress { color: var(--muted); font-size: 11px; font-weight: 600; }
+.setup-progress:empty { display: none; }
+.setup-title { font-size: 18px; font-weight: 600; line-height: 1.3; }
+.setup-text { color: var(--fg-soft); font-size: 13px; }
+
+.setup-step {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.setup-step > * { margin: 0; }
+.setup-label { font-size: 12px; font-weight: 600; }
+.setup-step input.setup-input {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 36px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--inset);
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+}
+.setup-step code { overflow-wrap: anywhere; }
+button.setup-primary { width: 100%; min-height: 36px; }
+.setup-secondary { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.manual-setup > summary,
+.settings-disclosure > summary,
+.settings-advanced > summary,
+.quick-popover-effort > summary { cursor: pointer; }
+
+.manual-setup > summary { color: var(--muted); font-size: 12px; }
+.manual-setup > .field-grid { margin-top: 8px; }
+
+.setup-list { display: flex; flex-direction: column; gap: 4px; }
+
+button.setup-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  text-align: start;
+}
+
+.setup-option bdi {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.setup-back { align-self: flex-start; }
+
+/* ---- Everyday target and conversation ---- */
+.context-bar-row .context-summary.quick-picker-trigger {
+  width: auto;
+  height: auto;
+}
+
+.summary-control { gap: 3px; }
+
+/* Always announced; only problems take up space. */
+.target-status:not(.is-error) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.target-status.is-error {
+  margin: 5px 0 0;
+  color: var(--danger);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.conversation-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.conversation-row .select-wrap { flex: 1 1 auto; min-width: 0; }
+
+.new-chat-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+button.model-trigger { color: var(--fg-soft); font-weight: 500; }
+
+details.quick-popover-effort { display: block; font-size: 11.5px; }
+.quick-popover-effort > .effort-pills { margin-top: 6px; }
+
+.settings-disclosure,
+.settings-advanced > summary { padding: 8px 0; }
+.settings-disclosure { padding-inline: 10px; }
+.settings-disclosure .settings-block { padding-inline: 0; }
+.settings-advanced > .settings-group { margin-top: 4px; }
+
+/* A normal pin needs no word for it: the green dot and the site say so. */
+.summary-item:has(.pill-dot.ready) .summary-target-state { display: none; }
+
+/* Short panels keep the status, the message box and Send on screen. */
+@media (max-height: 620px) {
+  .context-shell { padding-block: 5px; }
+  .context-summary { padding-block: 4px; }
+  .context-bar-row .summary-label,
+  .context-bar-row .summary-host { display: none; }
+  .conversation-row { margin-top: 4px; }
+  .panel-main { min-height: 3.5rem; }
+  .chat-toolbar { display: none; }
+  .composer { gap: 4px; padding-block: 5px 6px; }
+  .composer textarea { min-height: 30px; }
+  .composer-meta { display: none; }
+  .work-status { max-height: 30dvh; padding-block: 5px; }
+}
+
+.work-status:has(.task-card[open]) { max-height: 55dvh; }

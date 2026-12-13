@@ -36,16 +36,31 @@ Stop the fixture with Ctrl+C when done; it also stops at its configured lifetime
 
 ## Native target marker
 
-1. In **Chat setup**, select an ungrouped web tab. In the Chrome tab strip, look for the blue **DSH** label and outline, and confirm the panel header shows the target with **Pinned**. Switch to another tab without selecting it in the panel; the **DSH in Chrome** side panel should hide on the other tab and automatically reappear when switching back to the target tab, while the marker and target stay on the original tab. Use **Use active tab** to move the target, and verify the original one-tab marker is removed without closing it.
+1. With **Change** on the target tab row, select an ungrouped web tab. In the Chrome tab strip, look for the blue **DSH** label and outline, and confirm the panel header shows the target with **Pinned**. Switch to another tab without selecting it in the panel; the **DSH in Chrome** side panel should hide on the other tab and automatically reappear when switching back to the target tab, while the marker and target stay on the original tab. Use **Use active tab** to move the target, and verify the original one-tab marker is removed without closing it.
 2. Select a tab already in a personal group, a Chrome-pinned tab, or a tab in a split view. It should still be a valid target without reorganizing Chrome. Add another tab to a DSH group, then switch targets; the old group should be preserved and the added tab must not become controllable automatically.
+
+## Page frame (needs a live DSH)
+
+Send a prompt that takes several browser actions. Check that the pinned tab shows the blue frame and **DeepSeek is working here** from the send until the reply ends, including after a navigation; that a DSH screenshot does not contain it; and that a button under the label can still be clicked by DSH. Send another and press **Stop** on the page: the reply must end in DSH and the panel, and the frame must go.
+
+## Work status (needs a live DSH)
+
+These need a running DSH Host with this version of the plugin loaded, so the harness cannot stand in for them.
+
+1. Send a prompt that reads and clicks. The status should name each action, count elapsed time, and end at **Completed**.
+2. Trigger a tool that DSH asks to approve. The status should read **Needs your input** and name the tool until you answer in DSH.
+3. Start a background wait. After the reply ends the status should stay **Waiting** with a next-check time. Check **Check now**, **Pause task**, **Resume task** and **Cancel task**.
+4. Close and reopen the panel during a reply and during a wait: both should be restored.
+5. Quit DSH while work is running. The status should read **Status unknown**, never Completed or Failed. Restart DSH and check that it recovers.
+6. Switch conversations while another one is busy: its line should appear below the status and switch to it when pressed.
 
 ## Composer regressions
 
-In a short and narrow panel, try light and dark mode. Open **Pair**, then **Chat setup**: only one drawer should be open, the drawer should scroll, and the composer should stay reachable. Check the next-step shortcuts, the pinned tab’s host, and the **To** conversation label. With focus in a drawer, press Escape to close it and return to the related header control.
+In a short and narrow panel, try light and dark mode. Open **Settings**, then **Settings → Connection → Change connection**: only one of the two should be visible and it should scroll. Check the next-step shortcuts, the pinned tab’s host, and the **Chat** list. With focus in either view, press Escape to close it and return to the header control. With an unpaired profile, check that setup shows one step at a time (connect, tab, conversation) and does not return once completed.
 
-Select two disposable conversations and type a different draft in each. Switching between them should restore the right draft and keep the conversation name visible even with **Chat setup** closed. Quick prompts should be disabled when the composer already has text. Closing the panel discards unsent drafts.
+Select two disposable conversations and type a different draft in each. Switching between them should restore the right draft and keep the conversation name visible in the **Chat** list. Quick prompts should be disabled when the composer already has text. Closing the panel discards unsent drafts.
 
-With a turn in progress, check that only one **Stop** appears. After DSH accepts the request, check that Stop is temporarily disabled while the panel waits, and that the activity status clears when DSH reports a terminal reply or the conversation goes idle. A stop acknowledgment is not confirmation that the turn ended.
+With a turn in progress, check that only one stop button appears. After DSH accepts the request, check that the status reads **Stopping…** with the button disabled, and that it becomes **Stopped** only when DSH reports the turn ended. A stop acknowledgment is not confirmation that the turn ended.
 
 With a valid target and model, paste a string longer than the limit. Send should stay disabled with an explanation; editing it down to the limit should re-enable Send. If an IME is available, press Enter to confirm a candidate and verify no prompt is sent; Shift+Enter should insert a newline. Verify attachment is off again after an accepted send and after changing the tab or conversation.
 
@@ -62,13 +77,13 @@ With a reasoning model selected and no turn running, use Tab to focus an effort 
 ## Thinking checklist
 
 1. With a reasoning model selected, send a prompt that needs visible deliberation. With **Show the model’s thinking** off (the default), the reply appears with no *Thinking* block, and **Copy chat** copies only the reply.
-2. Turn the setting on in **Chat setup**: a collapsed *Thinking* block should appear above each reply, expandable with mouse, Enter, and Space, readable in both themes, and it must not shift the composer or steal focus from the message box.
+2. Turn the setting on in **Settings → Appearance**: a collapsed *Thinking* block should appear above each reply, expandable with mouse, Enter, and Space, readable in both themes, and it must not shift the composer or steal focus from the message box.
 3. Reload the panel: the setting should persist. Turn it off again and confirm the blocks disappear without new DSH requests and that nothing new reaches the model.
 4. Confirm thinking is never part of a prompt: with the setting on, ask a follow-up and check DSH's own transcript that only your message and the reply were sent.
 
 ## Chat direction checklist
 
-1. Reload the existing Chrome extension and open the panel. Open **Chat setup** and confirm **Chat box direction** is absent from view and keyboard navigation. Type one Arabic line and one English line in the same draft; each line should follow its reading direction without moving Send or changing the draft. Repeat on a profile with an old manual mode saved, if available.
+1. Reload the existing Chrome extension and open the panel. Open **Settings** and confirm **Chat box direction** is absent from view and keyboard navigation. Type one Arabic line and one English line in the same draft; each line should follow its reading direction without moving Send or changing the draft. Repeat on a profile with an old manual mode saved, if available.
 2. In an existing panel transcript or disposable conversation, check Arabic and English paragraphs in sent messages and replies, mixed list items, a quote, a Markdown table with Arabic and English cells, and a price like `$0.60 → $0.30`. Check that list markers and the quote accent follow the text, fenced code stays LTR, and table columns stay in Markdown order. Narrow the window and check that a wide table can scroll independently with its keyboard-focusable region. Use **Copy chat** to confirm the original Markdown is preserved.
 
 ## Headed runner

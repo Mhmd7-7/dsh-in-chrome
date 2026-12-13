@@ -3,6 +3,7 @@
   "name": "DSH in Chrome",
   "version": "0.7.9",
   "description": "Let DeepSeek Harness see and act on your Chrome tabs, and chat with DSH from a side panel.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAru8nsOD6sWKsbkX3tZjr4V1q+1BjRdkTZaUxw2hQ+lvXTTmvfttJZHyd0EVDVhWVBCyibwntbWSXZFQyM5jmwWNudfBz6Tx4MEuAh8OvwZUHXzNeT4iOiDAW2mKEdnhJugF0VsvWYpWtPdSVck6bRYU5d/UagQgzoUoIKQCF5w+XoTN8ojb1i6TqTCCjLi5KcKIlPEeehYa0jP+AuRY92ipAMLMXbrUb4XkHXbxkTBlfH3fO2CCcxoQfsKBmaeUu4KBNTYquH6JB1AstpD08STzy5+jEXj13BjjEilvODKwMxBb1NeRRq4/3ajcwV4z3V660gbo5y3/eIz15ThTf+QIDAQAB",
   "minimum_chrome_version": "118",
   "permissions": ["sidePanel", "tabs", "tabGroups", "scripting", "storage", "alarms", "activeTab", "webNavigation", "debugger", "management"],
   "host_permissions": ["<all_urls>", "http://127.0.0.1/*", "http://localhost/*"],

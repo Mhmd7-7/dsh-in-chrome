@@ -2,6 +2,7 @@
 import { applyDomTranslations, createTranslator, resolveUiLanguage } from "./panel/i18n.js";
 import { highlightCodeInto, splitCodeFences } from "./panel/markdown.js";
 import { CUSTOM_CSS_PRESETS } from "./panel/presets.js";
+import { STALE_AFTER_MS, deriveWork, formatDuration, pickTask, taskWaitingText, workTimes } from "./panel/work.js";
 
 const BASE_PATH = "/api/dsh/browser-control";
 const LOCAL_BRIDGE_ORIGIN = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/;
@@ -14,19 +15,24 @@ const CHAT_TIMEOUT_MS = 32_000; // The Host normally holds a chat poll for up to
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 const els = Object.fromEntries([
-  "log", "empty", "input", "send", "stop", "dot", "statusText", "pairForm", "origin", "token", "save", "pairMsg", "togglePair", "pairStatusBadge", "pairOriginPreview",
-  "target", "targetStatus", "activate", "summaryActivate", "session", "newSession", "quickNewSession", "model", "effortRow", "effortPills", "sendStatus", "retrySend",
+  "log", "empty", "input", "send", "stop", "dot", "statusText", "pairForm", "origin", "token", "save", "saveManual", "bridgeJson", "manualPair", "pairMsg", "togglePair", "pairStatusBadge", "pairOriginPreview",
+  "target", "targetStatus", "summaryActivate", "session", "newSession", "quickNewSession", "sendStatus", "retrySend",
   "quickTabBtn", "quickModelBtn", "quickTabPopover", "quickTabList", "quickPinActive", "quickModelPopover", "quickModelList", "quickEffortRow", "quickEffortPills",
+  "composerBar", "composerModelName", "modelMenuNote", "contextBtn", "contextRing", "contextPercent", "contextPopover",
+  "contextBadge", "contextModel", "contextHeadline", "contextTokens", "contextMeter", "contextMeterFill",
+  "contextBreakdownBlock", "contextBreakdown", "contextNote",
   "showThinking", "thinkingHint",
   "refreshAll", "themePills", "langPills", "cursorThemePills", "copyPairPath", "importPairFile", "pairFileInput", "pairFilePath", "toggleTokenVis",
   "customCssInput", "customCssClear", "customCssUndo", "customCssEnable", "customCssPresets", "customCssCount", "customCssStatus", "customCssBox", "customCssActiveBadge", "customCssOff",
   "readOnlyToggle", "readOnlyBtn", "allowPasswordsToggle", "blockedDomainsInput", "blockedDomainsStatus", "screenshotModeBtn",
   "mouseNotice", "mouseNoticeText", "mouseRestart",
-  "openSettings", "closeSettings", "settingsBody", "toggleSettings", "summaryTabDot", "summaryTabText", "summaryTabHost", "summaryTargetState", "summaryModelText", "pinActive", "visionBadge",
+  "openSettings", "closeSettings", "settingsBody", "summaryTabDot", "summaryTabText", "summaryTabHost", "summaryTargetState", "pinActive",
   "chatToolbar", "chatCount", "copyChat", "clearChat", "restoreHistory", "quickPrompts", "jumpBottom", "syncStatus",
-  "activityBar", "activityText", "activityStop", "charCount", "keyboardHint", "composerHint", "setupAction",
-  "composerDestination", "composerSessionTitle",
-  "taskCard", "taskStatusBadge", "taskStep", "taskPause", "taskResume", "taskCancel", "taskDismiss",
+  "charCount", "keyboardHint", "composerHint", "setupAction",
+  "contextShell", "composer", "setupView", "setupProgress", "setupTitle", "setupText", "setupTabStep", "setupChatStep", "setupChatList", "setupChatOr",
+  "setupModelStep", "setupModelList", "setupError", "setupBack", "extensionVersion",
+  "workStatus", "workTitle", "workTime", "workDetail", "workMeta", "workAnnounce", "workDismiss", "workElsewhere", "activityStop",
+  "taskCard", "taskStatusBadge", "taskStep", "taskPause", "taskResume", "taskCancel", "taskDismiss", "taskOthers",
   "taskWaitingRow", "taskWaitingLabel", "taskWaitingFor", "taskVerifiedRow", "taskVerifiedLabel", "taskLastVerified",
   "taskNextRow", "taskNextLabel", "taskNextCheck", "taskCheckNow",
   "taskIntervalRow", "taskIntervalLabel", "taskIntervalPills", "taskIntervalInput", "taskIntervalSet",
@@ -45,8 +51,10 @@ let catalogRequest = null;
 let chatDelayed = false;
 let catalogDelayed = false;
 const renderedOptions = new WeakMap();
-let effortKey = "";
-let effortButtons = [];
+let modelMenuKey = "";
+// Last context measurement, and the conversation + model it belongs to.
+let usage = null;
+let usageRequest = null;
 let configRevision = 0;
 let targetRefresh = 0;
 let targetPending = false;
@@ -66,8 +74,6 @@ const stopConfirmations = new Map();
 let pairAwaitingConnection = false;
 let statusPending = false;
 let settingsCollapsed = true;
-let settingsOpenedForPair = false;
-let settingsOpener = null;
 let setupDestination = "";
 let uiTheme = "";
 let uiLangPref = "";
@@ -92,10 +98,24 @@ let sseController = null;
 let sseActive = false;
 let sessionTasks = [];
 let taskActionPending = false;
+let taskAction = "";
+let focusedTaskId = "";
+// The Host's last work snapshot for one conversation, and when it arrived.
+let work = null;
+let workSequence = 0;
+let workTimer = null;
+let workDueRefresh = 0;
+let everConnected = false;
+let sendCapturing = false;
+const dismissedOutcomes = new Map();
+// First-run guide: connect, tab, conversation (and a model only if one is missing).
+let setupMode = false;
+let setupListKey = "";
+let otherTasksKey = "";
+let elsewhereKey = "";
 let browserActionActivity = null;
 let extensionUpdate = null;
 const dismissedTasks = new Map();
-let taskCountdownTimer = null;
 const liveElements = new Map();
 let tailThinkingEl = null;
 let tailThinkingRows = [];
@@ -201,22 +221,25 @@ function renderPairToggleLabel() {
   }
   if (!els.togglePair) return;
   const open = !els.pairForm.hidden;
-  const label = open ? t("hide") : (config.paired ? t("edit") : t("configure"));
+  const label = config.paired ? t("setupChangeConnection") : t("setupConnectTitle");
   if (els.togglePair.textContent !== label) els.togglePair.textContent = label;
   els.togglePair.setAttribute("aria-expanded", String(open));
 }
 
 function closeQuickPopovers({ restoreFocus = false } = {}) {
-  const tabOpen = els.quickTabPopover && !els.quickTabPopover.hidden;
-  const modelOpen = els.quickModelPopover && !els.quickModelPopover.hidden;
-  if (els.quickTabPopover) els.quickTabPopover.hidden = true;
-  if (els.quickModelPopover) els.quickModelPopover.hidden = true;
-  els.quickTabBtn?.setAttribute?.("aria-expanded", "false");
-  els.quickModelBtn?.setAttribute?.("aria-expanded", "false");
-  if (restoreFocus) {
-    if (tabOpen) els.quickTabBtn?.focus?.();
-    else if (modelOpen) els.quickModelBtn?.focus?.();
+  let trigger = null;
+  for (const [popover, button] of [
+    [els.quickTabPopover, els.quickTabBtn],
+    [els.quickModelPopover, els.quickModelBtn],
+    [els.contextPopover, els.contextBtn],
+  ]) {
+    if (popover && !popover.hidden) {
+      popover.hidden = true;
+      trigger = button;
+    }
+    button?.setAttribute?.("aria-expanded", "false");
   }
+  if (restoreFocus) trigger?.focus?.();
 }
 
 function renderQuickTabPopover() {
@@ -269,16 +292,36 @@ function renderQuickTabPopover() {
   if (els.quickPinActive) els.quickPinActive.hidden = els.pinActive?.hidden === true;
 }
 
+function formatCapacity(tokens) {
+  if (tokens >= 1_000_000) return `${Number((tokens / 1_000_000).toFixed(1))}M`;
+  return tokens >= 1_000 ? `${Math.round(tokens / 1_000)}K` : String(tokens);
+}
+
+function modelOptions() {
+  return [...(els.quickModelList?.children ?? [])].filter((node) => node.getAttribute?.("data-model-key"));
+}
+
 function renderQuickModelPopover() {
   if (!els.quickModelList || els.quickModelPopover?.hidden) return;
   const session = currentSession();
   const selectedModel = currentModel();
   const selectedKey = session?.selection ? modelKey(session.selection) : "";
-  const busy = Boolean(session?.busy || (sessionId && chats.get(sessionId)?.pending));
+  const busy = Boolean(session) && conversationBusy();
   const locked = !bridgeReady || catalogDelayed || !session || busy || modelPending || sendPending || stopPending;
 
   const efforts = effortsOf(selectedModel);
   const currentEffort = activeEffortOf(selectedModel)?.id ?? "";
+  els.modelMenuNote.hidden = !busy;
+  els.modelMenuNote.textContent = busy ? t("modelMenuBusy") : "";
+
+  // Rebuilding an unchanged menu would drop keyboard focus on every refresh.
+  const key = JSON.stringify([models, selectedKey, currentEffort, locked, currentUiLang()]);
+  if (key === modelMenuKey) return;
+  modelMenuKey = key;
+  const focused = document.activeElement;
+  const focusedModel = focused?.getAttribute?.("data-model-key");
+  const focusedEffort = focused?.getAttribute?.("data-effort");
+
   if (els.quickEffortRow && els.quickEffortPills) {
     els.quickEffortRow.hidden = efforts.length === 0;
     els.quickEffortPills.replaceChildren(...efforts.map((effort) => {
@@ -286,6 +329,7 @@ function renderQuickModelPopover() {
       btn.type = "button";
       btn.className = `effort-pill${effort.id === currentEffort ? " active" : ""}`;
       btn.textContent = effort.name || effort.id;
+      btn.title = effort.description || effort.name || effort.id;
       btn.setAttribute("data-effort", effort.id);
       btn.setAttribute("aria-pressed", String(effort.id === currentEffort));
       btn.disabled = locked;
@@ -301,53 +345,315 @@ function renderQuickModelPopover() {
     items.push(empty);
   } else {
     for (const item of models) {
-      const key = modelKey(item);
-      const active = key === selectedKey;
+      const itemKey = modelKey(item);
+      const active = itemKey === selectedKey;
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = `quick-popover-item${active ? " active" : ""}`;
+      btn.className = `quick-popover-item model-option${active ? " active" : ""}`;
       btn.setAttribute("role", "option");
       btn.setAttribute("aria-selected", String(active));
-      btn.setAttribute("data-model-key", key);
+      btn.setAttribute("data-model-key", itemKey);
+      btn.title = item.label || item.model;
       btn.disabled = locked;
-      const main = document.createElement("span");
+      const copy = document.createElement("span");
+      copy.className = "model-option-copy";
+      const main = document.createElement("bdi");
       main.className = "quick-popover-item-main";
       main.textContent = item.label || item.model;
       const sub = document.createElement("span");
       sub.className = "quick-popover-item-sub";
       sub.textContent = [item.providerLabel || item.provider, item.vision ? t("visionBadge") : ""].filter(Boolean).join(" · ");
-      btn.append(main, sub);
+      copy.append(main, sub);
+      const capacity = document.createElement("span");
+      capacity.className = `model-option-capacity${item.contextWindow ? "" : " is-unknown"}`;
+      capacity.textContent = item.contextWindow
+        ? t("modelCapacity", { size: formatCapacity(item.contextWindow) })
+        : t("modelCapacityUnknown");
+      const check = document.createElement("span");
+      check.className = "model-option-check";
+      check.setAttribute("aria-hidden", "true");
+      check.textContent = active ? "✓" : "";
+      btn.append(copy, capacity, check);
       items.push(btn);
     }
   }
   els.quickModelList.replaceChildren(...items);
+
+  if (focusedModel) modelOptions().find((node) => node.getAttribute("data-model-key") === focusedModel)?.focus?.();
+  else if (focusedEffort) {
+    [...els.quickEffortPills.children].find((node) => node.getAttribute("data-effort") === focusedEffort)?.focus?.();
+  }
+}
+
+// --------------------------------------------------------------- context usage
+
+const RING_LENGTH = 2 * Math.PI * 6;
+
+/** Everything a measurement depends on besides the conversation's own history. */
+function usageKey() {
+  const selection = currentSession()?.selection;
+  return selection ? JSON.stringify([sessionId, selection.provider, selection.model, readOnlyMode]) : "";
+}
+
+/** The unsent draft travels with the next request, at the Harness's own text density. */
+function draftTokens() {
+  const length = els.input.value.trim().length;
+  return length ? Math.ceil(length / 4) + 8 : 0;
+}
+
+async function refreshUsage() {
+  renderContext();
+  const key = usageKey();
+  if (!bridgeReady || !key || modelPending) return;
+  if (usageRequest) {
+    if (usageRequest.key === key) {
+      usageRequest.again = true;
+      return;
+    }
+    usageRequest.controller.abort();
+  }
+  const request = { key, controller: new AbortController(), again: false };
+  usageRequest = request;
+  const revision = configRevision;
+  let modelMoved = false;
+  try {
+    const result = await api(`/usage?sessionId=${encodeURIComponent(sessionId)}${readOnlyMode ? "&readOnly=1" : ""}`,
+      { signal: request.controller.signal, timeoutMs: STATE_TIMEOUT_MS });
+    if (revision !== configRevision || usageKey() !== key) return;
+    // The model may have been switched from DSH itself since the last catalog.
+    modelMoved = Boolean(result.selection) && modelKey(result.selection) !== modelKey(currentSession().selection);
+    if (!modelMoved) usage = { key, data: result };
+  } catch {
+    // Keep the last good figure for this conversation and model.
+    if (revision === configRevision && usageKey() === key && usage?.key !== key) usage = { key, data: null };
+  } finally {
+    if (usageRequest === request) {
+      usageRequest = null;
+      renderContext();
+      if (modelMoved) void refreshCatalog();
+      else if (request.again) void refreshUsage();
+    }
+  }
+}
+
+function contextView() {
+  const key = usageKey();
+  const data = bridgeReady && key && usage?.key === key ? usage.data : undefined;
+  const limit = data?.contextWindow ?? null;
+  const draft = data?.usedTokens == null ? 0 : draftTokens();
+  const used = data?.usedTokens == null ? null : data.usedTokens + draft;
+  const ratio = used === null || !limit ? null : used / limit;
+  const estimated = data?.source !== "provider" || draft > 0;
+  let percent = "—";
+  if (ratio !== null) {
+    const whole = ratio > 1 ? Math.max(101, Math.round(ratio * 100)) : Math.round(ratio * 100);
+    percent = `${estimated ? "~" : ""}${used > 0 && whole === 0 ? "<1" : whole}%`;
+  }
+  return { key, data, limit, draft, used, ratio, estimated, percent, over: ratio !== null && ratio > 1 };
+}
+
+function renderContext() {
+  if (!els.contextBtn) return;
+  const { key, data, limit, draft, used, ratio, estimated, percent, over } = contextView();
+  if (els.contextPercent.textContent !== percent) els.contextPercent.textContent = percent;
+  const filled = ratio === null ? 0 : Math.min(ratio, 1);
+  els.contextRing.setAttribute("stroke-dasharray", `${(filled * RING_LENGTH).toFixed(2)} ${RING_LENGTH.toFixed(2)}`);
+  toggleClass(els.contextBtn, "is-over", over);
+  toggleClass(els.contextBtn, "is-high", !over && ratio !== null && ratio >= 0.8);
+  const label = ratio === null ? t("contextAriaUnavailable")
+    : t(over ? "contextAriaOver" : estimated ? "contextAriaEstimated" : "contextAria", { percent: percent.replace("~", "") });
+  els.contextBtn.setAttribute("aria-label", label);
+  els.contextBtn.title = label;
+  if (els.contextPopover.hidden) return;
+
+  const session = currentSession();
+  const model = currentModel();
+  els.contextModel.textContent = model?.label || model?.model || session?.selection?.model || t("noModel");
+  els.contextBadge.hidden = used === null;
+  els.contextBadge.textContent = used === null ? "" : t(over ? "contextOver" : estimated ? "contextEstimated" : "contextReported");
+  els.contextBadge.className = `badge ${over ? "is-bad" : estimated ? "text-only" : "is-ok"}`;
+  els.contextHeadline.textContent = ratio !== null ? t("contextPercentUsed", { percent })
+    : data && used !== null ? t("contextNoLimit")
+    : key && data === undefined && bridgeReady ? t("contextCalculating") : t("contextNoUsage");
+  const count = (value) => value.toLocaleString();
+  els.contextTokens.textContent = data
+    ? t("contextTokens", {
+      used: used === null ? "—" : `${estimated ? "~" : ""}${count(used)}`,
+      limit: limit ? count(limit) : "—",
+    })
+    : "";
+  els.contextMeter.hidden = ratio === null;
+  els.contextMeter.setAttribute("aria-valuenow", String(Math.round(filled * 100)));
+  els.contextMeterFill.style?.setProperty("width", `${(filled * 100).toFixed(1)}%`);
+  toggleClass(els.contextMeter, "is-over", over);
+
+  const parts = used === null ? [] : [
+    ["contextSystem", data.breakdown.system],
+    ["contextToolDefinitions", data.breakdown.tools],
+    ["contextMessages", data.breakdown.messages],
+    ["contextToolResults", data.breakdown.toolResults],
+    ["contextAttachments", data.breakdown.attachments],
+    ["contextDraft", draft || undefined],
+    ["contextOther", data.breakdown.other],
+  ].filter(([, tokens]) => tokens !== undefined);
+  els.contextBreakdownBlock.hidden = parts.length === 0;
+  els.contextBreakdown.replaceChildren(...parts.map(([name, tokens]) => {
+    const row = document.createElement("li");
+    const text = document.createElement("span");
+    text.textContent = t(name);
+    const value = document.createElement("span");
+    value.className = "context-breakdown-value";
+    value.textContent = count(tokens);
+    row.append(text, value);
+    return row;
+  }));
+
+  const notes = [];
+  if (!bridgeReady) notes.push(t("contextDisconnected"));
+  else if (!session) notes.push(t("contextNeedsConversation"));
+  else if (!session.selection) notes.push(t("contextNeedsModel"));
+  else if (data === null) notes.push(t("contextUnreachable"));
+  else if (data) {
+    if (used === null) notes.push(t("contextUsageMissing"));
+    if (!limit) notes.push(t("contextLimitMissing"));
+    if (over) notes.push(t("contextOverNote", { n: count(used - limit) }));
+    if (data.summarized) notes.push(t("contextSummarized"));
+    if (used !== null) {
+      if (estimated) notes.push(t("contextEstimateNote"));
+      notes.push(t("contextSendNote"));
+    }
+  }
+  els.contextNote.textContent = notes.join(" ");
+}
+
+/** Keep an upward popup on screen, and the context popover over its indicator. */
+function placeComposerPopup(popover, anchor) {
+  const bar = els.composerBar;
+  if (!popover.style || !bar?.getBoundingClientRect) return;
+  popover.style.maxHeight = `${Math.max(140, bar.getBoundingClientRect().top - 12)}px`;
+  if (!anchor) return;
+  const centered = anchor.offsetLeft + anchor.offsetWidth / 2 - popover.offsetWidth / 2;
+  popover.style.left = `${Math.max(0, Math.min(centered, bar.offsetWidth - popover.offsetWidth))}px`;
 }
 
 function toggleQuickPopover(kind) {
-  const isTab = kind === "tab";
-  const targetPopover = isTab ? els.quickTabPopover : els.quickModelPopover;
-  const targetBtn = isTab ? els.quickTabBtn : els.quickModelBtn;
-  if (!targetPopover) return;
-  const willOpen = targetPopover.hidden;
+  const [popover, trigger] = kind === "tab" ? [els.quickTabPopover, els.quickTabBtn]
+    : kind === "model" ? [els.quickModelPopover, els.quickModelBtn]
+      : [els.contextPopover, els.contextBtn];
+  if (!popover) return;
+  const willOpen = popover.hidden;
   closeQuickPopovers();
   if (!willOpen) return;
   if (!settingsCollapsed) {
     settingsCollapsed = true;
     renderDrawers();
   }
-  targetPopover.hidden = false;
-  targetBtn?.setAttribute?.("aria-expanded", "true");
-  if (isTab) renderQuickTabPopover();
-  else renderQuickModelPopover();
+  popover.hidden = false;
+  trigger?.setAttribute?.("aria-expanded", "true");
+  if (kind === "tab") {
+    renderQuickTabPopover();
+  } else if (kind === "model") {
+    modelMenuKey = "";
+    renderQuickModelPopover();
+    placeComposerPopup(popover);
+    const options = modelOptions().filter((node) => !node.disabled);
+    (options.find((node) => node.getAttribute("aria-selected") === "true") ?? options[0] ?? popover).focus?.();
+  } else {
+    renderContext();
+    placeComposerPopup(popover, trigger);
+    popover.focus?.();
+    void refreshUsage();
+  }
 }
 
 function renderDrawers() {
   const settingsOpen = !settingsCollapsed;
   if (settingsOpen) closeQuickPopovers();
   els.settingsBody.hidden = !settingsOpen;
-  els.toggleSettings?.setAttribute("aria-expanded", String(settingsOpen));
   els.openSettings?.setAttribute("aria-expanded", String(settingsOpen));
   renderPairToggleLabel();
+  renderSetup();
+}
+
+// ------------------------------------------------------------- first-time setup
+
+/** The one step the panel is asking for, or "" for the everyday view. */
+function setupStep() {
+  if (!els.pairForm.hidden) return "connect";
+  if (!setupMode) return "";
+  if (!config.paired || !bridgeReady) return "waiting";
+  if (target.targetState !== "ready") return "tab";
+  if (!currentSession()) return "chat";
+  if (!currentModel() && models.length) return "model";
+  return "";
+}
+
+function finishSetup() {
+  setupMode = false;
+  void chrome.storage?.local?.set?.({ setupPending: false })?.catch?.(() => {});
+}
+
+function setupButtons(container, items) {
+  container.replaceChildren(...items.map(([attribute, value, label, detail]) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "setup-option";
+    button.setAttribute(attribute, value);
+    const main = document.createElement("bdi");
+    main.textContent = label;
+    button.append(main);
+    if (detail) {
+      const sub = document.createElement("span");
+      sub.className = "quick-popover-item-sub";
+      sub.textContent = detail;
+      button.append(sub);
+    }
+    return button;
+  }));
+}
+
+function renderSetup() {
+  if (!els.setupView) return;
+  // Everything is confirmed: leave the guide for good.
+  if (setupMode && els.pairForm.hidden && catalogLoaded && config.paired && bridgeReady
+    && target.targetState === "ready" && currentModel()) finishSetup();
+  const step = settingsCollapsed ? setupStep() : "";
+  els.setupView.hidden = !step;
+  if (els.contextShell) els.contextShell.hidden = Boolean(step);
+  if (els.composer) els.composer.hidden = Boolean(step);
+  if (!step) return;
+  closeQuickPopovers();
+  const number = { connect: 1, waiting: 1, tab: 2, chat: 3 }[step];
+  els.setupProgress.hidden = !number || !setupMode;
+  els.setupProgress.textContent = number ? t("setupStep", { n: number }) : "";
+  const [title, text] = ({
+    connect: ["setupConnectTitle", "setupConnectText"],
+    waiting: ["setupConnectTitle", "setupWaitingText"],
+    tab: ["setupTabTitle", "setupTabText"],
+    chat: ["setupChatTitle", catalogLoaded ? "setupChatText" : "setupLoading"],
+    model: ["setupModelTitle", "setupModelText"],
+  })[step];
+  els.setupTitle.textContent = t(title);
+  els.setupText.textContent = t(text);
+  els.setupTabStep.hidden = step !== "tab";
+  els.setupChatStep.hidden = step !== "chat" || !catalogLoaded;
+  els.setupModelStep.hidden = step !== "model";
+  els.setupBack.hidden = step !== "waiting" && !(step === "connect" && config.paired);
+  els.setupBack.textContent = t(step === "waiting" ? "setupChangeConnection" : "back");
+  const error = step === "waiting" ? bridgeIssue : step === "tab" ? targetError : "";
+  els.setupError.textContent = error;
+  els.setupError.hidden = !error;
+
+  const key = JSON.stringify([step, sessions.map((row) => [row.id, row.title]), models.map(modelKey), currentUiLang()]);
+  if (key === setupListKey) return;
+  setupListKey = key;
+  if (step === "chat") {
+    els.setupChatOr.hidden = !sessions.length;
+    setupButtons(els.setupChatList, sessions.map((row) => ["data-session", row.id, row.title?.trim() || t("untitledConversation")]));
+  }
+  if (step === "model") {
+    setupButtons(els.setupModelList, models.map((row) => ["data-model-key", modelKey(row), row.label || row.model, row.providerLabel || row.provider]));
+  }
 }
 
 function setTokenVisible(visible) {
@@ -356,41 +662,33 @@ function setTokenVisible(visible) {
   els.toggleTokenVis.setAttribute("aria-label", visible ? "Hide token" : "Show token");
 }
 
-function setPairOpen(open, { focusToggle = true, autoCloseSettings = false } = {}) {
+function setPairOpen(open, { focusToggle = true } = {}) {
   const returnFocus = !open && focusToggle && els.pairForm.contains?.(document.activeElement);
   els.pairForm.hidden = !open;
   if (open) {
-    if (settingsCollapsed) {
-      settingsCollapsed = false;
-      settingsOpenedForPair = true;
-    }
-    els.token.placeholder = config.paired ? "Paste a new token to replace the saved one" : "Paste hex token or bridge JSON";
+    settingsCollapsed = true;
+    els.token.placeholder = config.paired ? "Paste a new token to replace the saved one" : "Paste the token";
   } else {
     els.token.value = "";
+    els.bridgeJson.value = "";
     setTokenVisible(false);
     pairAwaitingConnection = false;
     setPairMsg("");
-    if (autoCloseSettings && settingsOpenedForPair) {
-      settingsCollapsed = true;
-      settingsOpenedForPair = false;
-    }
   }
   renderDrawers();
-  if (open) els.pairForm.scrollIntoView?.({ block: "nearest" });
-  if (returnFocus && !els.settingsBody.hidden) els.togglePair?.focus?.();
+  if (returnFocus) els.openSettings?.focus?.();
 }
 
 function setSettingsCollapsed(collapsed) {
   settingsCollapsed = collapsed;
-  if (collapsed) {
-    settingsOpenedForPair = false;
-    if (!els.pairForm.hidden) {
-      els.pairForm.hidden = true;
-      els.token.value = "";
-      setTokenVisible(false);
-      pairAwaitingConnection = false;
-      setPairMsg("");
-    }
+  // Settings replaces an open connection form; it is reachable from there again.
+  if (!collapsed && !els.pairForm.hidden && config.paired) {
+    els.pairForm.hidden = true;
+    els.token.value = "";
+    els.bridgeJson.value = "";
+    setTokenVisible(false);
+    pairAwaitingConnection = false;
+    setPairMsg("");
   }
   renderDrawers();
 }
@@ -415,14 +713,15 @@ function openSetupDestination() {
   if (!setupDestination) return;
   if (setupDestination === "pair") {
     setPairOpen(true);
-    els.token.focus?.();
+    els.bridgeJson.focus?.();
     return;
   }
-  settingsOpenedForPair = false;
-  setSettingsCollapsed(false);
-  const field = els[setupDestination];
-  const fallback = els.openSettings || els.toggleSettings;
-  (field.disabled ? fallback : field).focus?.();
+  if (setupDestination === "quickModelBtn" || setupDestination === "quickTabBtn") {
+    const kind = setupDestination === "quickTabBtn" ? "tab" : "model";
+    if ((kind === "tab" ? els.quickTabPopover : els.quickModelPopover).hidden) toggleQuickPopover(kind);
+    return;
+  }
+  els[setupDestination].focus?.();
 }
 
 function applyTheme(theme) {
@@ -537,11 +836,13 @@ function applyLanguage(pref, { save = false, rerender = true } = {}) {
     renderPairToggleLabel();
     renderTarget();
     renderCatalog();
-    renderTaskCard();
+    renderWork();
     updateChatToolbar();
     renderSyncStatus();
     renderQuickTabPopover();
     renderQuickModelPopover();
+    setupListKey = otherTasksKey = elsewhereKey = "";
+    renderSetup();
   }
   if (save) void chrome.storage?.local?.set?.({ uiLang: uiLangPref })?.catch?.(() => {});
 }
@@ -622,12 +923,12 @@ function applyPastedBridgeJson(raw) {
 async function loadConfig() {
   // Direction is fixed to Auto by the panel markup. Ignore legacy manual choices.
   const stored = await chrome.storage.local.get([
-    "origin", "token", "uiTheme", "uiLang", "settingsCollapsed", "showThinking",
+    "origin", "token", "uiTheme", "uiLang", "setupPending", "showThinking",
     "cursorTheme", "customCss", "customCssEnabled", "screenshotAuto", "readOnlyMode",
     "allowPasswordFields", "blockedDomains",
   ]);
   const {
-    origin, token, uiTheme: savedTheme, uiLang: savedLang, settingsCollapsed: savedCollapsed,
+    origin, token, uiTheme: savedTheme, uiLang: savedLang, setupPending,
     showThinking: savedThinking, cursorTheme: savedCursorTheme, customCss: savedCustomCss,
     customCssEnabled: savedCssEnabled, screenshotAuto: savedShotAuto, readOnlyMode: savedReadOnly,
     allowPasswordFields: savedAllowPwd, blockedDomains: savedDomains,
@@ -650,8 +951,13 @@ async function loadConfig() {
     if (els.blockedDomainsInput) els.blockedDomainsInput.value = blockedDomainsText;
   }
   applyLanguage(savedLang === "en" || savedLang === "ar" ? savedLang : "", { rerender: false });
-  if (typeof savedCollapsed === "boolean") setSettingsCollapsed(savedCollapsed);
-  else renderDrawers();
+  // The panel always opens on the conversation. Setup shows until it was finished once.
+  setupMode = !config.paired || setupPending === true;
+  if (els.extensionVersion) {
+    const version = chrome.runtime?.getManifest?.().version;
+    els.extensionVersion.textContent = version ? t("extensionVersion", { v: version }) : "";
+  }
+  renderDrawers();
   setShowThinking(savedThinking === true);
 }
 
@@ -668,9 +974,13 @@ async function savePair() {
     setPairMsg("Wait until DSH receives the pending message before changing the pairing.", true);
     return;
   }
-  const parsedToken = tryParseBridgeJson(els.token.value);
-  const parsedOrigin = tryParseBridgeJson(els.origin.value);
-  const parsed = parsedToken || parsedOrigin;
+  const pastedText = els.bridgeJson.value.trim();
+  const pasted = tryParseBridgeJson(pastedText);
+  if (pastedText && !pasted) {
+    setPairMsg(t("pasteInvalid"), true);
+    return;
+  }
+  const parsed = pasted || tryParseBridgeJson(els.token.value) || tryParseBridgeJson(els.origin.value);
   if (parsed) {
     els.origin.value = parsed.origin;
     els.token.value = parsed.token;
@@ -687,8 +997,7 @@ async function savePair() {
     return;
   }
   pairAwaitingConnection = false;
-  if (els.pairForm.contains(document.activeElement)) els.togglePair.focus();
-  els.save.disabled = els.origin.disabled = els.token.disabled = els.toggleTokenVis.disabled = true;
+  els.save.disabled = els.saveManual.disabled = els.bridgeJson.disabled = els.origin.disabled = els.token.disabled = els.toggleTokenVis.disabled = true;
   setPairMsg("Connecting to the local DSH bridge…");
   updateComposer();
   try {
@@ -698,6 +1007,7 @@ async function savePair() {
       chatRequest?.abort();
       catalogRequest?.abort();
       chats.clear();
+      usage = null;
       liveElements.clear();
       tailThinkingEl = null;
       tailThinkingRows = [];
@@ -711,6 +1021,9 @@ async function savePair() {
       sessions = [];
       models = [];
       sessionTasks = [];
+      work = null;
+      everConnected = false;
+      dismissedOutcomes.clear();
       browserActionActivity = null;
       sessionId = "";
       preferredSessionId = "";
@@ -721,13 +1034,18 @@ async function savePair() {
       setSendStatus("");
       bridgeUnavailable("idle", "Connecting…");
       renderChat();
-      renderTaskCard();
       renderCatalog();
+    }
+    // Connecting for the first time: remember that setup is still under way.
+    if (!config.paired) {
+      setupMode = true;
+      void chrome.storage?.local?.set?.({ setupPending: true })?.catch?.(() => {});
     }
     config = { origin, token, paired: true };
     renderPairToggleLabel();
     els.origin.value = origin;
     els.token.value = "";
+    els.bridgeJson.value = "";
     setTokenVisible(false);
     els.token.placeholder = "Paste a new token to replace the saved one";
     pairAwaitingConnection = !els.pairForm.hidden;
@@ -735,7 +1053,7 @@ async function savePair() {
   } catch (error) {
     setPairMsg(messageOf(error), true);
   } finally {
-    els.save.disabled = els.origin.disabled = els.token.disabled = els.toggleTokenVis.disabled = false;
+    els.save.disabled = els.saveManual.disabled = els.bridgeJson.disabled = els.origin.disabled = els.token.disabled = els.toggleTokenVis.disabled = false;
     updateComposer();
   }
   void refreshBridge();
@@ -804,10 +1122,6 @@ function hostOf(url) {
 function renderSummary() {
   const { tab, targetState } = target;
   const session = currentSession();
-  const destination = session ? (session.title?.trim() || t("untitledConversation")) : "";
-  els.composerDestination.hidden = !session;
-  els.composerSessionTitle.textContent = destination;
-  els.composerSessionTitle.title = destination;
 
   const host = targetState === "ready" ? hostOf(tab?.url) : "";
   const tabLabel = targetState === "ready" ? (tab?.title?.trim() || host || t("untitledTab")) : ({
@@ -827,10 +1141,11 @@ function renderSummary() {
 
   const model = currentModel();
   const effort = activeEffortOf(model);
-  const base = model?.label || model?.model || session?.selection?.model || t("noModel");
-  const modelLabel = effort ? `${base} · ${effort.name || effort.id}` : base;
-  els.summaryModelText.textContent = modelLabel;
-  els.summaryModelText.title = modelLabel;
+  const name = model?.label || model?.model || session?.selection?.model || t("noModel");
+  const detail = effort ? `${name} · ${effort.name || effort.id}` : name;
+  els.composerModelName.textContent = name;
+  els.quickModelBtn.title = detail;
+  els.quickModelBtn.setAttribute("aria-label", `${t("model")}: ${detail}`);
 }
 
 function renderTarget() {
@@ -875,8 +1190,7 @@ function renderTarget() {
   if (els.targetStatus.textContent !== status) els.targetStatus.textContent = status;
   toggleClass(els.targetStatus, "is-error", Boolean(targetError || targetDelayed || targetState === "closed" || targetState === "unsupported"));
   els.targetStatus.title = targetState === "ready" ? tab.url : "";
-  els.activate.hidden = targetDelayed || targetState !== "ready" || tab.active;
-  if (els.summaryActivate) els.summaryActivate.hidden = els.activate.hidden;
+  els.summaryActivate.hidden = targetDelayed || targetState !== "ready" || tab.active;
   if (els.mouseNotice && els.mouseNoticeText) {
     const mm = target.mouseMode;
     const notice = mm?.needsStop
@@ -968,7 +1282,7 @@ async function updateTarget(type, tabId) {
   }
   if (type === "target-set" || type === "target-activate") prepareTargetPanel(tabId);
   const focused = document.activeElement;
-  if (focused === els.activate || focused === els.pinActive || focused === els.target) els.toggleSettings.focus?.();
+  if (focused === els.summaryActivate || focused === els.pinActive || focused === els.target) els.quickTabBtn.focus?.();
   ++targetRefresh;
   targetPending = true;
   targetError = "";
@@ -1017,40 +1331,16 @@ function activeEffortOf(model, selection = currentSession()?.selection) {
   return (fallback && list.find((item) => item.id === fallback)) || list[0] || null;
 }
 
-function renderEffort() {
-  if (!els.effortRow || !els.effortPills) return;
-  const session = currentSession();
-  const model = currentModel();
-  const efforts = effortsOf(model);
-  els.effortRow.hidden = efforts.length === 0;
-  const defaultId = model?.reasoning?.defaultEffort;
-  const choices = efforts.map(({ id, name, description }) => [id, name || id,
-    `${description || name || id}${id === defaultId ? " (default)" : ""}`]);
-  const key = JSON.stringify(choices);
-  if (key !== effortKey) {
-    effortButtons = choices.map(([id, label, title]) => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = label;
-      button.title = title;
-      button.setAttribute("data-effort", id);
-      return button;
-    });
-    els.effortPills.replaceChildren(...effortButtons);
-    effortKey = key;
-  }
-  const busy = Boolean(session?.busy || (sessionId && chats.get(sessionId)?.pending));
-  const disabled = !bridgeReady || catalogDelayed || !session || busy || sendPending || modelPending || newSessionPending || stopPending;
-  const active = activeEffortOf(model, session?.selection);
-  effortButtons.forEach((button, i) => {
-    const isActive = active?.id === efforts[i].id;
-    const className = `effort-pill${isActive ? " active" : ""}`;
-    if (button.className !== className) {
-      button.className = className;
-      button.setAttribute("aria-pressed", String(isActive));
-    }
-    if (button.disabled !== disabled) button.disabled = disabled;
-  });
+/** The Host's snapshot of the open conversation, if one has arrived. */
+function currentWork() {
+  return work && work.sessionId === sessionId ? work.data : null;
+}
+
+function conversationBusy() {
+  if (!sessionId) return false;
+  const snapshot = currentWork();
+  const turnActive = snapshot ? Boolean(snapshot.turn) : Boolean(currentSession()?.busy);
+  return turnActive || Boolean(chats.get(sessionId)?.pending);
 }
 
 function activeChat(id = sessionId) {
@@ -1058,217 +1348,222 @@ function activeChat(id = sessionId) {
   return chats.get(id);
 }
 
-function taskUiStrings() {
-  const isArabic = currentUiLang() === "ar";
-  if (isArabic) {
-    return {
-      pause: "إيقاف",
-      resume: "استئناف",
-      cancel: "إلغاء",
-      dismiss: "إخفاء",
-      checkNow: "افحص الآن",
-      checking: "جارٍ الفحص…",
-      intervalLabel: "مدة الانتظار:",
-      setInterval: "تطبيق",
-      waitingLabel: "ينتظر:",
-      verifiedLabel: "آخر تحقق:",
-      nextLabel: "الفحص القادم:",
-      waitingForTab: "بانتظار التبويب",
-      statuses: {
-        running: "قيد التنفيذ",
-        waiting: "قيد الانتظار",
-        waiting_for_tab: "بانتظار التبويب",
-        paused: "متوقفة",
-        completed: "مكتملة",
-        failed: "توقفت",
-        cancelled: "ملغاة",
-      },
-    };
-  }
-  return {
-    pause: "Pause",
-    resume: "Resume",
-    cancel: "Cancel",
-    dismiss: "Dismiss",
-    checkNow: "Check now",
-    checking: "Checking…",
-    intervalLabel: "Wait:",
-    setInterval: "Set",
-    waitingLabel: "Waiting:",
-    verifiedLabel: "Last verified:",
-    nextLabel: "Next check:",
-    waitingForTab: "Waiting for tab",
-    statuses: {
-      running: "Running",
-      waiting: "Waiting",
-      waiting_for_tab: "Waiting for tab",
-      paused: "Paused",
-      completed: "Completed",
-      failed: "Stopped",
-      cancelled: "Cancelled",
-    },
-  };
+// ------------------------------------------------------------------ work status
+
+function focusedTask() {
+  return pickTask(sessionTasks, { focusedId: focusedTaskId, dismissed: dismissedTasks });
 }
 
-function stopTaskCountdown() {
-  if (taskCountdownTimer !== null) {
-    clearTimeout(taskCountdownTimer);
-    taskCountdownTimer = null;
-  }
-}
+const TASK_STATUS_KEYS = {
+  running: "taskStatusRunning", waiting: "taskStatusWaiting", waiting_for_tab: "taskStatusWaitingTab",
+  paused: "taskStatusPaused", completed: "taskStatusCompleted", failed: "taskStatusFailed", cancelled: "taskStatusCancelled",
+};
+const taskStatusLabel = (status) => TASK_STATUS_KEYS[status] ? t(TASK_STATUS_KEYS[status]) : status;
 
-function visibleTask() {
-  const active = sessionTasks.find((t) => ["running", "waiting", "waiting_for_tab", "paused"].includes(t.status));
-  if (active) return active;
-  const recent = sessionTasks[0] ?? null;
-  if (!recent) return null;
-  if (dismissedTasks.get(recent.id) === (recent.updatedAt ?? 0)) return null;
-  return recent;
-}
-
-function updateTaskCountdownText(task, ui = taskUiStrings()) {
-  if (!els.taskNextCheck || !Number.isFinite(task?.nextCheckAt)) return 0;
-  const remainingSec = Math.max(0, Math.ceil((task.nextCheckAt - Date.now()) / 1000));
-  els.taskNextCheck.textContent = remainingSec > 0
-    ? `${formatTime(task.nextCheckAt)} (${remainingSec}s)`
-    : ui.checking;
-  return remainingSec;
-}
-
-function renderTaskCard() {
+/** The collapsed details of the task the status area is speaking for. */
+function renderTaskDetails(current) {
   if (!els.taskCard) return;
-  stopTaskCountdown();
-  const current = visibleTask();
   if (!current || !sessionId) {
     els.taskCard.hidden = true;
     return;
   }
-  const ui = taskUiStrings();
   els.taskCard.hidden = false;
   const badgeClass = current.status === "waiting" || current.status === "waiting_for_tab" ? "is-waiting"
     : current.status === "paused" ? "is-paused"
       : current.status === "completed" ? "is-completed"
         : current.status === "failed" || current.status === "cancelled" ? "is-failed" : "";
-  if (els.taskStatusBadge) {
-    els.taskStatusBadge.className = `task-status-badge${badgeClass ? ` ${badgeClass}` : ""}`;
-    els.taskStatusBadge.textContent = ui.statuses[current.status] ?? current.status;
-  }
-  if (els.taskStep) {
-    els.taskStep.textContent = current.step || current.id;
-    els.taskStep.title = `${current.id} — ${current.step || ""}`;
-  }
-  if (els.taskWaitingLabel) els.taskWaitingLabel.textContent = ui.waitingLabel;
-  if (els.taskVerifiedLabel) els.taskVerifiedLabel.textContent = ui.verifiedLabel;
-  if (els.taskNextLabel) els.taskNextLabel.textContent = ui.nextLabel;
-  const localizedByCode = current.waitingForCode === "waiting_for_tab" ? t("waitingForTab")
-    : current.waitingForCode === "needs_user" ? t("waitingForUser")
-      : current.waitingForCode === "turn_interrupted" ? t("turnInterrupted")
-        : current.waitingForCode === "reconciling_restart" ? t("reconcilingRestart")
-          : "";
-  const waitingText = localizedByCode || (current.status === "waiting_for_tab"
-    ? (current.waitingFor || ui.waitingForTab)
-    : (current.waitingFor || ""));
-  if (els.taskWaitingRow && els.taskWaitingFor) {
-    els.taskWaitingRow.hidden = !waitingText;
-    els.taskWaitingFor.textContent = waitingText;
-  }
-  if (els.taskVerifiedRow && els.taskLastVerified) {
-    const verified = current.lastVerified || current.stopReason || "";
-    els.taskVerifiedRow.hidden = !verified;
-    els.taskLastVerified.textContent = verified;
-  }
+  els.taskStatusBadge.className = `task-status-badge${badgeClass ? ` ${badgeClass}` : ""}`;
+  els.taskStatusBadge.textContent = taskStatusLabel(current.status);
+  els.taskStep.textContent = current.step || current.id;
+  els.taskStep.title = `${current.id} — ${current.step || ""}`;
+  els.taskWaitingLabel.textContent = t("taskWaitingLabel");
+  els.taskVerifiedLabel.textContent = t("taskVerifiedLabel");
+  els.taskNextLabel.textContent = t("taskNextLabel");
+  const waitingText = taskWaitingText(t, current);
+  els.taskWaitingRow.hidden = !waitingText;
+  els.taskWaitingFor.textContent = waitingText;
+  const verified = current.lastVerified || current.stopReason || "";
+  els.taskVerifiedRow.hidden = !verified;
+  els.taskLastVerified.textContent = verified;
   const isWaiting = ["waiting", "waiting_for_tab"].includes(current.status);
-  if (els.taskNextRow && els.taskNextCheck) {
-    const hasNext = Number.isFinite(current.nextCheckAt) && isWaiting;
-    els.taskNextRow.hidden = !hasNext;
-    if (hasNext) {
-      const remaining = updateTaskCountdownText(current, ui);
-      if (isRealDom()) {
-        let zeroRetries = 0;
-        const tick = () => {
-          const live = visibleTask();
-          if (!live || live.id !== current.id || !["waiting", "waiting_for_tab"].includes(live.status) || !Number.isFinite(live.nextCheckAt)) {
-            stopTaskCountdown();
-            return;
-          }
-          const left = updateTaskCountdownText(live, ui);
-          if (left <= 0) {
-            // Refresh shortly after 0s, then re-poll with gentle backoff while the check finishes.
-            const delay = zeroRetries === 0 ? 700 : Math.min(5_000, 1_500 * zeroRetries);
-            zeroRetries += 1;
-            taskCountdownTimer = setTimeout(() => {
-              void refreshTasks();
-              void pollChat();
-              if (zeroRetries < 6) tick();
-            }, delay);
-            return;
-          }
-          zeroRetries = 0;
-          taskCountdownTimer = setTimeout(tick, 1_000);
-        };
-        taskCountdownTimer = setTimeout(tick, remaining > 0 ? 1_000 : 700);
+  const hasNext = isWaiting && Number.isFinite(current.nextCheckAt);
+  els.taskNextRow.hidden = !hasNext;
+  if (hasNext) {
+    const left = current.nextCheckAt - Date.now();
+    els.taskNextCheck.textContent = left > 0 ? `${formatTime(current.nextCheckAt)} (${formatDuration(left)})` : t("workChecking");
+  }
+  els.taskIntervalRow.hidden = !["waiting", "waiting_for_tab", "paused"].includes(current.status);
+  els.taskIntervalLabel.textContent = t("checkEvery");
+  els.taskIntervalSet.textContent = t("setInterval");
+  els.taskIntervalSet.disabled = els.taskIntervalInput.disabled = taskActionPending || !bridgeReady;
+  const activeMs = Number(current.currentIntervalMs || current.checkIntervalMs || 0);
+  if (document.activeElement !== els.taskIntervalInput && activeMs > 0) {
+    els.taskIntervalInput.placeholder = `${Math.round(activeMs / 1000)}s`;
+  }
+  for (const pill of els.taskIntervalPills?.querySelectorAll?.(".task-interval-pill") ?? []) {
+    const ms = Number(pill.getAttribute?.("data-ms"));
+    toggleClass(pill, "active", ms === activeMs);
+    pill.setAttribute?.("aria-pressed", String(ms === activeMs));
+    pill.disabled = taskActionPending || !bridgeReady;
+  }
+}
+
+function linkButtons(container, items) {
+  container.replaceChildren(...items.map(([attribute, value, label]) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "work-link";
+    button.setAttribute(attribute, value);
+    button.textContent = label;
+    return button;
+  }));
+}
+
+/** Active work must not hide behind the task or conversation being shown. */
+function renderOtherWork(current) {
+  const others = current ? sessionTasks.filter((task) => task.id !== current.id && ["running", "waiting", "waiting_for_tab", "paused"].includes(task.status)) : [];
+  const taskKey = JSON.stringify(others.map((task) => [task.id, task.status, task.step]));
+  if (els.taskOthers && taskKey !== otherTasksKey) {
+    otherTasksKey = taskKey;
+    linkButtons(els.taskOthers, others.map((task) => ["data-task", task.id, `${taskStatusLabel(task.status)} · ${task.step || task.id}`]));
+  }
+  const elsewhere = bridgeReady ? currentWork()?.elsewhere ?? [] : [];
+  const rows = elsewhere.slice(0, 3).map((item) => {
+    const title = sessions.find((row) => row.id === item.sessionId)?.title?.trim() || t("untitledConversation");
+    const key = item.state === "input" ? "workElsewhereInput" : item.state === "waiting" ? "workElsewhereWaiting" : "workElsewhereWorking";
+    return ["data-session", item.sessionId, t(key, { title })];
+  });
+  const key = JSON.stringify(rows);
+  if (els.workElsewhere && key !== elsewhereKey) {
+    elsewhereKey = key;
+    linkButtons(els.workElsewhere, rows);
+  }
+  return rows.length > 0;
+}
+
+/** The browser action for the pinned tab, as published by the extension worker. */
+function targetAction() {
+  const active = browserActionActivity;
+  if (!active?.active || typeof active.status !== "string") return null;
+  return !target.targetTabId || !active.tabId || active.tabId === target.targetTabId ? active : null;
+}
+
+function workView() {
+  const id = sessionId;
+  const stopDeadline = stopConfirmations.get(id);
+  const awaitingStop = stopDeadline !== undefined && Date.now() < stopDeadline;
+  const lastKnown = currentWork();
+  // While disconnected an old snapshot only says that work was running.
+  const snapshot = bridgeReady ? lastKnown : null;
+  return deriveWork({
+    t,
+    now: Date.now(),
+    paired: config.paired,
+    connected: bridgeReady,
+    connectionLost: everConnected || Boolean(bridgeIssue),
+    hasConversation: Boolean(sessionId),
+    snapshot,
+    stale: Boolean(snapshot) && Date.now() - work.receivedAt > STALE_AFTER_MS,
+    task: focusedTask(),
+    action: targetAction(),
+    sendPending,
+    capturing: sendCapturing,
+    failedSend: Boolean(lastFailedPrompt),
+    stopPending,
+    awaitingStop,
+    stopUnconfirmed: stopDeadline !== undefined && !awaitingStop,
+    taskPending: taskAction,
+    awaitingReply: Boolean(id && chats.get(id)?.pending),
+    sessionBusy: Boolean(currentSession()?.busy) || (!bridgeReady && Boolean(lastKnown?.turn)),
+    creatingSession: newSessionPending || Boolean(preferredSessionId),
+    switchingModel: modelPending,
+    dismissedOutcomeAt: dismissedOutcomes.get(id) ?? 0,
+  });
+}
+
+function show(element, visible, disabled = false) {
+  if (!element) return;
+  element.hidden = !visible;
+  element.disabled = Boolean(disabled);
+}
+
+function renderWork() {
+  if (!els.workStatus) return;
+  clearTimeout(workTimer);
+  workTimer = null;
+  const view = workView();
+  const task = view ? focusedTask() : null;
+  renderTaskDetails(task);
+  const elsewhere = renderOtherWork(task);
+  // Errors and delays stay visible even when there is no work state to name.
+  els.workStatus.hidden = !view && !els.sendStatus.textContent && !els.syncStatus.textContent && !elsewhere;
+  els.workStatus.setAttribute("data-state", view?.state ?? "none");
+  toggleClass(els.workStatus, "is-active", Boolean(view?.animate));
+  const title = view?.title ?? "";
+  const detail = view?.detail ?? "";
+  if (els.workTitle.textContent !== title) els.workTitle.textContent = title;
+  if (els.workDetail.textContent !== detail) els.workDetail.textContent = detail;
+  els.workDetail.hidden = !detail;
+  // Announced on change only; the ticking times are left out.
+  const announce = view && view.state !== "ready" ? `${title}. ${detail}` : "";
+  if (els.workAnnounce.textContent !== announce) els.workAnnounce.textContent = announce;
+  const meta = view ? [view.note, workTimes(t, view, Date.now())].filter(Boolean).join(" · ") : "";
+  if (els.workMeta.textContent !== meta) els.workMeta.textContent = meta;
+  els.workMeta.hidden = !meta;
+  els.workTime.textContent = view?.startedAt ? formatDuration(Date.now() - view.startedAt) : "";
+
+  const controls = view?.controls ?? {};
+  const stopDeadline = stopConfirmations.get(sessionId);
+  const canStop = Boolean(controls.stop) && bridgeReady && Boolean(currentSession()) && !sendPending && !els.save.disabled;
+  const stopHadFocus = !canStop && document.activeElement === els.stop;
+  show(els.stop, canStop, stopPending || (stopDeadline !== undefined && Date.now() < stopDeadline));
+  // A task's own turn has Pause and Cancel instead of Stop; Send waits either way.
+  els.send.hidden = canStop;
+  if (stopHadFocus) els.input.focus?.();
+  show(els.activityStop, Boolean(controls.actionStop), stopPending);
+  const taskLocked = taskActionPending || !bridgeReady;
+  show(els.taskPause, Boolean(controls.pause), taskLocked);
+  show(els.taskResume, Boolean(controls.resume), taskLocked);
+  show(els.taskCancel, Boolean(controls.cancel), taskLocked);
+  show(els.taskCheckNow, Boolean(controls.checkNow), taskLocked);
+  show(els.taskDismiss, Boolean(controls.dismissTask), taskActionPending);
+  show(els.workDismiss, Boolean(controls.dismiss));
+  show(els.retrySend, Boolean(controls.retry) && !sendPending);
+  els.taskPause.textContent = t("pauseTask");
+  els.taskResume.textContent = t("resumeTask");
+  els.taskCancel.textContent = t("cancelTask");
+  els.taskCheckNow.textContent = t("checkNow");
+  els.taskDismiss.textContent = t("dismiss");
+
+  // Keep times moving, and fetch again when a scheduled check is due.
+  const ticking = view && (view.startedAt || view.nextCheckAt || view.checkedAt || view.activityAt);
+  if (ticking && isRealDom()) {
+    workTimer = setTimeout(() => {
+      if (view.nextCheckAt && view.nextCheckAt <= Date.now() && Date.now() - workDueRefresh > 2_000) {
+        workDueRefresh = Date.now();
+        void refreshTasks();
+        void pollChat();
       }
-    }
-  }
-  if (els.taskCheckNow) {
-    els.taskCheckNow.textContent = ui.checkNow;
-    els.taskCheckNow.hidden = !isWaiting;
-    els.taskCheckNow.disabled = taskActionPending || !bridgeReady;
-  }
-  const canAdjustWait = ["waiting", "waiting_for_tab", "paused"].includes(current.status);
-  if (els.taskIntervalRow) {
-    els.taskIntervalRow.hidden = !canAdjustWait;
-    if (els.taskIntervalLabel) els.taskIntervalLabel.textContent = ui.intervalLabel;
-    if (els.taskIntervalSet) {
-      els.taskIntervalSet.textContent = ui.setInterval;
-      els.taskIntervalSet.disabled = taskActionPending || !bridgeReady;
-    }
-    const activeMs = Number(current.currentIntervalMs || current.checkIntervalMs || 0);
-    if (els.taskIntervalInput) {
-      els.taskIntervalInput.disabled = taskActionPending || !bridgeReady;
-      if (document.activeElement !== els.taskIntervalInput && activeMs > 0) {
-        els.taskIntervalInput.placeholder = `${Math.round(activeMs / 1000)}s`;
-      }
-    }
-    for (const pill of els.taskIntervalPills?.querySelectorAll?.(".task-interval-pill") ?? []) {
-      const ms = Number(pill.getAttribute?.("data-ms"));
-      const active = ms === activeMs;
-      toggleClass(pill, "active", active);
-      pill.setAttribute?.("aria-pressed", String(active));
-      pill.disabled = taskActionPending || !bridgeReady;
-    }
-  }
-  const isTerminal = ["completed", "failed", "cancelled"].includes(current.status);
-  const canPause = ["running", "waiting", "waiting_for_tab"].includes(current.status);
-  const canResume = ["paused", "failed", "waiting_for_tab"].includes(current.status);
-  const canCancel = !["completed", "cancelled"].includes(current.status);
-  if (els.taskPause) {
-    els.taskPause.textContent = ui.pause;
-    els.taskPause.hidden = !canPause;
-    els.taskPause.disabled = taskActionPending || !bridgeReady;
-  }
-  if (els.taskResume) {
-    els.taskResume.textContent = ui.resume;
-    els.taskResume.hidden = !canResume;
-    els.taskResume.disabled = taskActionPending || !bridgeReady;
-  }
-  if (els.taskCancel) {
-    els.taskCancel.textContent = ui.cancel;
-    els.taskCancel.hidden = !canCancel;
-    els.taskCancel.disabled = taskActionPending || !bridgeReady;
-  }
-  if (els.taskDismiss) {
-    els.taskDismiss.textContent = ui.dismiss;
-    els.taskDismiss.hidden = !isTerminal;
-    els.taskDismiss.disabled = taskActionPending;
+      renderWork();
+    }, 1_000);
   }
 }
 
 function dismissTaskCard() {
-  const current = visibleTask();
+  const current = focusedTask();
   if (!current || !["completed", "failed", "cancelled"].includes(current.status)) return;
   dismissedTasks.set(current.id, current.updatedAt ?? 0);
-  renderTaskCard();
+  // The reply that finished the task is the same news.
+  const last = currentWork()?.last;
+  if (last) dismissedOutcomes.set(sessionId, last.at);
+  renderWork();
+}
+
+function dismissOutcome() {
+  const view = workView();
+  if (!view?.outcomeAt) return;
+  dismissedOutcomes.set(sessionId, view.outcomeAt);
+  renderWork();
 }
 
 async function hydrateHistory(id) {
@@ -1317,28 +1612,48 @@ async function hydrateHistory(id) {
   }
 }
 
+// One read gives the live reply, its tasks and other busy conversations together,
+// so they can never disagree. Older responses and other conversations are dropped.
 async function refreshTasks() {
-  if (!bridgeReady || !sessionId || !els.taskCard) return;
+  if (!bridgeReady || !sessionId) return;
   const targetSessionId = sessionId;
   const revision = configRevision;
+  const sequence = ++workSequence;
+  const current = () => revision === configRevision && sessionId === targetSessionId && sequence === workSequence;
+  let tasks = null;
   try {
-    const result = await api(`/tasks?sessionId=${encodeURIComponent(targetSessionId)}`, { timeoutMs: STATE_TIMEOUT_MS });
-    if (revision !== configRevision || sessionId !== targetSessionId) return;
-    if (Array.isArray(result.tasks)) {
-      sessionTasks = result.tasks;
-      renderTaskCard();
-      void runtime({ type: "tasks-sync", sessionId: targetSessionId, tasks: sessionTasks }).catch(() => {});
+    const result = await api(`/work?sessionId=${encodeURIComponent(targetSessionId)}`, { timeoutMs: STATE_TIMEOUT_MS });
+    if (!current() || result.sessionId !== targetSessionId) return;
+    work = { sessionId: targetSessionId, data: result, receivedAt: Date.now() };
+    tasks = result.tasks;
+  } catch (error) {
+    if (!current()) return;
+    // An older Host has no /work route: tasks alone, with the catalog's busy flag.
+    if (!/Unknown bridge route/.test(messageOf(error))) {
+      renderWork();
+      return;
     }
-  } catch {
-    // Older Host or mock panel without /tasks route; ignore quietly.
+    try {
+      tasks = (await api(`/tasks?sessionId=${encodeURIComponent(targetSessionId)}`, { timeoutMs: STATE_TIMEOUT_MS })).tasks;
+    } catch {
+      return;
+    }
+    if (!current()) return;
   }
+  if (Array.isArray(tasks)) {
+    sessionTasks = tasks;
+    void runtime({ type: "tasks-sync", sessionId: targetSessionId, tasks }).catch(() => {});
+  }
+  updateComposer();
 }
 
 async function controlTask(action, extraBody = {}) {
-  const current = visibleTask();
+  const current = focusedTask();
   if (!current || taskActionPending || !bridgeReady) return;
   taskActionPending = true;
-  renderTaskCard();
+  // Stays "Stopping…" until the Host confirms the new task state.
+  taskAction = action;
+  renderWork();
   try {
     await api(`/task-${action}`, { body: { taskId: current.id, ...extraBody }, timeoutMs: STOP_TIMEOUT_MS });
     await refreshTasks();
@@ -1347,7 +1662,8 @@ async function controlTask(action, extraBody = {}) {
     setSendStatus(messageOf(error), true);
   } finally {
     taskActionPending = false;
-    renderTaskCard();
+    taskAction = "";
+    renderWork();
   }
 }
 
@@ -1374,40 +1690,29 @@ function selectSession(id) {
   chatDelayed = false;
   sessionId = id;
   sessionTasks = [];
+  focusedTaskId = "";
+  work = null;
+  ++workSequence;
+  lastFailedPrompt = "";
   composingPrompt = false;
   els.input.value = drafts.get(id) ?? "";
   autoResizeInput();
   setSendStatus("");
   renderChat();
   renderSummary();
-  renderTaskCard();
   updateComposer();
   void hydrateHistory(id);
   void pollChat();
   void refreshTasks();
+  void refreshUsage();
 }
 
 function renderCatalog() {
   renderOptions(els.session, [["", sessions.length ? t("chooseConversation") : t("noLiveConversation"), true],
     ...sessions.map((session) => [session.id, `${session.busy ? "● " : ""}${session.title?.trim() || t("untitledConversation")}`])], sessionId);
-  const selection = currentSession()?.selection;
-  const selectedModel = currentModel();
-  const selectedKey = selection ? modelKey(selection) : "";
-  const choices = models.map((model) => [modelKey(model), `${model.label || model.model}${model.vision ? ` · ${t("visionBadge")}` : ""} — ${model.providerLabel || model.provider}`]);
-  if (!selectedModel) choices.unshift([selectedKey, selection ? `Unavailable: ${selection.model}` : t("chooseModel"), true]);
-  renderOptions(els.model, choices, selectedKey);
-  if (els.visionBadge) {
-    if (selectedModel) {
-      els.visionBadge.hidden = false;
-      els.visionBadge.textContent = selectedModel.vision ? t("visionBadge") : (currentUiLang() === "ar" ? "نص فقط" : "Text only");
-      toggleClass(els.visionBadge, "text-only", !selectedModel.vision);
-    } else {
-      els.visionBadge.hidden = true;
-    }
-  }
   renderSummary();
-  renderQuickModelPopover();
   updateComposer();
+  void refreshUsage();
 }
 
 async function refreshCatalog() {
@@ -1433,6 +1738,7 @@ async function refreshCatalog() {
       if (!sessionId && sessions.length === 1) selectSession(sessions[0].id);
     }
     renderCatalog();
+    void refreshTasks();
   } catch {
     if (!controller.signal.aborted) {
       catalogDelayed = true;
@@ -1469,7 +1775,7 @@ async function createSession() {
 async function changeModel(key) {
   const id = sessionId;
   const model = models.find((item) => modelKey(item) === key);
-  if (!id || !model || modelPending || sendPending || stopPending || currentSession()?.busy) return;
+  if (!id || !model || modelPending || sendPending || stopPending || conversationBusy()) return;
   catalogRequest?.abort();
   const revision = configRevision;
   modelPending = true;
@@ -1491,7 +1797,7 @@ async function changeEffort(effortId) {
   const id = sessionId;
   const model = currentModel();
   const chosen = effortsOf(model).find((item) => item.id === effortId);
-  if (!id || !model || !chosen || modelPending || sendPending || stopPending || currentSession()?.busy) return;
+  if (!id || !model || !chosen || modelPending || sendPending || stopPending || conversationBusy()) return;
   if (currentSession()?.selection?.reasoningEffort === chosen.id) return;
   catalogRequest?.abort();
   const revision = configRevision;
@@ -1536,7 +1842,7 @@ async function stopTurn() {
     if (accepted === true) {
       const stillRunning = pendingRequest
         ? chats.get(id)?.pending === pendingRequest
-        : sessions.some((row) => row.id === id && row.busy);
+        : sessionId === id && conversationBusy();
       if (stillRunning) stopConfirmations.set(id, Date.now() + STOP_CONFIRM_MS);
     } else {
       setSendStatus("DSH did not accept the stop request. Check the conversation for its current state.", true);
@@ -1547,6 +1853,7 @@ async function stopTurn() {
     stopPending = false;
     updateComposer();
     void refreshCatalog();
+    void refreshTasks();
     void pollChat();
   }
 }
@@ -1611,6 +1918,9 @@ function ensureSseStream() {
             void pollChat();
           } else if (eventName === "tool_trace" && payload?.sessionId === sessionId && payload?.trace) {
             applyToolTraces(sessionId, [payload.trace], payload.traceSeq);
+            void refreshUsage();
+          } else if (eventName === "work") {
+            if (payload?.sessionId === sessionId) void refreshTasks();
           } else if (eventName === "state") {
             void refreshBridge();
           }
@@ -1642,6 +1952,7 @@ async function refreshBridge({ force = false } = {}) {
       chatRequest?.abort();
       catalogRequest?.abort();
       chats.clear();
+      usage = null;
       liveElements.clear();
       tailThinkingEl = null;
       tailThinkingRows = [];
@@ -1651,13 +1962,14 @@ async function refreshBridge({ force = false } = {}) {
       stopConfirmations.clear();
       dismissedTasks.clear();
       sessionTasks = [];
+      work = null;
+      dismissedOutcomes.clear();
       lastCatalogRevision = 0;
       lastTasksRevision = 0;
       chatDelayed = catalogDelayed = catalogLoaded = false;
       chatCursor = state.chatSeq;
       setSendStatus(t("dshRestarted"));
       renderChat();
-      renderTaskCard();
     }
     chatEpoch = state.chatEpoch;
     chatCursor = state.chatSeq;
@@ -1676,7 +1988,8 @@ async function refreshBridge({ force = false } = {}) {
       : null;
     renderSyncStatus();
     setStatus("ok", t("statusConnected"), t("statusConnected"), "statusConnected");
-    if (pairAwaitingConnection) setPairOpen(false, { autoCloseSettings: true });
+    everConnected = true;
+    if (pairAwaitingConnection) setPairOpen(false);
     updateComposer();
     const nextCatRev = Number.isSafeInteger(state.catalogRevision) ? state.catalogRevision : null;
     const nextTaskRev = Number.isSafeInteger(state.tasksRevision) ? state.tasksRevision : null;
@@ -1686,8 +1999,10 @@ async function refreshBridge({ force = false } = {}) {
     if (nextTaskRev !== null) lastTasksRevision = nextTaskRev;
     if (shouldFetchCatalog) void refreshCatalog();
     void hydrateHistory(sessionId);
-    if (shouldFetchTasks) void refreshTasks();
+    // Work state is cheap and must stay current even when nothing was revised.
+    if (shouldFetchTasks || Date.now() - (work?.receivedAt ?? 0) > 4_000) void refreshTasks();
     void pollChat();
+    void refreshUsage();
     ensureSseStream();
   } catch (error) {
     if (revision === configRevision) {
@@ -2494,8 +2809,7 @@ function renderComposerGuide(hint, destination = "", label = "", isError = false
 function updateComposer() {
   const session = currentSession();
   const model = currentModel();
-  const awaitingReply = Boolean(sessionId && chats.get(sessionId)?.pending);
-  const busy = Boolean(session?.busy || awaitingReply);
+  const busy = Boolean(session) && conversationBusy();
   const targetReady = !targetDelayed && target.targetState === "ready";
   const visionActive = model?.vision === true;
   const autoScreenshot = visionActive && screenshotAutoEnabled && targetReady && target.tab?.active === true;
@@ -2506,8 +2820,7 @@ function updateComposer() {
   const editingContext = controlsLocked || modelPending || newSessionPending || stopPending;
 
   els.target.disabled = controlsLocked || targetPending || target.tabs.length === 0;
-  els.activate.disabled = controlsLocked || targetPending;
-  if (els.summaryActivate) els.summaryActivate.disabled = els.activate.disabled;
+  els.summaryActivate.disabled = controlsLocked || targetPending;
   els.pinActive.disabled = controlsLocked || targetPending;
   els.session.disabled = !bridgeReady || !sessions.length || editingContext;
   els.newSession.disabled = !bridgeReady || catalogDelayed || !catalogLoaded || editingContext || Boolean(preferredSessionId);
@@ -2517,10 +2830,9 @@ function updateComposer() {
     els.screenshotModeBtn.disabled = controlsLocked;
   }
   if (els.readOnlyBtn) els.readOnlyBtn.disabled = controlsLocked;
-  if (els.retrySend) els.retrySend.hidden = !lastFailedPrompt || sendPending || busy;
-  els.model.disabled = !bridgeReady || catalogDelayed || !session || !models.length || busy || editingContext;
   if (els.quickTabBtn) els.quickTabBtn.disabled = controlsLocked || targetPending;
-  if (els.quickModelBtn) els.quickModelBtn.disabled = !bridgeReady || catalogDelayed || !session || !models.length || editingContext;
+  // Stays focusable while a switch is saving; the menu items themselves lock.
+  if (els.quickModelBtn) els.quickModelBtn.disabled = !bridgeReady || catalogDelayed || !session || !models.length;
   els.input.readOnly = !session || controlsLocked;
   els.input.setAttribute("aria-invalid", String(tooLong));
   els.keyboardHint.hidden = els.input.readOnly;
@@ -2538,14 +2850,14 @@ function updateComposer() {
   else if (target.targetState !== "ready") {
     const reason = ({ closed: t("guideTabClosed"), unsupported: t("guideTabUnsupported") })[target.targetState];
     guide = target.tabs.length
-      ? [reason || t("guidePinTab"), "target", t("guideChooseTab")]
+      ? [reason || t("guidePinTab"), "quickTabBtn", t("guideChooseTab")]
       : [targetError || t("guideOpenWeb", { prefix: reason ? `${reason} ` : "" }), "", "", Boolean(targetError)];
   } else if (!catalogLoaded && !catalogDelayed) guide = [t("guideLoadingCatalog")];
   else if (!catalogDelayed && !newSessionPending && !preferredSessionId && !session) guide = sessions.length
     ? [t("guideChooseConv"), "session", t("guideChooseConvBtn")]
-    : [t("guideNoConvs"), "newSession", t("guideSetupConvBtn")];
+    : [t("guideNoConvs"), "quickNewSession", t("guideSetupConvBtn")];
   else if (!catalogDelayed && session && !model) guide = models.length
-    ? [t("guideChooseModel"), "model", t("guideChooseModelBtn")]
+    ? [t("guideChooseModel"), "quickModelBtn", t("guideChooseModelBtn")]
     : [t("guideNoModels")];
   renderComposerGuide(guide[0] ?? "", ...guide.slice(1));
 
@@ -2556,15 +2868,7 @@ function updateComposer() {
     chip.disabled = !canSuggest || els.input.readOnly || composingPrompt || Boolean(els.input.value);
   }
 
-  const canStop = bridgeReady && Boolean(session) && busy && !controlsLocked;
-  const restoreInputFocus = !canStop && document.activeElement === els.stop;
-  els.send.hidden = canStop;
-  els.stop.hidden = !canStop;
   if (!busy) stopConfirmations.delete(sessionId);
-  const stopDeadline = stopConfirmations.get(sessionId);
-  const awaitingStop = stopDeadline !== undefined && Date.now() < stopDeadline;
-  els.stop.disabled = stopPending || awaitingStop || !canStop;
-  if (restoreInputFocus) els.input.focus?.();
 
   els.charCount.hidden = length < 2000;
   if (length >= 2000) {
@@ -2573,34 +2877,11 @@ function updateComposer() {
     toggleClass(els.charCount, "over", tooLong);
   }
 
-  const stopUnconfirmed = stopDeadline !== undefined && !awaitingStop;
-  const activeBrowserAction = browserActionActivity?.active && typeof browserActionActivity.status === "string"
-    && (!target.targetTabId || !browserActionActivity.tabId || browserActionActivity.tabId === target.targetTabId)
-    ? browserActionActivity : null;
-  const activity = stopPending ? t("actStopping")
-    : awaitingStop ? t("actStopRequested")
-    : stopUnconfirmed ? t("actStopUnconfirmed")
-    : sendPending ? (autoScreenshot ? t("actCapturing") : t("actSending"))
-    : activeBrowserAction ? activeBrowserAction.status
-    : newSessionPending ? t("actCreatingSession")
-    : preferredSessionId ? t("actLoadingSession")
-    : modelPending ? t("actUpdatingModel")
-    : awaitingReply ? t("actWaitingReply")
-    : busy ? t("actTurnRunning")
-    : "";
-  const showBrowserAction = Boolean(activeBrowserAction && activity === activeBrowserAction.status);
-  els.activityBar.hidden = !activity || Boolean(els.sendStatus.textContent);
-  toggleClass(els.activityBar, "is-browser-action", showBrowserAction);
-  if (els.activityText.textContent !== activity) {
-    els.activityText.textContent = activity;
-    els.activityText.title = activity;
-  }
-  if (els.activityStop) {
-    els.activityStop.hidden = !showBrowserAction;
-    els.activityStop.disabled = stopPending;
-  }
-  renderEffort();
+  renderQuickModelPopover();
+  renderContext();
   renderSyncStatus();
+  renderWork();
+  renderSetup();
 }
 
 async function send() {
@@ -2617,7 +2898,11 @@ async function send() {
   chatRequest?.abort();
   catalogRequest?.abort();
   sendPending = true;
+  sendCapturing = screenshot === "auto";
   lastFailedPrompt = "";
+  // The previous snapshot describes the previous reply.
+  work = null;
+  ++workSequence;
   setSendStatus("");
   updateComposer();
   try {
@@ -2627,6 +2912,9 @@ async function send() {
     lastSentPrompt = text;
     clearedViewSessions.delete(id);
     chat.pending = result.requestId ?? requestId;
+    // Anything read while the request was in flight predates this reply.
+    work = null;
+    ++workSequence;
     chat.live = [];
     addChatRow(id, { kind: "user", text, screenshot: result.screenshot === true, at: Date.now() });
     els.input.value = "";
@@ -2640,7 +2928,9 @@ async function send() {
   } finally {
     sendPending = false;
     updateComposer();
+    void refreshTasks();
     void pollChat();
+    void refreshUsage();
   }
 }
 
@@ -2681,11 +2971,13 @@ async function pollChat() {
             : row.kind === "task_event" ? "task-event"
               : row.kind === "thinking" ? "thinking" : "assistant";
         if (addChatRow(id, { kind, text: row.text, at: row.at ?? Date.now() })) rowsAdded = true;
-        if (row.kind === "task_event") void refreshTasks();
       }
     }
+    // Any new row can change what is running.
+    if (rows.length) void refreshTasks();
     if (liveChanged && id === sessionId) renderLiveRows();
     updateComposer();
+    if (rows.length || tracesAdded) void refreshUsage();
     // Keep the long poll attached while text is still arriving.
     if (liveChanged || rowsAdded || tracesAdded) setTimeout(() => void pollChat(), 60);
   } catch {
@@ -2698,16 +2990,43 @@ async function pollChat() {
   }
 }
 
+function connectButtonList(container, attribute, handle) {
+  container?.addEventListener("click", (event) => {
+    const value = event.target?.closest?.(`[${attribute}]`)?.getAttribute?.(attribute);
+    if (value) handle(value);
+  });
+}
+function chooseSession(id) {
+  preferredSessionId = "";
+  selectSession(id);
+  renderCatalog();
+}
 els.togglePair.addEventListener("click", () => {
-  setPairOpen(els.pairForm.hidden);
-  if (!els.pairForm.hidden) els.token.focus?.();
+  setPairOpen(true);
+  els.bridgeJson.focus?.();
 });
+els.setupBack?.addEventListener("click", () => {
+  if (els.pairForm.hidden) {
+    setPairOpen(true);
+    els.bridgeJson.focus?.();
+  } else {
+    setPairOpen(false);
+  }
+});
+connectButtonList(els.setupChatList, "data-session", chooseSession);
+connectButtonList(els.workElsewhere, "data-session", chooseSession);
+connectButtonList(els.setupModelList, "data-model-key", (key) => void changeModel(key));
+connectButtonList(els.taskOthers, "data-task", (id) => {
+  focusedTaskId = id;
+  renderWork();
+});
+els.workDismiss?.addEventListener("click", dismissOutcome);
 els.setupAction.addEventListener("click", openSetupDestination);
 els.pairForm.addEventListener("submit", (event) => {
   event.preventDefault();
   void savePair();
 });
-for (const field of [els.origin, els.token]) {
+for (const field of [els.bridgeJson, els.origin, els.token]) {
   field.addEventListener("input", () => {
     pairAwaitingConnection = false;
     setPairMsg("");
@@ -2723,14 +3042,21 @@ function closeDrawerOnEscape(drawer, close, opener, { stopPropagation = false } 
     target?.focus?.();
   });
 }
-closeDrawerOnEscape(els.pairForm, () => setPairOpen(false), () => els.togglePair, { stopPropagation: true });
-closeDrawerOnEscape(els.settingsBody, () => {
-  setSettingsCollapsed(true);
-  void chrome.storage?.local?.set?.({ settingsCollapsed: true })?.catch?.(() => {});
-}, () => settingsOpener || els.openSettings || els.toggleSettings);
+closeDrawerOnEscape(els.pairForm, () => { if (config.paired) setPairOpen(false); }, () => els.openSettings, { stopPropagation: true });
+closeDrawerOnEscape(els.settingsBody, () => setSettingsCollapsed(true), () => els.openSettings);
 els.origin.addEventListener("paste", (event) => {
   const pasted = event.clipboardData?.getData("text");
   if (pasted && applyPastedBridgeJson(pasted)) event.preventDefault();
+});
+// Pasting the bridge file is the whole connection step.
+els.bridgeJson?.addEventListener("paste", (event) => {
+  const parsed = tryParseBridgeJson(event.clipboardData?.getData("text"));
+  if (!parsed) return;
+  event.preventDefault();
+  els.bridgeJson.value = "";
+  els.origin.value = parsed.origin;
+  els.token.value = parsed.token;
+  void savePair();
 });
 els.token.addEventListener("paste", (event) => {
   const pasted = event.clipboardData?.getData("text");
@@ -2861,10 +3187,12 @@ els.screenshotModeBtn?.addEventListener("click", () => {
 els.readOnlyBtn?.addEventListener("click", () => {
   applyReadOnlyMode(!readOnlyMode, { save: true });
   updateComposer();
+  void refreshUsage();
 });
 els.readOnlyToggle?.addEventListener("change", () => {
   applyReadOnlyMode(els.readOnlyToggle.checked === true, { save: true });
   updateComposer();
+  void refreshUsage();
 });
 els.allowPasswordsToggle?.addEventListener("change", () => {
   allowPasswordFields = els.allowPasswordsToggle.checked === true;
@@ -2902,6 +3230,7 @@ els.quickNewSession?.addEventListener("click", () => void createSession());
 els.summaryActivate?.addEventListener("click", () => void updateTarget("target-activate", target.targetTabId));
 els.quickTabBtn?.addEventListener("click", () => toggleQuickPopover("tab"));
 els.quickModelBtn?.addEventListener("click", () => toggleQuickPopover("model"));
+els.contextBtn?.addEventListener("click", () => toggleQuickPopover("context"));
 els.quickPinActive?.addEventListener("click", () => {
   closeQuickPopovers();
   void pinCurrentActiveTab();
@@ -2917,7 +3246,7 @@ els.quickModelList?.addEventListener("click", (event) => {
   const button = event.target?.closest?.("[data-model-key]");
   const key = button?.getAttribute?.("data-model-key");
   if (!key) return;
-  closeQuickPopovers();
+  closeQuickPopovers({ restoreFocus: true });
   void changeModel(key);
 });
 els.quickEffortPills?.addEventListener("click", (event) => {
@@ -2929,17 +3258,29 @@ els.quickEffortPills?.addEventListener("click", (event) => {
 document.addEventListener?.("click", (event) => {
   const clicked = event?.target;
   if (!clicked) return;
-  const inQuick = els.quickTabPopover?.contains?.(clicked)
-    || els.quickModelPopover?.contains?.(clicked)
-    || els.quickTabBtn?.contains?.(clicked)
-    || els.quickModelBtn?.contains?.(clicked);
-  if (!inQuick) closeQuickPopovers();
+  // The dispatch path still names the popup when a re-render has detached the target.
+  const path = event.composedPath?.() ?? [clicked];
+  const owners = [
+    els.quickTabPopover, els.quickModelPopover, els.contextPopover,
+    els.quickTabBtn, els.quickModelBtn, els.contextBtn, els.setupAction,
+  ];
+  // The path ends in `window`, which is not a Node, so compare identities only.
+  if (!owners.some((owner) => owner && (path.includes(owner) || owner.contains?.(clicked)))) closeQuickPopovers();
 });
 document.addEventListener?.("keydown", (event) => {
-  if (event?.key === "Escape" && ((els.quickTabPopover && !els.quickTabPopover.hidden) || (els.quickModelPopover && !els.quickModelPopover.hidden))) {
+  const open = [els.quickTabPopover, els.quickModelPopover, els.contextPopover].some((popover) => popover && !popover.hidden);
+  if (event?.key === "Escape" && open) {
     event.preventDefault?.();
     closeQuickPopovers({ restoreFocus: true });
   }
+});
+els.quickModelList?.addEventListener("keydown", (event) => {
+  const options = modelOptions().filter((node) => !node.disabled);
+  const at = options.indexOf(document.activeElement);
+  const next = ({ ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: options.length - 1 })[event.key];
+  if (next === undefined || !options.length) return;
+  event.preventDefault();
+  options[(next + options.length) % options.length].focus();
 });
 els.mouseRestart?.addEventListener("click", async () => {
   if (!Number.isInteger(target.targetTabId)) return;
@@ -2957,19 +3298,10 @@ els.retrySend?.addEventListener("click", () => {
   updateComposer();
   void send();
 });
-function toggleUnifiedSettings(opener) {
-  const next = !els.settingsBody.hidden;
-  if (!next) settingsOpener = opener || null;
-  settingsOpenedForPair = false;
-  setSettingsCollapsed(next);
-  void chrome.storage?.local?.set?.({ settingsCollapsed: next })?.catch?.(() => {});
-}
-els.openSettings?.addEventListener("click", () => toggleUnifiedSettings(els.openSettings));
-els.toggleSettings?.addEventListener("click", () => toggleUnifiedSettings(els.toggleSettings));
+els.openSettings?.addEventListener("click", () => setSettingsCollapsed(!els.settingsBody.hidden));
 els.closeSettings?.addEventListener("click", () => {
   setSettingsCollapsed(true);
-  void chrome.storage?.local?.set?.({ settingsCollapsed: true })?.catch?.(() => {});
-  (settingsOpener || els.openSettings || els.toggleSettings)?.focus?.();
+  els.openSettings?.focus?.();
 });
 els.pinActive?.addEventListener("click", () => void pinCurrentActiveTab());
 els.showThinking?.addEventListener("change", () => {
@@ -2977,20 +3309,10 @@ els.showThinking?.addEventListener("change", () => {
   void chrome.storage?.local?.set?.({ showThinking })?.catch?.(() => {});
 });
 els.target.addEventListener("change", () => els.target.value && void updateTarget("target-set", Number(els.target.value)));
-els.activate.addEventListener("click", () => void updateTarget("target-activate", target.targetTabId));
 els.session.addEventListener("change", () => { preferredSessionId = ""; selectSession(els.session.value); renderCatalog(); });
 els.newSession.addEventListener("click", () => void createSession());
-els.model.addEventListener("change", () => void changeModel(els.model.value));
-els.effortPills?.addEventListener("click", (event) => {
-  const button = event.target?.closest?.(".effort-pill");
-  const effort = button?.getAttribute?.("data-effort");
-  if (effort) void changeEffort(effort);
-});
 els.stop?.addEventListener("click", () => void stopTurn());
-els.activityStop?.addEventListener("click", () => {
-  void stopBrowserActionNow();
-  if (bridgeReady && sessionId && !stopPending) void stopTurn();
-});
+els.activityStop?.addEventListener("click", () => void stopBrowserActionNow());
 els.taskPause?.addEventListener("click", () => void controlTask("pause"));
 els.taskResume?.addEventListener("click", () => void controlTask("resume"));
 els.taskCancel?.addEventListener("click", () => void controlTask("cancel"));
@@ -3134,11 +3456,32 @@ document.addEventListener?.("visibilitychange", () => {
   void refreshTarget();
 });
 
+// Pair without any copying: the extension asks the local DSH bridge for its token.
+let autoPairRequest = null;
+function requestAutoPair() {
+  autoPairRequest ??= (async () => {
+    try {
+      const result = await runtime({ type: "auto-pair" });
+      if (!result.paired || !result.changed) return;
+      if (!config.paired) setupMode = true;
+      config = { origin: result.origin, token: result.token, paired: true };
+      els.origin.value = result.origin;
+      renderPairToggleLabel();
+      void refreshBridge({ force: true });
+    } catch {
+      /* DSH is not running yet; the next tick tries again */
+    }
+  })().finally(() => { autoPairRequest = null; });
+  return autoPairRequest;
+}
+
 async function start() {
   await loadConfig();
   if (!config.paired) {
-    bridgeUnavailable("idle", t("statusNotPaired"), "statusNotPaired");
-    setPairOpen(true);
+    setupMode = true;
+    bridgeUnavailable("idle", t("statusConnecting"), "statusConnecting");
+    renderSetup();
+    await requestAutoPair();
   } else {
     void refreshBridge({ force: true });
   }
@@ -3146,12 +3489,17 @@ async function start() {
   await autoPinActiveTab();
   setInterval(() => {
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    // Not paired yet, or DSH came back with a new token or port: pair again by itself.
+    if (!config.paired || (!bridgeReady && bridgeIssue)) void requestAutoPair();
     void refreshBridge();
     if (bridgeReady || targetDelayed) void refreshTarget();
   }, 5000);
   setInterval(() => {
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     if (!sseActive) void pollChat();
+    // Follow running work closely; the 5 s state poll covers the idle case.
+    if (conversationBusy()) void refreshTasks();
+    else renderWork();
   }, 1500);
 }
 void start();

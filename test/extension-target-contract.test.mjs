@@ -6,11 +6,14 @@ import { test } from 'node:test';
 
 const worker = (await readFile(new URL('../extension/background.js', import.meta.url), 'utf8'))
   .replace('import { pageActivity } from "./activity.js";', '')
+  .replace('import { pageWorkOverlay } from "./work-overlay.js";', '')
   .replace(/import\s*\{[\s\S]*?\}\s*from\s*"\.\/worker\/dom-scripts\.js";/, '');
 const domScripts = (await readFile(new URL('../extension/worker/dom-scripts.js', import.meta.url), 'utf8'))
   .replace(/^export /gm, '');
 const activity = (await readFile(new URL('../extension/activity.js', import.meta.url), 'utf8'))
   .replace('export function pageActivity', 'function pageActivity');
+const workOverlay = (await readFile(new URL('../extension/work-overlay.js', import.meta.url), 'utf8'))
+  .replace('export function pageWorkOverlay', 'function pageWorkOverlay');
 const panelI18n = (await readFile(new URL('../extension/panel/i18n.js', import.meta.url), 'utf8'))
   .replace(/^export /gm, '');
 const panelMarkdown = (await readFile(new URL('../extension/panel/markdown.js', import.meta.url), 'utf8'))
@@ -19,9 +22,11 @@ const panelMarkdown = (await readFile(new URL('../extension/panel/markdown.js', 
   .replace(/^function appendInlineMarkdown\b/m, 'function _panelMarkdownAppendInlineMarkdown');
 const panelPresets = (await readFile(new URL('../extension/panel/presets.js', import.meta.url), 'utf8'))
   .replace(/^export /gm, '');
+const panelWork = (await readFile(new URL('../extension/panel/work.js', import.meta.url), 'utf8'))
+  .replace(/^export /gm, '');
 const panelRaw = (await readFile(new URL('../extension/sidepanel.js', import.meta.url), 'utf8'))
   .replace(/^import\s+[\s\S]*?from\s+"\.\/panel\/[^"]+";\r?\n/gm, '');
-const panel = `${panelI18n}\n${panelMarkdown}\n${panelPresets}\n${panelRaw}`;
+const panel = `${panelI18n}\n${panelMarkdown}\n${panelPresets}\n${panelWork}\n${panelRaw}`;
 const html = await readFile(new URL('../extension/sidepanel.html', import.meta.url), 'utf8');
 const manifest = JSON.parse(await readFile(new URL('../extension/manifest.json', import.meta.url), 'utf8'));
 
@@ -51,6 +56,7 @@ function mockWorker() {
   const viewport = [640, 480, 0, 0, 2, 640, 480, 0, 0, 1];
   const captureHeader = Buffer.from('89504e470d0a1a0a0000000d4948445200000500000003c0', 'hex');
   let onCapture = () => {};
+  let onFetch = null;
   let onGet = () => {};
   let documentId = 'document-a';
   const localStore = {};
@@ -169,7 +175,7 @@ function mockWorker() {
       },
     },
   };
-  const code = `${activity}\n${domScripts}\n${worker}\n;globalThis.commands = { executeCommand, setTarget, pageClick, pageSnapshot, pageRead, pageEval, pageType, pageScroll, cdpEvalInTab, syncTaskAlarms, resolveTaskTab, reconcileOrphanDebuggers };`;
+  const code = `${activity}\n${workOverlay}\n${domScripts}\n${worker}\n;globalThis.commands = { executeCommand, setTarget, pageClick, pageSnapshot, pageRead, pageEval, pageType, pageScroll, cdpEvalInTab, syncTaskAlarms, resolveTaskTab, reconcileOrphanDebuggers };`;
   const globals = {
     chrome, crypto: webcrypto, atob, URL, AbortController,
     btoa: (value) => Buffer.from(value, 'binary').toString('base64'),
@@ -181,8 +187,10 @@ function mockWorker() {
         const bytes = await readFile(new URL(`../extension/${target.split('/').slice(3).join('/')}`, import.meta.url));
         return { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) };
       }
+      if (onFetch) return onFetch(target, arguments[1]);
       assert.fail('An unpaired worker must not probe or contact any bridge');
     },
+    AbortSignal,
   };
   vm.runInNewContext(code, globals, { filename: 'background.js' });
   function activate(id) {
@@ -199,6 +207,7 @@ function mockWorker() {
   return {
     ...globals.commands, globals, chrome, called, entries, localStore, alarmsStore, groups, sidePanels, viewport, activate, runtime,
     setCaptureHook: (fn) => { onCapture = fn; },
+    setFetchHook: (fn) => { onFetch = fn; },
     setGetHook: (fn) => { onGet = fn; },
     setDocument: (id) => { documentId = id; },
     setDebugHook: (fn) => { debugHook = fn; },
@@ -267,19 +276,24 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
   let state = { ok: true, connected: true, extension: { protocol: 2 }, chatEpoch: 'host-a', chatSeq: 9 };
   let stateError = '';
   let sessionBusy = false;
+  let workSnapshot = null;
+  let workError = '';
+  let hostTasks = [];
   let rows = [];
   let historyRows = [];
   let live = [];
   let liveSeq = 0;
   const modelCatalog = [
     {
-      provider: 'existing', providerLabel: 'DSH provider', model: 'image', label: 'Vision model', vision: true,
+      provider: 'existing', providerLabel: 'DSH provider', model: 'image', label: 'Vision model', vision: true, contextWindow: 500_000,
       reasoning: { defaultEffort: 'medium', efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }] },
     },
-    { provider: 'existing', providerLabel: 'DSH provider', model: 'text', label: 'Text model', vision: false },
+    { provider: 'existing', providerLabel: 'DSH provider', model: 'text', label: 'Text model', vision: false, contextWindow: 128_000 },
   ];
   let selection = { provider: 'existing', model: 'image' };
   let cancelAccepted = true;
+  const usedBySession = { 'session-a': 208_000, 'session-b': 12_800 };
+  let usageSource = 'provider';
   let askError = '';
   const added = [];
   const stalledRoutes = new Set();
@@ -335,6 +349,16 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
           selection = { provider: body.provider, model: body.model, ...(body.reasoningEffort ? { reasoningEffort: body.reasoningEffort } : {}) };
           result = { ok: true, selection };
           break;
+        case 'usage': {
+          const used = usedBySession[parsed.searchParams.get('sessionId')] ?? 0;
+          result = {
+            ok: true, selection: { provider: selection.provider, model: selection.model },
+            contextWindow: modelCatalog.find((row) => row.model === selection.model)?.contextWindow ?? null,
+            usedTokens: used, source: usageSource, summarized: false,
+            breakdown: { system: 1_000, tools: 2_000, messages: used - 3_000, toolResults: 0, attachments: 0 },
+          };
+          break;
+        }
         case 'cancel':
           result = { ok: true, accepted: cancelAccepted };
           break;
@@ -343,7 +367,14 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
           break;
         case 'chat': result = { ok: true, rows, chatEpoch: state.chatEpoch, live, liveSeq }; break;
         case 'history': result = { ok: true, rows: historyRows, chatEpoch: state.chatEpoch, chatSeq: state.chatSeq }; break;
-        case 'tasks': result = { ok: true, tasks: [] }; break;
+        case 'tasks': result = { ok: true, tasks: hostTasks }; break;
+        case 'work':
+          result = workError ? { ok: false, error: workError } : {
+            ok: true, sessionId: parsed.searchParams.get('sessionId'), at: Date.now(), live: false,
+            turn: sessionBusy ? { phase: 'thinking', origin: 'dsh', startedAt: Date.now(), lastEventAt: Date.now() } : null,
+            last: null, tasks: hostTasks, elsewhere: [], ...workSnapshot,
+          };
+          break;
         case 'task-interval': result = { ok: true, task: { id: body.taskId, currentIntervalMs: body.intervalMs, checkIntervalMs: body.intervalMs } }; break;
         case 'task-check-now': result = { ok: true, accepted: true, woken: false }; break;
         default: assert.fail(`Unexpected route ${route}`);
@@ -358,7 +389,7 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
   run(`config = { paired: true, origin: 'http://127.0.0.1:45917', token: 'fixture-token' };`);
   run('target = { targetState: "ready", targetTabId: 11, tab: { id: 11, active: true }, tabs: [] };');
   elements.get('pairForm').hidden = elements.get('settingsBody').hidden = true;
-  elements.get('pairForm').contains = node => ['save', 'origin', 'token', 'toggleTokenVis', 'copyPairPath'].some(id => elements.get(id) === node);
+  elements.get('pairForm').contains = node => ['save', 'saveManual', 'bridgeJson', 'origin', 'token', 'toggleTokenVis', 'copyPairPath'].some(id => elements.get(id) === node);
   return {
     elements, requests, run, deadlines,
     stall: (route) => stalledRoutes.add(route),
@@ -370,11 +401,17 @@ function mockPanel({ rich = false, storage = {}, manualDeadlines = false } = {})
     },
     setStateError: (value) => { stateError = value; },
     setSessionBusy: (value) => { sessionBusy = value; },
+    setWork: (value) => { workSnapshot = value; },
+    setWorkError: (value) => { workError = value; },
+    setHostTasks: (value) => { hostTasks = value; },
     setRows: (value) => { rows = value; },
     setHistoryRows: (value) => { historyRows = value; },
     setLive: (value, seq) => { live = value; liveSeq = seq ?? (liveSeq + 1); },
     setAskError: (value) => { askError = value; },
     setCancelAccepted: (value) => { cancelAccepted = value; },
+    modelCatalog,
+    setUsed: (id, value) => { usedBySession[id] = value; },
+    setUsageSource: (value) => { usageSource = value; },
     restart: () => { state = { ...state, chatEpoch: 'host-b', chatSeq: 20 }; },
   };
 }
@@ -908,52 +945,44 @@ test('side panel removes manual screenshot toggle and requests automatic screens
   assert.ok(requests.filter((entry) => entry.route === 'chat').every((entry) => entry.query.get('sessionId') === 'session-a' && Number(entry.query.get('after')) >= 9));
 });
 
-test('unified settings button and setup shortcuts open the right section without selecting a tab or conversation', async () => {
+test('settings and setup shortcuts open the right place without selecting a tab or conversation', async () => {
   assert.match(html, /id="openSettings"[^>]*aria-controls="settingsBody"/);
-  assert.match(html, /<section\b[^>]*id="settingsBody"[\s\S]*id="themePills"[\s\S]*id="pairForm"[\s\S]*<\/section>/);
+  assert.match(html, /<section\b[^>]*id="setupView"[\s\S]*id="bridgeJson"[\s\S]*id="manualPair"[\s\S]*id="token"[\s\S]*<\/section>/);
+  assert.match(html, /<section\b[^>]*id="settingsBody"[\s\S]*id="themePills"[\s\S]*id="togglePair"[\s\S]*<details id="advancedSettings"/);
 
   const { elements, run, requests } = mockPanel();
   const el = id => elements.get(id);
   run(`config.paired = false; updateComposer();`);
   assert.equal(el('setupAction').textContent, 'Connect to DSH');
   el('setupAction').trigger('click');
-  assert.equal(el('settingsBody').hidden, false);
+  assert.equal(el('settingsBody').hidden, true, 'connecting is not buried in Settings');
+  assert.equal(el('setupView').hidden, false);
   assert.equal(el('pairForm').hidden, false);
-  assert.equal(el('openSettings').attributes['aria-expanded'], 'true');
-  assert.equal(el('toggleSettings').attributes['aria-expanded'], 'true');
-  assert.equal(run('document.activeElement'), el('token'));
-
-  el('openSettings').trigger('click');
-  assert.equal(el('settingsBody').hidden, true);
-  assert.equal(el('pairForm').hidden, true);
-  assert.equal(el('openSettings').attributes['aria-expanded'], 'false');
+  assert.equal(el('composer').hidden, true);
+  assert.equal(run('document.activeElement'), el('bridgeJson'));
 
   el('openSettings').trigger('click');
   assert.equal(el('settingsBody').hidden, false);
+  assert.equal(el('setupView').hidden, true);
   assert.equal(el('openSettings').attributes['aria-expanded'], 'true');
   el('settingsBody').trigger('keydown', { key: 'Escape', preventDefault() {} });
   assert.equal(el('settingsBody').hidden, true);
   assert.equal(run('document.activeElement'), el('openSettings'));
+  assert.equal(el('openSettings').attributes['aria-expanded'], 'false');
 
-  el('toggleSettings').trigger('click');
-  assert.equal(el('settingsBody').hidden, false);
-  assert.equal(el('toggleSettings').attributes['aria-expanded'], 'true');
-  el('settingsBody').trigger('keydown', { key: 'Escape', preventDefault() {} });
-  assert.equal(el('settingsBody').hidden, true);
-  assert.equal(run('document.activeElement'), el('toggleSettings'));
-
-  run(`config.paired = true;
+  run(`config.paired = true; setPairOpen(false);
     globalThis.tab = { id: 11, title: 'Test page', active: true, url: 'https://example.test/a' };
     target = { targetState: 'unselected', targetTabId: null, tab: null, tabs: [tab] }; renderTarget();`);
+  assert.equal(el('setupView').hidden, true, 'a returning user stays on the conversation');
   await run('refreshBridge()');
   await new Promise(setImmediate);
   assert.equal(el('setupAction').textContent, 'Choose tab');
   assert.equal(el('quickPrompts').hidden, true);
   el('setupAction').trigger('click');
-  assert.equal(el('settingsBody').hidden, false);
-  assert.equal(run('document.activeElement'), el('target'));
+  assert.equal(el('quickTabPopover').hidden, false);
+  assert.equal(el('settingsBody').hidden, true);
   assert.equal(run('target.targetTabId'), null);
-  run(`target = { targetState: 'ready', targetTabId: 11, tab, tabs: [tab] }; renderTarget();`);
+  run(`closeQuickPopovers(); target = { targetState: 'ready', targetTabId: 11, tab, tabs: [tab] }; renderTarget();`);
   assert.equal(el('summaryTabHost').textContent, 'example.test');
   assert.equal(el('summaryTabHost').hidden, false);
   assert.equal(el('setupAction').textContent, 'Choose conversation');
@@ -961,10 +990,37 @@ test('unified settings button and setup shortcuts open the right section without
   assert.equal(run('document.activeElement'), el('session'));
   assert.equal(run('sessionId'), '');
   run(`selectSession('session-a');`);
-  assert.equal(el('composerSessionTitle').textContent, 'A');
   assert.equal(el('setupAction').hidden, true);
   assert.equal(el('quickPrompts').hidden, false);
   assert.ok(requests.every(({ body }) => body === undefined));
+});
+
+test('first-time setup asks for one thing at a time and ends once everything is chosen', async () => {
+  const storage = {};
+  const { elements, run } = mockPanel({ storage });
+  const el = id => elements.get(id);
+  run(`setupMode = true; globalThis.tab = { id: 11, title: 'Page', active: true, url: 'https://example.test/' };
+    target = { targetState: 'unselected', targetTabId: null, tab: null, tabs: [tab] };`);
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  const shown = () => ['setupTabStep', 'setupChatStep', 'setupModelStep'].filter(id => !el(id).hidden);
+  assert.equal(el('setupProgress').textContent, 'Step 2 of 3');
+  assert.equal(el('setupTitle').textContent, 'Choose a tab');
+  assert.deepEqual(shown(), ['setupTabStep']);
+  assert.equal(el('composer').hidden, true);
+
+  run(`target = { targetState: 'ready', targetTabId: 11, tab, tabs: [tab] }; renderTarget(); updateComposer();`);
+  assert.equal(el('setupProgress').textContent, 'Step 3 of 3');
+  assert.deepEqual(shown(), ['setupChatStep']);
+  assert.deepEqual(el('setupChatList').children.map(node => node.attributes['data-session']), ['session-a', 'session-b']);
+
+  // The conversation already has a valid model, so no model step appears.
+  el('setupChatList').trigger('click', { target: { closest: () => el('setupChatList').children[1] } });
+  assert.equal(run('sessionId'), 'session-b');
+  assert.equal(el('setupView').hidden, true);
+  assert.equal(el('composer').hidden, false);
+  assert.equal(run('setupMode'), false);
+  assert.equal(storage.setupPending, false);
 });
 
 test('pairing keeps recovery inline until the configured bridge is confirmed connected', async () => {
@@ -976,7 +1032,7 @@ test('pairing keeps recovery inline until the configured bridge is confirmed con
     chrome.runtime = { sendMessage: async ({ type }) => ({ ok: type === 'pair' }) };`);
   await run('savePair()');
   await new Promise(setImmediate);
-  assert.equal(elements.get('settingsBody').hidden, false);
+  assert.equal(elements.get('setupView').hidden, false);
   assert.equal(elements.get('pairForm').hidden, false);
   assert.match(elements.get('pairMsg').textContent, /Settings saved.*Waiting/);
   assert.equal(elements.get('token').value, '');
@@ -995,7 +1051,8 @@ test('pairing keeps recovery inline until the configured bridge is confirmed con
   assert.equal(elements.get('statusText').textContent, 'Connected');
   assert.equal(elements.get('pairStatusBadge').textContent, 'Connected');
   assert.equal(elements.get('pairForm').hidden, true);
-  assert.equal(elements.get('settingsBody').hidden, true);
+  assert.equal(elements.get('setupView').hidden, true);
+  assert.equal(elements.get('composer').hidden, false);
   assert.equal(elements.get('pairMsg').textContent, '');
 });
 
@@ -1017,7 +1074,7 @@ test('drafts stay with their conversation and quick prompts never overwrite them
   assert.equal(input.value, '  مسودة خاصة A  ');
   run('selectSession("session-b");');
   assert.equal(input.value, '');
-  assert.equal(elements.get('composerSessionTitle').textContent, 'B');
+  assert.equal(run('sessionId'), 'session-b');
   chipClick();
   assert.equal(input.value, 'Suggested prompt');
   run('selectSession("session-a");');
@@ -1115,7 +1172,7 @@ test('switching Chrome tabs keeps the pinned target visible and tolerates a dela
   assert.equal(elements.get('summaryTabHost').textContent, 'chat.qwen.ai');
   assert.equal(elements.get('summaryTargetState').textContent, 'Pinned · Background');
   assert.equal(elements.get('target').value, '11');
-  assert.equal(elements.get('activate').hidden, false);
+  assert.equal(elements.get('summaryActivate').hidden, false);
   assert.equal(elements.get('send').disabled, false);
 
   // A transient worker failure retains identity on screen while blocking Send until confirmed.
@@ -1126,7 +1183,7 @@ test('switching Chrome tabs keeps the pinned target visible and tolerates a dela
   assert.equal(elements.get('summaryTargetState').textContent, 'Checking target…');
   assert.doesNotMatch(elements.get('summaryTabDot').className, /\bready\b/);
   assert.match(elements.get('targetStatus').textContent, /Couldn’t confirm/);
-  assert.equal(elements.get('activate').hidden, true);
+  assert.equal(elements.get('summaryActivate').hidden, true);
   assert.equal(elements.get('send').disabled, true);
 
   // Recovery restores readiness without losing the target.
@@ -1286,15 +1343,15 @@ test('unchanged refreshes keep dropdown options and effort buttons mounted', asy
   run(`selectSession('session-a');
     target.tabs = [{ id: 11, title: 'A tab', active: true, url: 'https://example.test/' }];
     renderTarget(); renderCatalog();`);
-  const ids = ['target', 'session', 'model', 'effortPills'];
+  const ids = ['target', 'session', 'quickModelList', 'quickEffortPills'];
   const children = ids.map((id) => elements.get(id).children);
   await run('refreshCatalog()');
   run('renderTarget(); updateComposer();');
   ids.forEach((id, i) => assert.strictEqual(elements.get(id).children, children[i], id));
   await run('changeEffort("high")');
-  assert.strictEqual(elements.get('effortPills').children, children[3]);
-  assert.equal(children[3][1].attributes['aria-pressed'], 'false');
-  assert.equal(children[3][2].attributes['aria-pressed'], 'true');
+  const pills = elements.get('quickEffortPills').children;
+  assert.equal(pills[1].attributes['aria-pressed'], 'false');
+  assert.equal(pills[2].attributes['aria-pressed'], 'true');
   run('target.tabs[0].title = "Renamed tab"; renderTarget();');
   assert.match(elements.get('target').children[1].textContent, /Renamed tab/);
   assert.equal(elements.get('target').value, '11');
@@ -1318,8 +1375,8 @@ test('side panel switches reasoning effort and stops an active turn', async () =
   await new Promise(setImmediate);
   run('selectSession("session-a"); renderCatalog();');
   await new Promise(setImmediate);
-  assert.equal(elements.get('effortRow').hidden, false);
-  assert.equal(elements.get('effortPills').children.length, 3);
+  assert.equal(elements.get('quickEffortRow').hidden, false);
+  assert.equal(elements.get('quickEffortPills').children.length, 3);
   await run('changeEffort("high")');
   assert.deepEqual(requests.filter((entry) => entry.route === 'model').at(-1).body, {
     sessionId: 'session-a', provider: 'existing', model: 'image', reasoningEffort: 'high',
@@ -1334,8 +1391,9 @@ test('side panel switches reasoning effort and stops an active turn', async () =
   assert.match(elements.get('sendStatus').textContent, /did not accept the stop request/);
   setCancelAccepted(true);
   await run('stopTurn()');
-  assert.match(elements.get('activityText').textContent, /Stop requested/);
-  assert.equal(elements.get('activityBar').hidden, false);
+  assert.equal(elements.get('workTitle').textContent, 'Stopping…');
+  assert.match(elements.get('workDetail').textContent, /already performed are not undone/);
+  assert.equal(elements.get('workStatus').hidden, false);
   assert.equal(elements.get('stop').disabled, true);
   assert.equal(elements.get('sendStatus').textContent, '');
   assert.deepEqual(requests.filter((entry) => entry.route === 'cancel').at(-1).body, { sessionId: 'session-a' });
@@ -1347,7 +1405,7 @@ test('side panel switches reasoning effort and stops an active turn', async () =
   assert.equal(elements.get('send').hidden, false);
   assert.equal(elements.get('log').children.at(-1).textContent, 'Stopped.');
   await run(`changeModel(modelKey({ provider: 'existing', model: 'text' }));`);
-  assert.equal(elements.get('effortRow').hidden, true);
+  assert.equal(elements.get('quickEffortRow').hidden, true);
 });
 
 test('a stop acknowledgment blocks duplicate requests until idle or retry becomes available', async () => {
@@ -1364,14 +1422,15 @@ test('a stop acknowledgment blocks duplicate requests until idle or retry become
   assert.equal(requests.filter(({ route }) => route === 'cancel').length, 1);
 
   run('stopConfirmations.set(sessionId, Date.now() - 1); updateComposer();');
-  assert.match(elements.get('activityText').textContent, /Stop not confirmed/);
+  assert.equal(elements.get('workTitle').textContent, 'Stop not confirmed');
   assert.equal(elements.get('stop').disabled, false);
 
   // stopTurn schedules its own catalog refresh without awaiting it.
   await new Promise(setImmediate);
   setSessionBusy(false);
   await run('refreshCatalog()');
-  assert.equal(elements.get('activityBar').hidden, true);
+  await new Promise(setImmediate);
+  assert.equal(elements.get('workTitle').textContent, 'Ready');
   assert.equal(elements.get('stop').hidden, true);
   assert.equal(run('stopConfirmations.has(sessionId)'), false);
 });
@@ -1631,7 +1690,7 @@ test('side panel task card displays step, waitingFor, lastVerified, and Pause/Re
     id: "task_1", sessionId: "session-a", status: "waiting", step: "Lesson 1 video",
     waitingFor: "بانتظار حفظ التقدّم", lastVerified: "Video ended at 2.2s/2.2s",
     nextCheckAt: Date.now() + 4000, generation: 2
-  }]; renderTaskCard();`);
+  }]; renderWork();`);
   assert.equal(elements.get('taskCard').hidden, false);
   assert.equal(elements.get('taskStep').textContent, 'Lesson 1 video');
   assert.equal(elements.get('taskWaitingFor').textContent, 'بانتظار حفظ التقدّم');
@@ -1639,11 +1698,11 @@ test('side panel task card displays step, waitingFor, lastVerified, and Pause/Re
   assert.equal(elements.get('taskPause').hidden, false);
   assert.equal(elements.get('taskResume').hidden, true);
 
-  run(`sessionTasks[0].status = "paused"; sessionTasks[0].nextCheckAt = null; renderTaskCard();`);
+  run(`sessionTasks[0].status = "paused"; sessionTasks[0].nextCheckAt = null; renderWork();`);
   assert.equal(elements.get('taskPause').hidden, true);
   assert.equal(elements.get('taskResume').hidden, false);
 
-  run(`sessionTasks[0].status = "completed"; sessionTasks[0].updatedAt = 12345; renderTaskCard();`);
+  run(`sessionTasks[0].status = "completed"; sessionTasks[0].updatedAt = 12345; renderWork();`);
   assert.equal(elements.get('taskDismiss').hidden, false);
   elements.get('taskDismiss').trigger('click');
   assert.equal(elements.get('taskCard').hidden, true, 'completed task card can be dismissed');
@@ -1798,6 +1857,62 @@ test('surgical live updates keep committed nodes and open Thinking intact, rende
   assert.ok(committedUserNode && committedAssistantNode);
 });
 
+test('the worker draws DSH presence on the tab, keeps it out of screenshots and input, and drops it without DSH', async () => {
+  const { setTarget, executeCommand, called, localStore, runtime, chrome, setCaptureHook, setDebugHook, setFetchHook } = mockWorker();
+  await setTarget(11);
+  const overlayCalls = () => called.scripts.filter(({ name }) => name === 'pageWorkOverlay').map(({ target, args }) => ({ tabId: target.tabId, ...args[0] }));
+  const until = async (check) => {
+    for (let i = 0; i < 200 && !check(); i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(check(), 'condition was never reached');
+  };
+  const reply = (body) => ({ ok: true, status: 200, json: async () => body });
+  const polls = [];
+  const stops = [];
+  let dropDsh;
+  setFetchHook(async (url, options) => {
+    if (url.endsWith('/hello')) return reply({ ok: true });
+    if (url.endsWith('/stop-work')) {
+      stops.push(JSON.parse(options.body));
+      return reply({ ok: true, stopped: true });
+    }
+    assert.match(url, /\/poll\?protocol=2&presence=-?\d+$/);
+    polls.push(url);
+    if (polls.length === 1) return reply({ type: 'idle', working: { revision: 4, tabs: [{ tabId: 11, state: 'working' }] } });
+    return new Promise((_resolve, reject) => { dropDsh = () => reject(new Error('connection refused')); });
+  });
+  Object.assign(localStore, { origin: 'http://127.0.0.1:45917', token: 't'.repeat(32) });
+  chrome.runtime.onStartup.emit();
+  await until(() => polls.length === 2 && overlayCalls().length > 0);
+  assert.match(polls[0], /presence=-1$/);
+  assert.match(polls[1], /presence=4$/);
+  assert.deepEqual(overlayCalls().at(-1), { tabId: 11, show: 'working' });
+
+  let atCapture;
+  setCaptureHook(() => { atCapture = overlayCalls().at(-1); });
+  called.scripts.length = 0;
+  await executeCommand('screenshot', {});
+  assert.deepEqual(atCapture, { tabId: 11, hidden: true });
+  assert.deepEqual(overlayCalls().at(-1), { tabId: 11, hidden: false });
+
+  let atInput;
+  setDebugHook((type) => { if (type === 'mouseMoved') atInput = overlayCalls().at(-1); });
+  await executeCommand('move', { x: 10, y: 10, coordinateSpace: 'css' });
+  assert.deepEqual(atInput, { tabId: 11, pass: true });
+  assert.equal(overlayCalls().filter((call) => 'pass' in call).at(-1).pass, false);
+
+  const page = (tabId, frameId = 0) => ({ id: chrome.runtime.id, frameId, tab: { id: tabId }, url: 'https://example.test/' });
+  assert.deepEqual(plain(await runtime({ type: 'dsh-stop-work' }, page(12))), { ok: false });
+  assert.deepEqual(plain(await runtime({ type: 'dsh-stop-work' }, page(11, 2))), { ok: false });
+  assert.deepEqual(stops, []);
+  assert.deepEqual(plain(await runtime({ type: 'dsh-stop-work' }, page(11))), { ok: true });
+  assert.deepEqual(stops, [{ tabId: 11 }]);
+
+  called.scripts.length = 0;
+  delete localStore.token; // lets the loop end after the failed poll
+  dropDsh();
+  await until(() => overlayCalls().some((call) => call.remove === true));
+});
+
 test('browser action status appears in the chat panel instead of injecting an in-page activity banner', async () => {
   const { setTarget, executeCommand, called, chrome } = mockWorker();
   await setTarget(11);
@@ -1817,18 +1932,18 @@ test('browser action status appears in the chat panel instead of injecting an in
   assert.ok(broadcasts.some((m) => m.type === 'browser-action-activity' && m.activity?.active === true && m.activity?.status === 'Waiting for an accessible DOM match…'));
   assert.deepEqual(plain(broadcasts.at(-1)), { type: 'browser-action-activity', activity: null });
 
-  // Verify the side panel renders the live browser action in #activityBar with its Stop button.
+  // Verify the side panel renders the live browser action in its status area with its Stop button.
   const { elements, run } = mockPanel();
   await run('refreshBridge()');
   await new Promise(setImmediate);
   run('selectSession("session-a"); renderCatalog();');
   run('browserActionActivity = { active: true, actionId: "act-1", tabId: 11, status: "Waiting for an accessible DOM match…" }; updateComposer();');
-  assert.equal(elements.get('activityBar').hidden, false);
-  assert.equal(elements.get('activityText').textContent, 'Waiting for an accessible DOM match…');
+  assert.equal(elements.get('workTitle').textContent, 'Waiting');
+  assert.equal(elements.get('workDetail').textContent, 'Waiting for the element to appear');
   assert.equal(elements.get('activityStop').hidden, false);
 
   run('browserActionActivity = null; updateComposer();');
-  assert.equal(elements.get('activityBar').hidden, true);
+  assert.equal(elements.get('workTitle').textContent, 'Ready');
   assert.equal(elements.get('activityStop').hidden, true);
 });
 
@@ -1861,7 +1976,7 @@ test('pageEval and cdpEvalInTab preserve IIFE return values with trailing semico
     id: "task_qwen", sessionId: "session-a", status: "waiting", step: "Wait for Qwen",
     waitingFor: "رد Qwen", checkIntervalMs: 3000, currentIntervalMs: 15000,
     nextCheckAt: Date.now() + 15000, generation: 1
-  }]; renderTaskCard();`);
+  }]; renderWork();`);
   assert.equal(elements.get('taskCheckNow').hidden, false);
   assert.equal(elements.get('taskIntervalRow').hidden, false);
 
@@ -1874,7 +1989,7 @@ test('pageEval and cdpEvalInTab preserve IIFE return values with trailing semico
     id: "task_qwen", sessionId: "session-a", status: "waiting", step: "Wait for Qwen",
     waitingFor: "رد Qwen", checkIntervalMs: 8000, currentIntervalMs: 8000,
     nextCheckAt: Date.now() + 8000, generation: 2
-  }]; renderTaskCard();`);
+  }]; renderWork();`);
   await elements.get('taskCheckNow').trigger('click');
   await new Promise(setImmediate);
   assert.deepEqual(requests.find((r) => r.route === 'task-check-now')?.body, { taskId: 'task_qwen' });
@@ -1949,7 +2064,7 @@ test('panel guards task-card actions, empty interval submit, token aria-label, M
   run(`sessionId = "session-a"; sessionTasks = [{
     id: "task_1", sessionId: "session-a", status: "waiting", step: "Step 1",
     waitingFor: "Done", checkIntervalMs: 5000, currentIntervalMs: 5000, nextCheckAt: Date.now() + 5000, generation: 1
-  }]; renderTaskCard();`);
+  }]; renderWork();`);
   elements.get('taskIntervalInput').value = '   ';
   await elements.get('taskIntervalSet').trigger('click');
   await new Promise(setImmediate);
@@ -1960,7 +2075,7 @@ test('panel guards task-card actions, empty interval submit, token aria-label, M
   run(`sessionTasks = [
     { id: "task_new", sessionId: "session-a", status: "completed", step: "Newest", updatedAt: 200 },
     { id: "task_old", sessionId: "session-a", status: "failed", step: "Old failed", updatedAt: 100 },
-  ]; renderTaskCard();`);
+  ]; renderWork();`);
   await run('controlTask("resume")');
   assert.equal(requests.find((r) => r.route === 'task-resume')?.body?.taskId, 'task_new');
 
@@ -2291,7 +2406,7 @@ test('quick inline popovers switch tabs and models without covering chat, and Ar
   assert.equal(elements.get('statusText').textContent, 'متصل');
   assert.equal(elements.get('summaryTargetState').textContent, 'مثبّت');
   run('activeChat().pending = "req-ar"; updateComposer();');
-  assert.equal(elements.get('activityText').textContent, 'بانتظار رد DSH…');
+  assert.equal(elements.get('workDetail').textContent, 'بانتظار رد DSH…');
   run('activeChat().pending = null; activeChat().rows = [{ kind: "user", text: "مرحبا" }]; updateChatToolbar();');
   assert.equal(elements.get('chatCount').textContent, 'رسالة واحدة');
 
@@ -2304,6 +2419,80 @@ test('quick inline popovers switch tabs and models without covering chat, and Ar
   assert.equal(elements.get('copyChat').textContent, 'تم النسخ');
   await run('customCss = "body { color: red; }"; customCssEnabled = true; saveCustomCss()');
   assert.equal(elements.get('customCssStatus').textContent, 'تم الحفظ.');
+});
+
+test('work status ignores older replies and conversations, survives reconnecting and restores on reopen', async () => {
+  const { elements, run, setWork, setConnected, setHostTasks } = mockPanel();
+  const text = (id) => elements.get(id).textContent;
+  const flush = async () => { await new Promise(setImmediate); await new Promise(setImmediate); };
+
+  // Reopening the panel during work restores it from the Host.
+  setWork({ turn: { phase: 'tool', origin: 'panel', startedAt: Date.now() - 65_000, lastEventAt: Date.now(), tool: { name: 'browser_read' } } });
+  await run('refreshBridge()');
+  await flush();
+  run('selectSession("session-a");');
+  await run('refreshTasks()');
+  assert.equal(text('workTitle'), 'Working in the browser');
+  assert.equal(text('workDetail'), 'Reading the page');
+  assert.equal(text('workTime'), '1:05');
+  assert.equal(elements.get('stop').hidden, false);
+
+  // A response requested for the previous conversation must not paint this one.
+  const stale = run('refreshTasks()');
+  setWork({ turn: null });
+  run('selectSession("session-b");');
+  await stale;
+  await run('refreshTasks()');
+  assert.equal(text('workTitle'), 'Ready');
+  assert.equal(elements.get('stop').hidden, true);
+
+  setWork({ turn: { phase: 'thinking', origin: 'panel', startedAt: Date.now(), lastEventAt: Date.now() } });
+  await run('refreshTasks()');
+  setConnected(false);
+  await run('refreshBridge()');
+  assert.equal(text('workTitle'), 'Status unknown');
+  assert.match(text('workDetail'), /may still be running/);
+  assert.equal(elements.get('stop').hidden, true);
+
+  setConnected(true);
+  setWork({ turn: null, last: { outcome: 'completed', message: '', startedAt: Date.now() - 2_000, at: Date.now() } });
+  setHostTasks([{ id: 'task_w', status: 'waiting', step: 'Report', waitingFor: 'the report', nextCheckAt: Date.now() + 30_000, updatedAt: Date.now() }]);
+  await run('refreshBridge()');
+  await flush();
+  assert.equal(text('workTitle'), 'Waiting', 'a finished reply does not finish the task');
+  assert.equal(text('workDetail'), 'the report');
+  assert.match(text('workMeta'), /Next check in 0:/);
+  assert.equal(elements.get('taskCancel').hidden, false);
+});
+
+test('an older Host without a work route still reports tasks and the busy flag', async () => {
+  const { elements, run, setWorkError, setSessionBusy } = mockPanel();
+  setWorkError('Unknown bridge route.');
+  setSessionBusy(true);
+  await run('refreshBridge()');
+  await new Promise(setImmediate);
+  run('selectSession("session-a");');
+  await run('refreshTasks()');
+  assert.equal(elements.get('workTitle').textContent, 'Working');
+  assert.equal(elements.get('stop').hidden, false);
+});
+
+test('pasting the bridge file connects in one step and never leaves the token on screen', async () => {
+  const { elements, run } = mockPanel();
+  const token = 'f'.repeat(64);
+  run(`config.paired = false; setPairOpen(true);
+    globalThis.sent = []; chrome.runtime = { sendMessage: async (message) => { sent.push(message); return { ok: true }; } };`);
+  elements.get('bridgeJson').value = 'not the file';
+  await run('savePair()');
+  assert.match(elements.get('pairMsg').textContent, /Copy everything/);
+  assert.equal(run('sent.length'), 0);
+  elements.get('bridgeJson').value = JSON.stringify({ origin: 'http://127.0.0.1:45917', token });
+  await run('savePair()');
+  assert.equal(run('sent.find((message) => message.type === "pair").token'), token);
+  assert.equal(elements.get('bridgeJson').value, '');
+  assert.equal(elements.get('token').value, '');
+  const shown = [...elements.values()].map((node) => `${node.textContent} ${node.title}`).join(' ');
+  assert.ok(!shown.includes(token));
 });
 
 test('markdown.js renderRichMessage renders prose, fenced code blocks, and single-column tables cleanly', async () => {
@@ -2343,4 +2532,136 @@ test('markdown.js renderRichMessage renders prose, fenced code blocks, and singl
   } finally {
     globalThis.document = prevDoc;
   }
+});
+
+// ------------------------------------------------------- composer bar & context
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+async function composerPanel() {
+  const panel = mockPanel();
+  await panel.run('refreshBridge()');
+  await settle();
+  panel.run('els.quickModelPopover.hidden = els.contextPopover.hidden = els.quickTabPopover.hidden = true;');
+  panel.run('selectSession("session-a"); renderCatalog();');
+  await settle();
+  return panel;
+}
+
+const menuText = (node) => [node.textContent, ...node.children.map(menuText)].filter(Boolean).join(' | ');
+
+test('model picker and context percentage live only in the bar below the input', () => {
+  const bar = html.slice(html.indexOf('id="composerBar"'), html.indexOf('class="composer-meta"'));
+  assert.ok(html.indexOf('<textarea id="input"') < html.indexOf('id="composerBar"'));
+  for (const id of ['quickModelBtn', 'contextBtn', 'contextPercent', 'send', 'quickModelPopover', 'contextPopover']) {
+    assert.match(bar, new RegExp(`id="${id}"`), id);
+  }
+  assert.doesNotMatch(html, /id="model"|id="summaryModel"|id="effortPills"/);
+  assert.equal(html.match(/id="quickModelBtn"/g).length, 1);
+});
+
+test('switching models recalculates against the new limit and keeps the draft and history', async () => {
+  const { run, elements, requests } = await composerPanel();
+  const percent = () => elements.get('contextPercent').textContent;
+  assert.equal(elements.get('composerModelName').textContent, 'Vision model');
+  assert.equal(percent(), '42%', 'visible without opening anything');
+  assert.equal(elements.get('contextPopover').hidden, true);
+
+  run('addChatRow("session-a", { kind: "user", text: "Earlier", at: 1 }); els.input.value = "Unsent draft"; updateComposer();');
+  assert.equal(percent(), '~42%', 'a draft makes the figure an estimate');
+
+  await run(`changeModel(modelKey({ provider: 'existing', model: 'text' }))`);
+  await settle();
+  assert.equal(elements.get('composerModelName').textContent, 'Text model');
+  assert.equal(percent(), '~163%', 'the same history against the smaller limit');
+  assert.deepEqual(requests.filter((entry) => entry.route === 'model').at(-1).body,
+    { sessionId: 'session-a', provider: 'existing', model: 'text' });
+  assert.equal(elements.get('input').value, 'Unsent draft');
+  assert.equal(run('activeChat().rows.length'), 1);
+
+  run('els.input.value = ""; selectSession("session-b");');
+  assert.equal(percent(), '—', 'another conversation never shows the previous figure');
+  await settle();
+  assert.equal(percent(), '10%');
+});
+
+test('the menu shows capacities, marks the active model and says when one is unknown', async () => {
+  const panel = await composerPanel();
+  const { run, elements, modelCatalog } = panel;
+  delete modelCatalog[1].contextWindow;
+  await run('refreshCatalog()');
+  elements.get('quickModelBtn').trigger('click');
+  assert.equal(elements.get('quickModelPopover').hidden, false);
+  const [first, second] = elements.get('quickModelList').children;
+  assert.match(menuText(first), /Vision model.*500K context.*✓/);
+  assert.match(menuText(second), /Text model.*Context limit unavailable/);
+  assert.equal(first.attributes['aria-selected'], 'true');
+
+  await run(`changeModel(modelKey({ provider: 'existing', model: 'text' }))`);
+  await settle();
+  assert.equal(elements.get('contextPercent').textContent, '—');
+  elements.get('contextBtn').trigger('click');
+  assert.equal(elements.get('quickModelPopover').hidden, true, 'one popup at a time');
+  assert.match(elements.get('contextHeadline').textContent, /Context limit unavailable/);
+  assert.match(elements.get('contextNote').textContent, /does not report one/);
+});
+
+test('the context popover shows usage, breakdown, estimate and over-limit states', async () => {
+  const { run, elements, setUsed, setUsageSource } = await composerPanel();
+  elements.get('contextBtn').trigger('click');
+  await settle();
+  assert.equal(elements.get('contextHeadline').textContent, '42% used');
+  assert.equal(elements.get('contextTokens').textContent,
+    `${(208_000).toLocaleString()} / ${(500_000).toLocaleString()} tokens`);
+  assert.equal(elements.get('contextBadge').textContent, 'Reported by provider');
+  assert.equal(elements.get('contextBreakdown').children.length, 5);
+
+  setUsageSource('estimate');
+  setUsed('session-a', 600_000);
+  await run('refreshUsage()');
+  assert.equal(elements.get('contextPercent').textContent, '~120%');
+  assert.equal(elements.get('contextBadge').textContent, 'Over limit');
+  assert.match(elements.get('contextNote').textContent, /Over the limit by/);
+});
+
+test('both popups close on Escape and outside click, returning focus on Escape', async () => {
+  const panel = mockPanel();
+  const { elements, run } = panel;
+  await run('refreshBridge()');
+  await settle();
+  run('selectSession("session-a"); renderCatalog();');
+  await settle();
+  for (const [trigger, popup] of [['quickModelBtn', 'quickModelPopover'], ['contextBtn', 'contextPopover']]) {
+    run('closeQuickPopovers()');
+    elements.get(popup).hidden = true;
+    elements.get(trigger).trigger('click');
+    assert.equal(elements.get(popup).hidden, false, popup);
+    assert.equal(elements.get(trigger).attributes['aria-expanded'], 'true');
+    run('closeQuickPopovers({ restoreFocus: true })');
+    assert.equal(elements.get(popup).hidden, true);
+    assert.equal(elements.get(trigger).attributes['aria-expanded'], 'false');
+    assert.equal(run('document.activeElement'), elements.get(trigger));
+  }
+});
+
+test('a click outside closes the popups even though the event path ends in window', () => {
+  const { elements, run } = mockPanel();
+  const source = panel.slice(panel.indexOf('document.addEventListener?.("click"'));
+  const handler = source.slice(source.indexOf('(event)'), source.search(/\r?\n\}\);/)) + '\n}';
+  const onClick = run(`(${handler})`);
+  const contains = (node) => {
+    if (!node || node.tag === undefined) throw new TypeError('parameter 1 is not of type Node');
+    return false;
+  };
+  for (const id of ['contextPopover', 'quickModelPopover', 'contextBtn']) elements.get(id) ?? run(`document.getElementById('${id}')`);
+  elements.get('contextPopover').contains = contains;
+  elements.get('contextPopover').hidden = false;
+  const outside = { tag: 'main' };
+  onClick({ target: outside, composedPath: () => [outside, { notANode: true }] });
+  assert.equal(elements.get('contextPopover').hidden, true);
+
+  elements.get('contextPopover').hidden = false;
+  const detached = { tag: 'button' };
+  onClick({ target: detached, composedPath: () => [detached, elements.get('contextPopover')] });
+  assert.equal(elements.get('contextPopover').hidden, false);
 });
