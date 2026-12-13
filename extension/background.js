@@ -5,6 +5,7 @@
 // panel's requests for configuration and one-off page actions.
 
 import { pageActivity } from "./activity.js";
+import { pageWorkOverlay } from "./work-overlay.js";
 import {
   CDP_SHADOW_HELPERS,
   pageCaptureState,
@@ -57,6 +58,10 @@ const activationEpochs = new Map();
 const frameEpochs = new Map();
 const navigationEpochs = new Map();
 const browserActions = new Map();
+// Tabs DSH says it is working on right now: tab ID -> "working" | "approval".
+let workingTabs = new Map();
+let workingRevision = -1;
+let overlayUpdates = Promise.resolve();
 const ownedDebuggers = new Map();
 let mouseMode = null;
 let mouseModeWarning = null;
@@ -103,11 +108,13 @@ chrome.webNavigation?.onCommitted.addListener((event) => {
   noteNavigation(event);
   if (event.frameId === 0 && (!event.documentLifecycle || event.documentLifecycle === 'active')) {
     void updatePinnedCursor(event.tabId, event.documentId);
+    void syncWorkOverlay(event.tabId);
   }
 });
 chrome.webNavigation?.onCompleted?.addListener(({ tabId, frameId, documentId }) => {
   if (frameId === 0) {
     void updatePinnedCursor(tabId, documentId);
+    void syncWorkOverlay(tabId);
     void reconcileAutoMouse();
     void notifyTaskPageEvent(tabId, "page_event");
   }
@@ -205,6 +212,92 @@ chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
 
 function clearCaptureFor(tabId) {
   if (latestCapture?.tabId === tabId) latestCapture = null;
+}
+
+// ------------------------------------------------------- "working here" overlay
+
+function syncWorkOverlay(tabId) {
+  overlayUpdates = overlayUpdates.then(async () => {
+    const state = workingTabs.get(tabId);
+    await inject(tabId, pageWorkOverlay, state ? { show: state } : { remove: true });
+  }).catch(() => {}); // Chrome blocks injection on some documents.
+  return overlayUpdates;
+}
+
+function applyWorking(working) {
+  const rows = Array.isArray(working?.tabs) ? working.tabs.filter((row) => isTabId(row?.tabId)) : [];
+  const next = new Map(rows.map((row) => [row.tabId, row.state === "approval" ? "approval" : "working"]));
+  const changed = new Set([...workingTabs.keys(), ...next.keys()]);
+  workingTabs = next;
+  workingRevision = Number.isInteger(working?.revision) ? working.revision : -1;
+  // Tabs still in progress are repainted too: that renews the frame's expiry.
+  for (const tabId of changed) void syncWorkOverlay(tabId);
+}
+
+// Keeps the overlay out of a screenshot ("hidden") or out of the way of input ("pass").
+async function withWorkOverlay(tabId, aside, run) {
+  if (!workingTabs.has(tabId)) return run();
+  await overlayUpdates;
+  await inject(tabId, pageWorkOverlay, { [aside]: true }).catch(() => {});
+  try {
+    return await run();
+  } finally {
+    await inject(tabId, pageWorkOverlay, { [aside]: false }).catch(() => {});
+  }
+}
+
+function captureTab(tab) {
+  return withWorkOverlay(tab.id, "hidden", () => chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" }));
+}
+
+async function stopWorkOnTab(tabId) {
+  const action = browserActions.get(tabId);
+  action?.controller.abort(new Error('Stopped by the user. Do not continue the browser workflow.'));
+  if (mouseMode?.tabId === tabId) {
+    pauseAutoMouse(mouseMode);
+    void stopMouseMode(mouseMode);
+  }
+  const config = await readConfig();
+  const response = await fetch(`${config.origin}${BASE_PATH}/stop-work`, {
+    method: "POST", redirect: "error", headers: { "x-dsh-token": config.token, "content-type": "application/json" },
+    body: JSON.stringify({ tabId }), signal: AbortSignal.timeout(8_000),
+  });
+  return response.ok && (await response.json()).stopped === true;
+}
+
+// Automatic pairing: ask the local DSH bridge for its token. The host only answers
+// the extension whose ID is pinned by the manifest key, so nothing is pasted by hand.
+const AUTO_PAIR_PORTS = Array.from({ length: 10 }, (_unused, offset) => 45_917 + offset);
+let autoPairing = null;
+
+function autoPair() {
+  autoPairing ??= (async () => {
+    for (const port of AUTO_PAIR_PORTS) {
+      try {
+        const response = await fetch(`http://127.0.0.1:${port}${BASE_PATH}/pair`, {
+          method: "POST", redirect: "error", headers: { "content-type": "application/json" },
+          body: "{}", signal: AbortSignal.timeout(1_500),
+        });
+        if (!response.ok) continue;
+        const data = await response.json();
+        const origin = String(data?.origin ?? "").trim().replace(/\/+$/, "");
+        const token = String(data?.token ?? "").trim();
+        if (data?.ok !== true || !LOCAL_BRIDGE_ORIGIN.test(origin) || token.length < 32) continue;
+        const current = await readConfig();
+        const changed = !current.paired || current.origin !== origin || current.token !== token;
+        if (changed) {
+          await chrome.storage.local.set({ origin, token, ...(current.paired ? {} : { setupPending: true }), autoPairedAt: Date.now() });
+          lastHelloAt = 0;
+          pollController?.abort();
+        }
+        return { paired: true, changed, origin, token };
+      } catch {
+        /* nothing listening on this port */
+      }
+    }
+    return { paired: false, changed: false };
+  })().finally(() => { autoPairing = null; });
+  return autoPairing;
 }
 
 async function readConfig() {
@@ -584,7 +677,7 @@ async function captureTarget({ tab, binding }, deadlineAt) {
   const [before, stamp] = await Promise.all([getViewport(tab.id), captureStamp(tab.id), verifyActiveCaptureTab(tab, activationEpoch)]);
   await assertSamePin(binding);
   await Promise.all([verifyActiveCaptureTab(tab, activationEpoch), assertSamePin(binding, deadlineAt)]);
-  const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+  const dataUrl = await captureTab(tab);
   const capturedAt = Date.now();
   const [after, current, endStamp] = await Promise.all([
     getViewport(tab.id, before.documentId).catch(() => null),
@@ -994,7 +1087,7 @@ async function coordinates(target, args, action) {
       if (!painted) throw new Error('The page did not render in time.');
       await verifyActiveCaptureTab(tab, capture.activationEpoch);
       action.check();
-      const png = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+      const png = await captureTab(tab);
       matches = await samePointPixels(capture, png, point);
     } catch {
       action.check();
@@ -1130,17 +1223,20 @@ async function dispatchCoordinates(tabId, action, coordinate, delivery, moveOnly
     lease.inputDone = new Promise((resolve) => { finishInput = resolve; });
     if (moveOnly) {
       sentMove = true;
-      try { await send('mouseMoved', 0); }
+      try { await withWorkOverlay(tabId, 'pass', () => send('mouseMoved', 0)); }
       catch (error) { throw new Error(`The pointer may have moved. Inspect the page or take a fresh screenshot; do not retry automatically. Chrome reported: ${error.message}`); }
       delivery.moved = true;
     } else {
-      delivery.dispatched = 'possible';
-      releaseNeeded = true;
-      await send('mousePressed', 1);
-      // Once a press is in flight, always finish its pair, even after Stop.
-      releaseNeeded = false;
-      await send('mouseReleased', 0);
-      delivery.dispatched = true;
+      await withWorkOverlay(tabId, 'pass', async () => {
+        action.check();
+        delivery.dispatched = 'possible';
+        releaseNeeded = true;
+        await send('mousePressed', 1);
+        // Once a press is in flight, always finish its pair, even after Stop.
+        releaseNeeded = false;
+        await send('mouseReleased', 0);
+        delivery.dispatched = true;
+      });
     }
   } finally {
     if (releaseNeeded && !lease.detached) await send('mouseReleased', 0).catch(() => {});
@@ -1221,6 +1317,9 @@ async function clickAction(target, args, action) {
       }, args.ref ? 'a connected snapshot ref; take a fresh snapshot if stale' : 'an accessible DOM match. If the target is visible inside an inaccessible frame, take a fresh screenshot and click its coordinates', tab.status === 'loading' ? undefined : tab.url);
       const { row } = hit;
       mainDocument = hit.main.documentId;
+      // The status line names the element, trimmed and without page markup.
+      const label = String(row.result.target ?? '').replace(/\s+/g, ' ').trim().slice(0, 60);
+      await action.show(label ? `Clicking “${label}”…` : 'Clicking…');
       await action.guard(true);
       clearCaptureFor(tab.id);
       const candidate = { key, expectedUrl: row.result.url, allowBackground: action.allowBackground === true };
@@ -1742,12 +1841,13 @@ async function pollOnce(config) {
       lastCommandStatus = helloData?.commandStatus === true;
       if (Array.isArray(helloData?.tasks)) void syncTaskAlarms(helloData.tasks);
     }
-    const response = await fetch(`${config.origin}${BASE_PATH}/poll?protocol=${PROTOCOL}`, { redirect: "error", headers: { "x-dsh-token": config.token }, signal: controller.signal });
+    const response = await fetch(`${config.origin}${BASE_PATH}/poll?protocol=${PROTOCOL}&presence=${workingRevision}`, { redirect: "error", headers: { "x-dsh-token": config.token }, signal: controller.signal });
     if (!response.ok) {
       lastHelloAt = 0;
       throw new Error(`bridge responded ${response.status}`);
     }
     const payload = await response.json();
+    if (payload.working) applyWorking(payload.working);
     if (payload.type !== "command" || controller.signal.aborted) return;
     clearTimeout(timer);
     const remote = lastCommandStatus ? Object.assign(async () => {
@@ -1769,7 +1869,10 @@ async function pollOnce(config) {
       await postResult(config, payload.id, false, undefined, error instanceof Error ? error.message : String(error));
     }
   } catch (error) {
-    if (error?.name !== "AbortError") lastHelloAt = 0;
+    if (error?.name !== "AbortError") {
+      lastHelloAt = 0;
+      applyWorking(null); // Without DSH there is nothing to claim about the page.
+    }
     throw error;
   } finally {
     clearTimeout(timer);
@@ -1782,13 +1885,24 @@ async function ensurePollLoop() {
   pollLoopActive = true;
   try {
     while (true) {
-      const config = await readConfig();
-      if (!config.paired) break;
+      let config = await readConfig();
+      if (!config.paired) {
+        // First run: pair by itself. If DSH is not up yet, the keep-alive alarm tries again.
+        if ((await autoPair()).paired) config = await readConfig();
+        if (!config.paired) {
+          applyWorking(null);
+          break;
+        }
+      }
       try {
         await pollOnce(config);
       } catch (error) {
         // A timed-out/aborted long poll is expected. Read config anew.
-        if (error?.name !== "AbortError") await new Promise((resolve) => setTimeout(resolve, RECONNECT_DELAY_MS));
+        if (error?.name !== "AbortError") {
+          await new Promise((resolve) => setTimeout(resolve, RECONNECT_DELAY_MS));
+          // DSH restarted with a new token or on another port: find it again.
+          await autoPair();
+        }
       }
     }
   } finally {
@@ -1865,10 +1979,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendResponse({ ok: true });
     return false;
   }
+  if (message?.type === 'dsh-stop-work') {
+    // Only the Stop button this extension drew in a tab's top document.
+    if (sender.frameId !== 0 || !isTabId(sender.tab?.id) || !workingTabs.has(sender.tab.id)) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    stopWorkOnTab(sender.tab.id).then((ok) => sendResponse({ ok }), () => sendResponse({ ok: false }));
+    return true;
+  }
   // The pin is an explicit choice in the extension UI, never an agent action.
   if (sender.url !== chrome.runtime.getURL("sidepanel.html")) return false;
   (async () => {
     try {
+      if (message?.type === "auto-pair") {
+        const result = await autoPair();
+        sendResponse({ ok: true, ...result });
+        return;
+      }
       if (message?.type === "pair") {
         const origin = String(message.origin ?? "").trim().replace(/\/+$/, "");
         const token = String(message.token ?? "").trim();

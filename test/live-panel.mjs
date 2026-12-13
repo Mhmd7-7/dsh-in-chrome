@@ -123,8 +123,14 @@ try {
   });
   const conversation = await until(() => document.getElementById('session').value);
   const route = JSON.stringify([process.env.DSH_TEST_PROVIDER || 'codex', process.env.DSH_TEST_MODEL || 'gpt-6.2-sol']);
-  await until(choose, { id: 'model', value: route });
-  await until(route => document.getElementById('model').value === route && !document.getElementById('screenshot').disabled, route);
+  await until(route => {
+    if (document.getElementById('quickModelPopover').hidden) document.getElementById('quickModelBtn').click();
+    const option = document.querySelector(`#quickModelList [data-model-key='${route}']`);
+    if (!option || option.disabled) return false;
+    option.click();
+    return true;
+  }, route);
+  await until(() => !document.getElementById('screenshot').disabled);
   assert.equal(await panelEval(() => document.getElementById('screenshot').checked), false, 'Screenshot attachment must be off by default.');
   await panelEval(() => document.getElementById('screenshot').click());
   await until(() => document.getElementById('screenshot').checked);

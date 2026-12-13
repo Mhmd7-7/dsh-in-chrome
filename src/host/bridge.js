@@ -42,6 +42,19 @@ export class Bridge {
     this.catalogRevision = 1;
     this.tasksRevision = 1;
     this.sseClients = new Set();
+    // Tabs being worked on right now, shown on the page by the extension.
+    this.working = { revision: 0, tabs: [] };
+  }
+
+  setWorking(tabs) {
+    if (JSON.stringify(tabs) === JSON.stringify(this.working.tabs)) return;
+    this.working = { revision: this.working.revision + 1, tabs };
+    // Answer polls that asked to hear about it, without waiting for a command.
+    for (const waiter of [...this.waiters]) {
+      if (!waiter.presence) continue;
+      this.waiters = this.waiters.filter((entry) => entry !== waiter);
+      waiter(null);
+    }
   }
 
   get connected() {
@@ -192,8 +205,9 @@ export class Bridge {
     else this.queue.push(command);
   }
 
-  takeCommand(timeoutMs = POLL_TIMEOUT_MS) {
+  takeCommand(timeoutMs = POLL_TIMEOUT_MS, presence = null) {
     if (this.queue.length > 0) return Promise.resolve(this.queue.shift());
+    if (presence !== null && presence !== this.working.revision) return Promise.resolve(null);
     return new Promise((resolve) => {
       const waiter = (command) => {
         clearTimeout(timer);
@@ -203,6 +217,7 @@ export class Bridge {
         this.waiters = this.waiters.filter((entry) => entry !== waiter);
         resolve(null);
       }, timeoutMs);
+      waiter.presence = presence !== null;
       this.waiters.push(waiter);
     });
   }

@@ -39,10 +39,11 @@ export async function loadDshPackage(specifier) {
   }
 }
 
-// DSH 0.2.2-rc.5 has no turn-scoped executor selector. A scoped setExecutor()
-// is not reversible: its disposer leaves an unavailable selection in that
-// scope. The instance-local compatibility hooks below are effect-owned; they
-// never modify a service prototype or change another agent's tool selection.
+// DSH has no turn-scoped tool selector. The instance-local compatibility hooks
+// below are effect-owned; they never modify a service prototype or change
+// another agent's tool selection. Targets DSH 0.3: the removed
+// `tools.resolve()`, `tools.selectExecutor()` and `NativeToolExecutor` are not
+// used, and the guard, prompt waterfall and request filter replace them.
 export function wrapServiceMethod(proxy, serviceLabel, methodName, wrap) {
   const service = proxy?.[CORDIS_ORIGINAL] ?? proxy;
   if (!service) {
@@ -112,39 +113,73 @@ export const READ_ONLY_BLOCKED_TOOLS = new Set([
   "browser_extensions",
 ]);
 
-export function installPanelScope({ ctx, native, definitions, panelFor, panelById, panelGuidance, createSystemMessage }) {
-  const eligible = new Set(definitions);
-  const eligibleNames = new Set(definitions.map((definition) => definition.name));
-  const allowedForPanel = (panel, defs) => defs.filter((definition) => {
-    if (!eligible.has(definition)) return false;
-    if (panel?.readOnly && READ_ONLY_BLOCKED_TOOLS.has(definition.name)) return false;
-    return true;
-  });
+const keepRuntimeContext = ({ name }) => !name.startsWith("tool:") && name !== "subagent:identity";
 
-  const makeScopedExecutor = (panel) => ({
-    describe: (defs) => {
-      const described = native.describe(allowedForPanel(panel, defs));
-      return { ...described, schemas: described.schemas.map(sanitizeToolDeclaration) };
-    },
-    execute: (input) => {
-      const disallowed = (input?.calls ?? []).find((call) => {
-        if (!eligibleNames.has(call?.name)) return true;
-        if (panel?.readOnly && READ_ONLY_BLOCKED_TOOLS.has(call?.name)) return true;
-        return false;
-      });
-      if (disallowed) {
-        const reason = panel?.readOnly && READ_ONLY_BLOCKED_TOOLS.has(disallowed.name)
-          ? `Tool "${disallowed.name}" is disabled while Read-only mode is active in DSH in Chrome.`
-          : `Tool "${disallowed.name}" is not available in DSH in Chrome web mode.`;
-        return Promise.reject(new Error(reason));
-      }
-      return native.execute(input);
-    },
+/**
+ * The history a panel request actually carries. Request dispatch and the
+ * context-usage count both go through here so they cannot disagree.
+ * Retained messages keep their identity; only a trimmed runtime context is new.
+ */
+export function panelMessages(messages) {
+  const runtime = messages.findLast((message) => message.source?.kind === "runtime-context");
+  return messages.flatMap((message) => {
+    const kind = message.source?.kind;
+    if (message.role === "developer" || kind === "skill-catalog" || kind === "skill-invocation") return [];
+    if (kind !== "runtime-context") return [message];
+    if (message !== runtime) return [];
+    const sections = message.source.sections;
+    if (!Array.isArray(sections)) return [];
+    const retained = sections.filter(keepRuntimeContext);
+    if (retained.length === sections.length) return [message];
+    if (retained.length === 0) return [];
+    const text = retained.map((section) => section.text).join("\n\n").replace(/<\/system-reminder\s*>/gi, (tag) => `<\\${tag.slice(1)}`);
+    return [{
+      ...message,
+      source: { ...message.source, sections: retained },
+      content: [
+        { type: "text", text: `<system-reminder>\nCurrent runtime context:\n\n${text}\n</system-reminder>` },
+      ],
+    }];
   });
+}
+
+const toToolSchema = ({ name, description, parameters, deferLoading }) => ({
+  name,
+  description,
+  parameters,
+  ...(deferLoading === true ? { deferLoading } : {}),
+});
+
+/** The tool declarations a panel request sends. */
+export function panelToolSchemas(definitions, readOnly) {
+  return definitions
+    .filter((definition) => !(readOnly && READ_ONLY_BLOCKED_TOOLS.has(definition.name)))
+    .map((definition) => sanitizeToolDeclaration(toToolSchema(definition)));
+}
+
+/**
+ * Confine panel turns to the Chrome tools and the panel's own instructions.
+ *
+ * DSH 0.3 routes tools through root registries and has no per-turn tool
+ * selector, so the scope is applied at the three places a turn is observable:
+ *
+ * - `tools.guard()` refuses any call a panel turn may not make. The guard is
+ *   the enforcement; a model that invents a tool name still cannot run it.
+ * - the `system-prompt/assemble` waterfall replaces the sections that are
+ *   admitted into the session with the panel's guidance and page context.
+ * - the request itself carries only the permitted tool schemas and no
+ *   developer-role tool updates.
+ *
+ * Every hook is effect-owned and keyed on the agent, so an agent that is not
+ * running a panel turn is never touched.
+ */
+export function installPanelScope({ ctx, definitions, panelFor, panelById, panelGuidance, createSystemMessage }) {
+  const eligibleNames = new Set(definitions.map((definition) => definition.name));
+  const blockedFor = (panel, name) => panel?.readOnly === true && READ_ONLY_BLOCKED_TOOLS.has(name);
+  const allowedFor = (panel) => definitions.filter((definition) => !blockedFor(panel, definition.name));
 
   const tools = ctx.tools;
   const prompt = ctx.systemPrompt;
-  const ownedSteps = new WeakSet();
   const panelSeries = new WeakSet();
   const chromeSections = (panel) => [
     {
@@ -156,88 +191,50 @@ export function installPanelScope({ ctx, native, definitions, panelFor, panelByI
     },
     { name: "dsh-in-chrome-page", text: panel.context, interpolate: false },
   ];
-  const keepRuntimeContext = ({ name }) => !name.startsWith("tool:") && name !== "subagent:identity";
+
+  /** Names the agent's own registry offers right now, or null when that cannot be read. */
+  const offeredNames = (panel) => {
+    try {
+      return new Set(tools.getAll(panel.agent).map((definition) => definition.name));
+    } catch {
+      return null;
+    }
+  };
 
   return ctx.effect(function* () {
-    const rawTools = tools?.[CORDIS_ORIGINAL] ?? tools;
-    if (typeof rawTools?.get === "function") {
-      yield wrapServiceMethod(tools, "tools", "get", (get) => function (name, scope, toolSet) {
-        const panel = panelFor(scope);
-        if (!panel) return get.call(this, name, scope, toolSet);
-        if (!eligibleNames.has(name)) return undefined;
-        if (panel.readOnly && READ_ONLY_BLOCKED_TOOLS.has(name)) return undefined;
-        const definition = get.call(this, name, scope, toolSet);
-        return definition && eligible.has(definition) ? definition : undefined;
-      });
-    }
-    yield wrapServiceMethod(tools, "tools", "resolve", (resolve) => async function (context) {
-      const panel = panelFor(context.agent);
-      if (!panel) return resolve.call(this, context);
-      const base = await resolve.call(this, context);
-      const scoped = Object.freeze({
-        view: (scope) => new Map([...base.view(scope)].filter(([, definition]) => {
-          if (!eligible.has(definition)) return false;
-          if (panel.readOnly && READ_ONLY_BLOCKED_TOOLS.has(definition.name)) return false;
-          return true;
-        })),
-        dispose: () => base.dispose(),
-      });
-      ownedSteps.add(scoped);
-      return scoped;
+    yield tools.guard((exec) => {
+      const panel = panelFor(exec.agent);
+      if (!panel) return undefined;
+      if (!eligibleNames.has(exec.name)) return `Tool "${exec.name}" is not available in DSH in Chrome web mode.`;
+      if (blockedFor(panel, exec.name)) return `Tool "${exec.name}" is disabled while Read-only mode is active in DSH in Chrome.`;
+      return undefined;
     });
-    yield wrapServiceMethod(tools, "tools", "selectExecutor", (select) => function (scope) {
-      const panel = panelFor(scope);
-      return panel ? makeScopedExecutor(panel) : select.call(this, scope);
-    });
-    yield wrapServiceMethod(prompt, "systemPrompt", "assemble", (assemble) => async function (context) {
-      const panel = panelFor(context?.agent);
-      const assembly = await assemble.call(this, context);
-      if (!panel || !ownedSteps.has(context.toolSet)) return assembly;
-      const scopedExecutor = makeScopedExecutor(panel);
-      const admitted = scopedExecutor.describe([...context.toolSet.view(context.agent).values()]).schemas;
-      const byName = new Map(admitted.map((tool) => [tool.name, tool]));
-      const ordered = [...new Set(assembly.tools.map((tool) => tool.name).filter((name) => byName.has(name)))];
-      const selected = new Set([...ordered, ...byName.keys()]);
+    yield ctx.on("system-prompt/assemble", async (assembly, context, next) => {
+      const presentation = await next();
+      const panel = panelFor(context?.scope ?? context?.agent);
+      if (!panel) return presentation;
       return {
-        ...assembly,
-        tools: [...selected].map((name) => byName.get(name)),
-        sections: chromeSections(panel),
-        contexts: assembly.contexts.filter(keepRuntimeContext),
+        ...presentation,
+        sections: chromeSections(panel).map((section, index) => ({ ...section, order: index })),
+        contexts: presentation.contexts.filter(keepRuntimeContext),
       };
-    });
+    }, { prepend: true });
     yield wrapServiceMethod(prompt, "systemPrompt", "refreshContext", (refresh) => function (assembly, context) {
       const result = refresh.call(this, assembly, context);
-      return panelFor(context?.agent) ? { ...result, contexts: result.contexts.filter(keepRuntimeContext) } : result;
+      return panelFor(context?.scope ?? context?.agent) ? { ...result, contexts: result.contexts.filter(keepRuntimeContext) } : result;
     });
     yield wrapServiceMethod(ctx.llm, "llm", "adapterStream", (stream) => function (options, prepared) {
       const panel = panelById(options.sessionId);
       if (!panel || (options.purpose !== undefined && options.purpose !== "compaction")) {
         return stream.call(this, options, prepared);
       }
-      const scopedExecutor = makeScopedExecutor(panel);
-      const schemas = scopedExecutor.describe(tools.definitions(panel.agent).filter((definition) => eligible.has(definition))).schemas;
+      const offered = offeredNames(panel);
+      const schemas = allowedFor(panel)
+        .filter((definition) => offered === null || offered.has(definition.name))
+        .map((definition) => sanitizeToolDeclaration(toToolSchema(definition)));
       const allowed = new Map(schemas.map((tool) => [tool.name, tool]));
       const { toolHistory, ...request } = options;
-      const runtime = options.messages.findLast((message) => message.source?.kind === "runtime-context");
-      const messages = options.messages.flatMap((message) => {
-        const kind = message.source?.kind;
-        if (message.role === "developer" || kind === "skill-catalog" || kind === "skill-invocation") return [];
-        if (kind !== "runtime-context") return [message];
-        if (message !== runtime) return [];
-        const sections = message.source.sections;
-        if (!Array.isArray(sections)) return [];
-        const retained = sections.filter(keepRuntimeContext);
-        if (retained.length === sections.length) return [message];
-        if (retained.length === 0) return [];
-        const text = retained.map((section) => section.text).join("\n\n").replace(/<\/system-reminder\s*>/gi, (tag) => `<\\${tag.slice(1)}`);
-        return [{
-          ...message,
-          source: { ...message.source, sections: retained },
-          content: [
-            { type: "text", text: `<system-reminder>\nCurrent runtime context:\n\n${text}\n</system-reminder>` },
-          ],
-        }];
-      });
+      const messages = panelMessages(options.messages);
       const isCompaction = options.purpose === "compaction";
       return stream.call(this, {
         ...request,

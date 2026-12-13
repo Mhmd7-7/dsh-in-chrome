@@ -38,9 +38,9 @@ When replacing an earlier unpacked copy, press **Reload** on its card and accept
 
 ### 3. Pair and pick a tab
 
-Open **DSH in Chrome** from Chrome's puzzle-piece menu. In **Settings → Connection → Configure**, paste the contents of `browser-bridge.json` (or its `origin` and `token` separately) and press **Save and connect**.
+Open **DSH in Chrome** from Chrome's puzzle-piece menu. The first time, the panel walks you through three steps: connect, choose a tab, choose a conversation. Connecting is automatic: with DSH running, the extension finds the bridge and pairs by itself. If it cannot, paste the contents of `browser-bridge.json` into the box, or use **Manual setup** for the `origin` and `token` separately. To change the connection later, use **Settings → Connection → Change connection**.
 
-Then choose **Target tab**. Chrome marks it with a blue **DSH** group. Switching tabs in Chrome does not move the target; pick a new one in the panel when you want to work elsewhere.
+Chrome marks the chosen tab with a blue **DSH** group. Switching tabs in Chrome does not move the target; press **Change** on the target tab row when you want to work elsewhere. Conversations are switched in the **Chat** list below it, and **New chat** is in the header.
 
 Only HTTP(S) pages can be controlled. Chrome's own pages — the new-tab page, `chrome://settings`, `chrome://extensions`, another extension's page, a local `file://` — appear in the picker greyed out with the reason, because Chrome forbids extension scripts there. Open a normal website in that tab and it becomes selectable.
 
@@ -53,13 +53,13 @@ Only HTTP(S) pages can be controlled. Chrome's own pages — the new-tab page, `
 | "Tell me when the export finishes." | `task_wait` parks the check in the background and wakes the turn when the page changes. |
 | "Where is the AI pointer?" | `browser_move` shows it at a coordinate without clicking. |
 
-Replies stream into the panel as DSH writes them, and the final `assistant/message` replaces the live row. **Settings → Preferences → Show thinking** adds a collapsed reasoning block above each reply; it stays out of the transcript the model sees.
+Replies stream into the panel as DSH writes them, and the final `assistant/message` replaces the live row. **Settings → Appearance → Show thinking** adds a collapsed reasoning block above each reply; it stays out of the transcript the model sees.
 
-The AI pointer is the paper-plane artwork that ships in `extension/cursors/`. **Settings → Preferences → Mouse cursor** picks its look: **Orange** (amber plane, black beak) or **Blue** (royal-blue plane, light-blue wing). The sprite's nose is the click hotspot, the worker hands the page a data URL so the overlay needs no web-accessible resource or network fetch, and a page whose `img-src` blocks data URLs falls back to a small CSS dot at the same point. The saved choice repaints an already-pinned pointer immediately and is inherited by every later move, click, type and scroll.
+The AI pointer is the paper-plane artwork that ships in `extension/cursors/`. **Settings → Advanced → Mouse cursor** picks its look: **Orange** (amber plane, black beak) or **Blue** (royal-blue plane, light-blue wing). The sprite's nose is the click hotspot, the worker hands the page a data URL so the overlay needs no web-accessible resource or network fetch, and a page whose `img-src` blocks data URLs falls back to a small CSS dot at the same point. The saved choice repaints an already-pinned pointer immediately and is inherited by every later move, click, type and scroll.
 
-**Settings → Preferences → Custom CSS** takes a panel-only stylesheet (with built-in **Black / Orange**, **Compact**, and **High Contrast** presets): it applies as you type, is saved in this Chrome profile, and is shared by every panel window. Because a rule can hide the panel's own controls, a **CSS on** chip appears in the header — click it to pause the stylesheet without deleting your code, and re-enable or clear it (with Undo) inside Settings. Up to 20,000 characters; CSS cannot run script. A black/orange starting point ships in [`docs/themes/black-orange.css`](<docs/themes/black-orange.css>), and [`docs/custom-css.md`](<docs/custom-css.md>) lists the tokens it overrides.
+**Settings → Advanced → Custom CSS** takes a panel-only stylesheet (with built-in **Black / Orange**, **Compact**, and **High Contrast** presets): it applies as you type, is saved in this Chrome profile, and is shared by every panel window. Because a rule can hide the panel's own controls, a **CSS on** chip appears in the header — click it to pause the stylesheet without deleting your code, and re-enable or clear it (with Undo) inside Settings. Up to 20,000 characters; CSS cannot run script. A black/orange starting point ships in [`docs/themes/black-orange.css`](<docs/themes/black-orange.css>), and [`docs/custom-css.md`](<docs/custom-css.md>) lists the tokens it overrides.
 
-**Settings → Safety & privacy** adds a **Read-only mode** (also toggled beside the composer) that limits DSH to reading and summarizing, blocks typing into password fields by default, and lets you configure a **Blocked domains** list that prevents pinning or navigating to sensitive sites. Vision models attach an automatic viewport screenshot by default, controllable per turn via the **Screenshot: Auto / Off** pill beside the composer. **Settings → Preferences → Language** switches the panel UI between Auto, English, and العربية (RTL).
+**Settings → Safety & privacy** adds a **Read-only mode** (also toggled beside the composer) that limits DSH to reading and summarizing, blocks typing into password fields by default, and lets you configure a **Blocked domains** list that prevents pinning or navigating to sensitive sites. Vision models attach an automatic viewport screenshot by default, controllable per turn via the **Screenshot: Auto / Off** pill beside the composer. **Settings → Appearance → Language** switches the panel UI between Auto, English, and العربية (RTL).
 
 ## How it works
 
@@ -117,7 +117,13 @@ Invoke-RestMethod "$($b.origin)/api/dsh/browser-control/context" -Headers @{ 'x-
 | `task_status` | Inspect tracked tasks, their step, last check, stagnant count, and event log. |
 | `task_complete` | Mark a task `completed`, `failed`, or `needs_user` and stop its checks. |
 
-While an action runs, the panel's activity bar shows it with a **Stop** button. The task card offers a check-interval field, **Check now**, **Pause**, **Resume**, and **Cancel**. **Stop** in the composer cancels the conversation. None of these undo input already sent.
+### What the agent is doing
+
+One status area above the message box answers that. It shows one of: Ready, Working, Working in the browser, Waiting, Needs your input, Paused, Stopping…, Completed, Failed, Stopped, or Status unknown. It comes from DSH's session events, the browser tools actually running and the saved tasks, so a finished reply never marks a waiting background task as done. Elapsed time, the next check and a long silence are shown when known. **Status unknown** means the panel cannot confirm anything, not that the work failed.
+
+The tab being worked on shows it too: a blue frame and **DeepSeek is working here** (or **DeepSeek needs your approval in DSH**) with a **Stop** button, for as long as the turn runs. Stop ends every turn and background task on that tab; actions already done stay done. The frame is hidden while a screenshot is taken. It disappears when the turn ends, while a background task is only waiting, or if DSH can no longer be reached.
+
+The buttons depend on the state: **Stop response** ends the current reply and the browser action it is running; **Stop action** appears for an action that belongs to no reply in this conversation; **Check now**, **Resume task** and **Cancel task** act on a background task, and **Pause task** and the check interval are under **Task details**. None of these undo input already sent.
 
 Tasks stop themselves instead of spinning: a deadline (`timeoutMs`) covers every wait and every deferral (busy conversation, missing tab, offline bridge), a `checkCode` that returns `undefined` wakes the turn immediately with `trigger="invalid_check"`, and re-entering an unchanged `task_wait` after a stagnant or invalid wakeup auto-pauses the task.
 
@@ -143,7 +149,7 @@ npm run theme:css
 
 | Symptom | What to do |
 | --- | --- |
-| Panel shows **Not connected** | DSH isn't running, or the bridge moved ports. Re-paste the current `browser-bridge.json`. |
+| Panel shows **Not connected** | DSH isn't running, or the bridge moved ports. The extension re-pairs by itself within a few seconds; if it does not, reload the extension and re-paste the current `browser-bridge.json`. |
 | **Pairing was rejected** | The token belongs to an older run. Use the file the running Host wrote. |
 | *This model does not advertise image input* | Switch to a vision model, or toggle **Screenshot: Off** beside the composer — `browser_read` still works. |
 | *Snapshot ref is stale or missing* | The page changed after the snapshot. Take a fresh `browser_snapshot`. |
@@ -167,7 +173,7 @@ index.js                      Host entrypoint & HTTP/SSE routes
 src/host/                     Bridge, tools, TaskManager, DSH compatibility layer
 cordis.patch.yml              DSH bundle patch
 extension/                    Chrome MV3 extension (side panel, worker, theme)
-  extension/panel/            i18n, Markdown/syntax renderer, CSS presets
+  extension/panel/            i18n, work status, Markdown/syntax renderer, CSS presets
   extension/worker/           Page-injected DOM & Shadow DOM scripts
 tools/theme-css.mjs           token layer generator
 docs/                         acceptance checklist, implementation notes

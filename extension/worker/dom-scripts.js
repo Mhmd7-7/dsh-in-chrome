@@ -88,12 +88,15 @@ export function pageSnapshot({ maxElements, selector }) {
     return out;
   };
   const deepHit = (x, y) => {
+    // The "working here" button must not count as something covering the page.
+    const pass = globalThis[Symbol.for("dsh.browser-control.work-overlay")]?.pass();
     let hit = document.elementFromPoint?.(x, y) ?? null;
     while (hit?.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function") {
       const inner = hit.shadowRoot.elementFromPoint(x, y);
       if (!inner || inner === hit) break;
       hit = inner;
     }
+    pass?.();
     return hit;
   };
   const root = selector ? (deepQueryAll(document, selector)[0] ?? null) : document.body;
@@ -175,12 +178,15 @@ export function pageClick({ ref, selector, text, phase, key, expectedUrl, allowB
     return out;
   };
   const deepHit = (x, y) => {
+    // The "working here" button must not count as something covering the page.
+    const pass = globalThis[Symbol.for("dsh.browser-control.work-overlay")]?.pass();
     let hit = document.elementFromPoint?.(x, y) ?? null;
     while (hit?.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function") {
       const inner = hit.shadowRoot.elementFromPoint(x, y);
       if (!inner || inner === hit) break;
       hit = inner;
     }
+    pass?.();
     return hit;
   };
   let element;
@@ -424,12 +430,15 @@ export function pageEvidence({ selector, text, playback, requireInView }) {
     return out;
   };
   const deepHit = (x, y) => {
+    // The "working here" button must not count as something covering the page.
+    const pass = globalThis[Symbol.for("dsh.browser-control.work-overlay")]?.pass();
     let hit = document.elementFromPoint?.(x, y) ?? null;
     while (hit?.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function") {
       const inner = hit.shadowRoot.elementFromPoint(x, y);
       if (!inner || inner === hit) break;
       hit = inner;
     }
+    pass?.();
     return hit;
   };
   const shown = (node) => {
@@ -758,7 +767,9 @@ export function pageWaitForPaint() {
 }
 
 export function pageCoordinateHit({ x, y }) {
+  const pass = globalThis[Symbol.for("dsh.browser-control.work-overlay")]?.pass();
   const element = document.elementFromPoint(x, y);
+  pass?.();
   if (!element || element.closest("[data-dsh-browser-overlay]")) return null;
   const state = globalThis.__dshCoordinateHits ??= { ids: new WeakMap(), next: 0 };
   if (!state.ids.has(element)) state.ids.set(element, ++state.next);

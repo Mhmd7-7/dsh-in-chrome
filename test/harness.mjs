@@ -18,6 +18,9 @@ const PLUGIN = fileURLToPath(new URL("../index.js", import.meta.url));
 // The staged plugin reads this manifest, and the fake extension reports the same
 // build so the stale-extension warning stays quiet in the suite.
 const EXTENSION_MANIFEST = JSON.parse(await readFile(new URL("../extension/manifest.json", import.meta.url), "utf8"));
+// Chrome derives the extension ID from the manifest "key": first 16 bytes of its SHA-256 as a-p.
+const manifestId = [...createHash("sha256").update(Buffer.from(EXTENSION_MANIFEST.key, "base64")).digest().subarray(0, 16)]
+  .flatMap((byte) => [byte >> 4, byte & 15]).map((nibble) => "abcdefghijklmnop"[nibble]).join("");
 // One opaque RGBA pixel, with valid PNG chunk lengths and checksums.
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGPQi/7/HwAEywKI8Gi0DAAAAABJRU5ErkJggg==";
 const IMAGE_INPUT = { type: "image", mediaType: "image/png", data: PNG, name: "Chrome viewport.png" };
@@ -48,29 +51,35 @@ function fakeHost() {
     { id: "example", name: "Example provider", models: [{ id: "text", name: "Text only" }, { id: "vision", name: "Vision" }] },
     { id: "secondary", name: "Other provider", models: [{ id: "vision", name: "Capability unavailable" }] },
   ] };
-  const tools = new Map(), listeners = new Map(), disposers = [];
+  const tools = new Map(), listeners = new Map(), disposers = [], guards = [];
   const general = { name: "read", description: "Generic file reader", parameters: { type: "object" } };
   const skillTool = { name: "skill", description: "Load skill instructions", parameters: { type: "object" } };
-  const ordinaryExecutor = { describe: (definitions) => ({ schemas: definitions }) };
+  // The DSH 0.3 tools service: no resolve(), selectExecutor() or definitions().
+  // Execution policy is a guard; the guard result is a reason string or { reason }.
   const registry = {
     register(definition) {
       assert.ok(!tools.has(definition.name));
       tools.set(definition.name, definition);
       return () => tools.delete(definition.name);
     },
-    selectExecutor: () => ordinaryExecutor,
-    definitions: () => [...tools.values(), general, skillTool],
-    get(name, scope, toolSet) {
-      if (toolSet !== undefined) return toolSet.view(scope).get(name);
+    guard(check) {
+      guards.push(check);
+      return () => guards.splice(guards.indexOf(check), 1);
+    },
+    get(name) {
       if (name === general.name) return general;
       if (name === skillTool.name) return skillTool;
       return tools.get(name);
     },
-    async resolve({ agent }) {
-      let active = true;
-      return { view: (scope) => active && scope === agent ? new Map([...tools, [general.name, general], [skillTool.name, skillTool]]) : new Map(),
-        dispose: () => { active = false; } };
-    },
+    getAll: () => [...tools.values(), general, skillTool],
+  };
+  /** The reason the first guard gives for refusing a call, or undefined when it is allowed. */
+  const denial = (exec) => {
+    for (const check of guards) {
+      const verdict = check(exec);
+      if (verdict !== undefined) return typeof verdict === "string" ? verdict : verdict.reason;
+    }
+    return undefined;
   };
   const calls = { catalog: 0, create: [], select: [], prompt: [], cancel: [], admit: [], followup: [] };
   const faults = { promptRejected: false, promptError: null, imageDimensions: null };
@@ -99,7 +108,7 @@ function fakeHost() {
   };
   const services = {
     agents: { list: () => [...agents.values()], get: (id) => agents.get(id) },
-    subagents: { parentOf: (agent) => agent === child ? main : null },
+    subagents: { rootOf: (agent) => agent === child ? main : agent },
     sessionTitle: { get: (session) => session === main.session ? "Example conversation" : undefined },
     llm: { adapterStream(options) { return options; }, async resolveModelInfo(provider, model) {
       if (provider === "secondary") throw new Error("Model metadata unavailable");
@@ -108,8 +117,9 @@ function fakeHost() {
       return { inputModalities: model === "vision" ? ["text", "image"] : ["text"] };
     } },
     attachments,
+    // DSH 0.3 publishes the model catalog on the model controller.
+    modelController: { async catalog() { calls.catalog++; return catalog; } },
     sessionController: {
-      async modelCatalog() { calls.catalog++; return catalog; },
       async create(request) {
         calls.create.push(structuredClone(request));
         const sessionId = "session-test-created";
@@ -149,10 +159,17 @@ function fakeHost() {
     },
     systemPrompt: {
       refreshContext(assembly) { return assembly; },
-      async assemble({ agent, toolSet }) {
-        const schemas = registry.selectExecutor(agent).describe([...toolSet.view(agent).values()]).schemas;
-        return { sections: [{ name: "general", text: "Use the generic file reader" }], contexts: [], variables: {},
-          tools: [...schemas, { name: "injected_schema", description: "Extra provider schema" }] };
+      // Sections and contexts go through the `system-prompt/assemble` waterfall; tools are provider-owned.
+      async assemble(context) {
+        const base = {
+          sections: [{ name: "general", order: 0, text: "Use the generic file reader" }],
+          contexts: [{ name: "tool:read:guidance", text: "old-read-reminder" }, { name: "working-directory:current", text: "keep-cwd" }],
+          variables: {},
+        };
+        const waterfall = listeners.get("system-prompt/assemble");
+        const presentation = waterfall ? await waterfall(base, context, async () => base) : base;
+        const schemas = registry.getAll(context.scope).map(({ name, description, parameters }) => ({ name, description, parameters }));
+        return { ...presentation, tools: [...schemas, { name: "injected_schema", description: "Extra provider schema" }] };
       },
     },
   };
@@ -182,17 +199,32 @@ function fakeHost() {
     handler(...args);
   }
   let seq = 40;
+  const streams = new Map();
   function commit(agent, type, data) {
     const event = { type, seq: ++seq, time: Date.now(), data };
     emit("session/event", agent.session, event);
     return event;
   }
   return {
-    ctx, main, other, child, calls, faults, services, agents, tools, registry, ordinaryExecutor, emit, commit,
+    ctx, main, other, child, calls, faults, services, agents, tools, registry, denial, emit, commit,
     async assemble(agent) {
-      const toolSet = await registry.resolve({ agent });
-      try { return await services.systemPrompt.assemble({ agent, scope: agent, toolSet }); }
-      finally { toolSet.dispose(); }
+      return services.systemPrompt.assemble({ agent, session: agent.session, scope: agent });
+    },
+    /** The tool schemas one model request for this agent actually carries. */
+    async requestTools(agent) {
+      const assembly = await this.assemble(agent);
+      return services.llm.adapterStream({ sessionId: agent.id, tools: assembly.tools, messages: [{ role: "user", content: [{ type: "text", text: "go" }] }] }).tools;
+    },
+    /** A live model chunk, published as DSH 0.3 does: one start frame per attempt, then chunk frames. */
+    chunk(agent, turn, step, chunk) {
+      const key = `${agent.id}:${turn}:${step}`;
+      let attempt = streams.get(key);
+      if (!attempt) {
+        attempt = { id: `attempt-${streams.size + 1}`, index: 0 };
+        streams.set(key, attempt);
+        emit("agent/assistant-stream", { agent, frame: { type: "start", attemptId: attempt.id, revision: 1, turn, step } });
+      }
+      emit("agent/assistant-stream", { agent, frame: { type: "chunk", attemptId: attempt.id, revision: 1, index: attempt.index++, time: Date.now(), chunk } });
     },
     takeInbox(agent) {
       const message = agent.inbox.nextTurn.shift();
@@ -356,8 +388,17 @@ try {
   const readStep = (page = PAGE) => ["read", { tabId: TAB.id, maxChars: 4000 }, page];
 
   await scenario("local pairing file, authenticated routes and extension-only CORS", async () => {
-    expect(await request("/pair", { auth: null, originHeader: null }), 401, /pairing token/i);
-    expect(await request("/pair"), 404, /unknown bridge route/i);
+    expect(await request("/nothing", { auth: null, originHeader: null }), 401, /pairing token/i);
+    expect(await request("/nothing"), 404, /unknown bridge route/i);
+    // Automatic pairing hands the token only to the extension pinned by the manifest key.
+    const pinned = `chrome-extension://${manifestId}`;
+    const paired = expect(await request("/pair", { method: "POST", auth: null, originHeader: pinned, raw: "{}" }), 200);
+    assert.equal(paired.body.token, pairing.token);
+    assert.equal(paired.body.origin, pairing.origin);
+    expect(await request("/pair", { method: "POST", auth: null, originHeader: EXTENSION_ORIGIN, raw: "{}" }), 403, /pair automatically/i);
+    expect(await request("/pair", { method: "POST", auth: null, originHeader: "https://example.test", raw: "{}" }), 403);
+    expect(await request("/pair", { method: "POST", auth: null, originHeader: null, raw: "{}" }), 403);
+    expect(await request("/pair", { method: "GET", auth: null, originHeader: pinned }), 405);
     expect(await request("/state", { auth: "x".repeat(pairing.token.length) }), 401, /pairing token/i);
     expect(await request("/state", { originHeader: "https://example.test" }), 403, /only DSH in Chrome/i);
     const preflight = expect(await request("/ask", { method: "OPTIONS", auth: null }), 204);
@@ -541,17 +582,21 @@ try {
       assert.match(guide, rule);
     }
     const panelAssembly = await host.assemble(main);
-    assert.deepEqual(panelAssembly.tools.map(tool => tool.name).sort(), [...host.tools.keys()].sort());
     assert.deepEqual(panelAssembly.sections.map(section => section.name), ["dsh-in-chrome", "dsh-in-chrome-page"]);
-    assert.ok((await host.assemble(other)).tools.some(tool => tool.name === "read"));
-    const toolSet = await host.registry.resolve({ agent: main });
-    assert.ok(!toolSet.view(main).has("read"), "unadvertised general tools cannot be executed by the native batch");
-    assert.equal(host.registry.get("skill", main), undefined, "skill tool is hidden during panel turns so skill discovery does not run");
-    assert.equal(host.registry.get("read", main), undefined, "general tools are hidden from tools.get during panel turns");
-    assert.equal(host.registry.get("browser_read", main)?.name, "browser_read", "browser tools remain visible to tools.get during panel turns");
-    assert.equal(host.registry.get("skill", other)?.name, "skill", "non-panel sessions still see the skill tool");
-    toolSet.dispose();
-    assert.equal(toolSet.view(main).size, 0);
+    assert.ok(panelAssembly.sections.every(section => section.interpolate === false), "panel sections are literal text");
+    assert.deepEqual(panelAssembly.contexts.map(context => context.name), ["working-directory:current"],
+      "tool guidance contexts are dropped from panel turns and the rest are kept");
+    assert.deepEqual((await host.requestTools(main)).map(tool => tool.name).sort(), [...host.tools.keys()].sort(),
+      "a panel request carries only the browser tools");
+    const otherAssembly = await host.assemble(other);
+    assert.deepEqual(otherAssembly.sections.map(section => section.name), ["general"], "non-panel sessions keep the full prompt");
+    assert.equal(otherAssembly.contexts.length, 2);
+    assert.ok((await host.requestTools(other)).some(tool => tool.name === "read"), "non-panel sessions keep every tool");
+    assert.match(host.denial({ agent: main, name: "read" }), /Tool "read" is not available in DSH in Chrome web mode/, "general tools cannot run in a panel turn");
+    assert.match(host.denial({ agent: main, name: "skill" }), /not available in DSH in Chrome web mode/, "skill discovery cannot run in a panel turn");
+    assert.equal(host.denial({ agent: main, name: "browser_read" }), undefined, "browser tools stay callable");
+    assert.equal(host.denial({ agent: other, name: "read" }), undefined, "non-panel sessions are never restricted");
+    assert.equal(host.denial({ name: "read" }), undefined, "a call without an agent is never restricted");
     const historical = Object.freeze({ sessionId, purpose: "compaction", tools: [{ name: "read" }],
       toolHistory: { tools: [{ name: "read" }], updates: [] },
       messages: [{ role: "system", content: [text("OLD GENERIC GUIDANCE")] }, { role: "developer" },
@@ -840,7 +885,7 @@ try {
     const liveRequest = randomUUID();
     expect(await chrome.exchange(ask({ requestId: liveRequest }), ["status", { tabId: TAB.id }], readStep()), 200);
     host.claim(main, 30);
-    const chunk = (step, chunkValue) => host.commit(main, "assistant/chunk", { turn: 30, step, chunk: chunkValue });
+    const chunk = (step, chunkValue) => host.chunk(main, 30, step, chunkValue);
     chunk(1, { type: "block-start", index: 0, blockType: "reasoning" });
     chunk(1, { type: "reasoning-delta", index: 0, text: "Weighing the tabs" });
     chunk(1, { type: "block-start", index: 1, blockType: "text" });
@@ -1083,10 +1128,7 @@ try {
     assertNoBooleanRequired(wireEval.parameters, "wire.browser_eval");
     assert.deepEqual(wireEval.parameters.required, ["code"]);
 
-    const executor = host.registry.selectExecutor(main);
-    const toolSet = await host.registry.resolve({ agent: main });
-    await assert.rejects(executor.execute({ agent: main, toolSet, calls: [{ name: "read", args: {} }] }), /not available in DSH in Chrome web mode/i);
-    toolSet.dispose();
+    assert.match(host.denial({ agent: main, name: "read" }), /not available in DSH in Chrome web mode/i);
 
     const evalOutput = await chrome.exchange(
       callTool("browser_eval", { code: "({ currentTime: 4.5, duration: 10, paused: false, ended: false })", frameId: 2 }),
@@ -1167,10 +1209,10 @@ try {
     // Woken turn is claimed and scoped strictly to web-mode tools!
     main.inbox.nextTurn.push(wakeupMsg);
     host.claim(main, 51);
-    const wokenAssembly = await host.assemble(main);
-    assert.ok(!wokenAssembly.tools.some((t) => t.name === "read"));
-    assert.ok(wokenAssembly.tools.some((t) => t.name === "browser_eval"));
-    assert.ok(wokenAssembly.tools.some((t) => t.name === "task_wait"));
+    const wokenTools = await host.requestTools(main);
+    assert.ok(!wokenTools.some((t) => t.name === "read"));
+    assert.ok(wokenTools.some((t) => t.name === "browser_eval"));
+    assert.ok(wokenTools.some((t) => t.name === "task_wait"));
 
     const completed = await callTool("task_complete", { taskId, outcome: "completed", summary: "Both lessons verified ✓", lastVerified: "Lesson 1 ✓, Lesson 2 ✓" });
     assert.match(completed, /marked completed/);
@@ -1334,7 +1376,7 @@ try {
     const reqId = randomUUID();
     expect(await chrome.exchange(ask({ requestId: reqId }), ["status", { tabId: TAB.id }], readStep()), 200);
     host.claim(main, 57);
-    const chunk = (step, chunkValue) => host.commit(main, "assistant/chunk", { turn: 57, step, chunk: chunkValue });
+    const chunk = (step, chunkValue) => host.chunk(main, 57, step, chunkValue);
     chunk(1, { type: "text-delta", index: 0, text: "First part" });
     chunk(1, { type: "text-delta", index: 0, text: " + trailing tail" });
     // Before throttle expires, only the first chunk was flushed; after ~180ms the trailing timer flushes automatically!
@@ -1481,9 +1523,13 @@ try {
     const reqId = randomUUID();
     expect(await chrome.exchange(ask({ requestId: reqId }), ["status", { tabId: TAB.id }], readStep()), 200);
     host.claim(main, 62);
-    host.commit(main, "assistant/chunk", { turn: 62, step: 0, chunk: { type: "text-delta", index: 0, text: "Streaming on main" } });
+    host.chunk(main, 62, 0, { type: "text-delta", index: 0, text: "Streaming on main" });
     const mainChat = expect(await request(`/chat?after=${seq}&sessionId=${encodeURIComponent(main.session.id)}&liveSeq=0`), 200).body;
     assert.ok(mainChat.liveSeq > 0, "main session liveSeq advances");
+    // A host that still logs chunks as session events (DSH 0.2) is relayed the same way.
+    host.commit(main, "assistant/chunk", { turn: 62, step: 0, chunk: { type: "text-delta", index: 5, text: "legacy event" } });
+    const legacyChat = expect(await request(`/chat?after=${seq}&sessionId=${encodeURIComponent(main.session.id)}&liveSeq=${mainChat.liveSeq}`), 200).body;
+    assert.ok(legacyChat.liveSeq > mainChat.liveSeq, "a logged chunk event still reaches the panel");
     const otherAfter = expect(await request(`/chat?after=${seq}&sessionId=${encodeURIComponent(other.session.id)}&liveSeq=${otherBefore.liveSeq + 99}`), 200).body;
     assert.equal(otherAfter.liveSeq, otherBefore.liveSeq, "other session liveSeq stays untouched");
 
@@ -1827,6 +1873,129 @@ try {
       successCondition: "Never",
       checkCode: "({ ready: false })",
     }), /Cannot continue cancelled task/i);
+  });
+
+  await scenario("context usage names the conversation and reports unavailable figures as null", async () => {
+    expect(await request("/usage"), 400, /select a DSH conversation/i);
+    const { body } = expect(await request(`/usage?sessionId=${sessionId}`), 200);
+    assert.deepEqual(body, { ok: true, selection: { provider: main.selection.provider, model: main.selection.model }, contextWindow: null, usedTokens: null });
+  });
+
+  await scenario("work status follows the real turn, tools, approvals and tasks", async () => {
+    expect(await request("/work"), 400, /exact DSH conversation/i);
+    const work = async (id = sessionId) => expect(await request(`/work?sessionId=${encodeURIComponent(id)}`), 200).body;
+    expect(await chrome.hello(2), 200);
+    main.inbox.nextTurn.length = 0;
+    main.status = "idle";
+    host.commit(main, "turn/end", { turn: 199, reason: { kind: "completed" } });
+
+    const requestId = randomUUID();
+    expect(await chrome.exchange(ask({ requestId }), ["status", { tabId: TAB.id }], readStep()), 200);
+    const queued = (await work()).turn;
+    assert.deepEqual([queued.phase, queued.origin, queued.requestId], ["queued", "panel", requestId]);
+    assert.ok(Number.isSafeInteger(queued.startedAt));
+
+    host.claim(main, 200);
+    host.commit(main, "turn/start", { turn: 200 });
+    assert.equal((await work()).turn.phase, "thinking");
+
+    let during;
+    await chrome.exchange(callTool("browser_read"), ["read", { tabId: TAB.id }, async () => {
+      during = await work();
+      return { ...TAB, text: "content" };
+    }]);
+    assert.equal(during.turn.phase, "tool");
+    assert.equal(during.turn.tool.name, "browser_read");
+    assert.equal((await work()).turn.tool, undefined);
+
+    host.commit(main, "approval/asked", { id: "approval-1", toolName: "browser_eval" });
+    assert.equal((await work()).turn.approval.toolName, "browser_eval");
+    host.commit(main, "approval/decided", { id: "approval-1", outcome: "allow" });
+    assert.equal((await work()).turn.approval, undefined);
+
+    const waitOutput = await callTool("task_wait", {
+      step: "Report", waitingFor: "the report", successCondition: "ready",
+      checkCode: "({ ready: false })", checkIntervalMs: 60_000, timeoutMs: 120_000,
+    });
+    const taskId = waitOutput.match(/Task (task_[0-9a-f]+)/)[1];
+    host.end(main, 200);
+
+    // The reply is over, the work is not.
+    const after = await work();
+    assert.equal(after.turn, null);
+    assert.equal(after.last.outcome, "completed");
+    assert.equal(after.tasks.find((row) => row.id === taskId).status, "waiting");
+    const elsewhere = (await work(other.session.id)).elsewhere;
+    assert.deepEqual(elsewhere.find((row) => row.sessionId === sessionId), { sessionId, state: "waiting" });
+    expect(await post("/task-cancel", { taskId }), 200);
+    assert.equal((await work()).tasks.find((row) => row.id === taskId).status, "cancelled");
+
+    expect(await chrome.exchange(ask({ requestId: randomUUID() }), ["status", { tabId: TAB.id }], readStep()), 200);
+    host.claim(main, 201);
+    host.end(main, 201, { kind: "error", error: { message: "Model unavailable" } });
+    const failed = await work();
+    assert.deepEqual([failed.turn, failed.last.outcome, failed.last.message], [null, "failed", "Model unavailable"]);
+    assert.ok(!JSON.stringify(failed).includes(pairing.token));
+  });
+
+  await scenario("the page overlay learns which tab is worked on, and its Stop ends that work", async () => {
+    const poll = async (revision) => expect(await request(`/poll?protocol=2&presence=${revision}`), 200).body;
+    const stopWork = async (tabId) => expect(await post("/stop-work", { tabId }), 200).body;
+    expect(await chrome.hello(2), 200);
+    // A poll that is behind is answered at once.
+    const idle = await poll(-1);
+    assert.deepEqual([idle.type, idle.working.tabs], ["idle", []]);
+    assert.deepEqual((await stopWork(TAB.id)), { ok: true, stopped: false });
+    expect(await post("/stop-work", { tabId: "7" }), 400);
+
+    // A panel prompt: working from the send until the turn ends.
+    expect(await chrome.exchange(ask({ requestId: randomUUID() }), ["status", { tabId: TAB.id }], readStep()), 200);
+    host.claim(main, 300);
+    host.commit(main, "turn/start", { turn: 300 });
+    let now = await poll(-1);
+    assert.deepEqual(now.working.tabs, [{ tabId: TAB.id, state: "working" }]);
+    host.commit(main, "approval/asked", { id: "approval-2", toolName: "browser_eval" });
+    now = await poll(now.working.revision);
+    assert.equal(now.working.tabs[0].state, "approval");
+    host.commit(main, "approval/decided", { id: "approval-2", outcome: "allow" });
+    now = await poll(now.working.revision);
+    assert.equal(now.working.tabs[0].state, "working");
+
+    // A waiting poll hears about the end without a command being sent.
+    const ended = poll(now.working.revision);
+    await delay(15);
+    host.end(main, 300);
+    assert.deepEqual((await ended).working.tabs, []);
+
+    // Stop on the page cancels the turn bound to that tab only.
+    expect(await chrome.exchange(ask({ requestId: randomUUID() }), ["status", { tabId: TAB.id }], readStep()), 200);
+    host.claim(main, 301);
+    const before = calls.cancel.length;
+    assert.equal((await stopWork(TAB.id + 1)).stopped, false);
+    assert.equal(calls.cancel.length, before);
+    assert.equal((await stopWork(TAB.id)).stopped, true);
+    assert.deepEqual(calls.cancel.slice(before), [{ sessionId }]);
+    host.end(main, 301, { kind: "aborted" });
+
+    // A turn started in DSH itself shows once it touches the page, and Stop reaches it too.
+    main.status = "running";
+    host.commit(main, "turn/start", { turn: 302 });
+    assert.deepEqual((await poll(-1)).working.tabs, []);
+    await chrome.exchange(callTool("browser_read"), ["read", {}, { ...TAB, text: "content" }]);
+    assert.deepEqual((await poll(-1)).working.tabs, [{ tabId: TAB.id, state: "working" }]);
+
+    // A background task on the tab is paused by the same Stop.
+    const waitOutput = await callTool("task_wait", {
+      step: "Report", waitingFor: "the report", successCondition: "ready",
+      checkCode: "({ ready: false })", checkIntervalMs: 60_000, timeoutMs: 120_000,
+    });
+    const taskId = waitOutput.match(/Task (task_[0-9a-f]+)/)[1];
+    assert.equal((await stopWork(TAB.id)).stopped, true);
+    const tasks = expect(await request(`/work?sessionId=${encodeURIComponent(sessionId)}`), 200).body.tasks;
+    assert.equal(tasks.find((row) => row.id === taskId).status, "paused");
+    host.end(main, 302, { kind: "aborted" });
+    assert.deepEqual((await poll(-1)).working.tabs, []);
+    expect(await post("/task-cancel", { taskId }), 200);
   });
 
   console.log(`\n${passed} Host contract scenarios passed (isolated loopback; no real Chrome, DSH session, or model call).`);
