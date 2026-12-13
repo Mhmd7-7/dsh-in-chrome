@@ -1,4 +1,9 @@
+# The browser-control component ships switched on: DeepSeek Harness enables an
+# inserted row unless a patch disables it. Stating that default here keeps the
+# intent explicit, so a profile that installs this bundle starts the component
+# without anyone flipping its Components switch.
 - insert:
     - id: browser-control
       name: '@local/browser-control'
+      disabled: false
       config: {}

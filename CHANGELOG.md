@@ -59,6 +59,16 @@ expected to be reloaded after every update.
 - The model picker and reasoning effort moved to a bar below the message input,
   which also holds Send. The header icon and the Settings dropdown
   for models are gone.
+- The README opens with a four-step quick start in English and Arabic, a table
+  of the state each step should show, and a screenshot of the expected
+  **Running** component, so a fresh install is never a guess. It also warns that
+  a local install links this folder: moving it makes DSH skip the bundle.
+- Installation states what DeepSeek Harness asks of a third-party bundle:
+  **Add plugin** installs it switched off and offers **Enable now** once, while
+  the agent's one-step install enables it in the same call. After either, the
+  component starts with DSH on every launch. The bundle patch states
+  `disabled: false`, and the panel's waiting step points at that switch when the
+  bridge is unreachable.
 
 ## [0.7.9] - 2026-12-08
 

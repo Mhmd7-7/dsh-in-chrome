@@ -6,6 +6,39 @@ A DeepSeek Harness conversation in Chrome's side panel, bound to one tab you cho
 
 Ask *"summarise this page"*, *"find the pricing table and read it out"*, or *"open the third result"* — the page is already in context, so you don't copy anything into the chat.
 
+## Quick start
+
+Set up once, in this order: the DSH plugin first, so the bridge exists when the extension looks for it.
+
+1. **Add the plugin in DSH.** **Plugins** → **Add plugin** → paste this repository's folder path (the one with `package.json`, or its Git address) → **Install** → **Enable now**. DSH installs third-party code switched off; **Enable now** is the one click it asks for, and the profile stores the choice.
+2. **Load the Chrome extension.** `chrome://extensions` → **Developer mode** → **Load unpacked** → this repository's `extension` folder, then accept the `webNavigation`, `debugger`, and `management` prompts. Press **Reload** on its card after every update.
+3. **Open the panel.** Chrome's puzzle-piece menu → **DSH in Chrome**. It pairs with DSH by itself; the panel reads **Connected** within a few seconds.
+4. **Pick a tab and a conversation.** Only HTTP(S) pages can be controlled; the chosen tab gets a blue **DSH** group and the composer becomes available.
+
+| After | You should see | If not |
+| --- | --- | --- |
+| 1 | The plugin page reads **Components 1 total · 1 running**; **DSH in Chrome** is **Running** | Turn on its switch in **Plugins** — a fresh install needs that one click. A **Problem** row names its reason. |
+| 2 | The extension card is enabled with no error | Press **Reload** and accept the permission prompts; Chrome may disable the old copy until you do. |
+| 3 | The panel status area reads **Connected** | Check DSH is open and the component is **Running**; otherwise paste the current `browser-bridge.json`, or use **Manual setup**. |
+| 4 | The tab shows the blue **DSH** group and the composer accepts text | Chrome's own pages and `file://` cannot be controlled; open a normal website. If no conversation is listed, choose **New chat**. |
+
+After **Enable now**, the plugin page looks like this:
+
+![The plugin page after Enable now: Components 1 total, 1 running, DSH in Chrome Running](docs/plugin-running.png)
+
+There is no second switch: **DSH in Chrome** starts with DSH on every launch, and updates keep the choice. Keep this folder where it is — a local install links DSH to it, and Chrome loads the extension from it. The [Troubleshooting](#troubleshooting) table covers every failure above.
+
+## البداية السريعة (العربية)
+
+أربع خطوات مرة واحدة، وبهذا الترتيب: إضافة DSH أولًا حتى يكون الجسر موجودًا حين تبحث إضافة كروم عنه.
+
+1. **أضف الإضافة في DSH.** **Plugins** ← **Add plugin** ← الصق مسار مجلد المستودع (المجلد الذي فيه `package.json`) أو رابط Git ← **Install** ← **Enable now**. يبدأ DSH إضافات الطرف الثالث مطفية؛ هذه هي الضغطة الوحيدة المطلوبة، وتُحفظ في البروفايل.
+2. **حمّل إضافة كروم.** `chrome://extensions` ← **Developer mode** ← **Load unpacked** ← مجلد `extension`، ثم وافق على أذونات `webNavigation` و`debugger` و`management`. اضغط **Reload** على بطاقتها بعد كل تحديث.
+3. **افتح اللوحة.** قائمة قطع البازل في كروم ← **DSH in Chrome**. تتصل بـDSH تلقائيًا وتظهر **Connected** خلال ثوانٍ.
+4. **اختر تبويبًا ومحادثة.** لا يمكن التحكم إلا في صفحات HTTP(S)؛ التبويب المختار يأخذ مجموعة **DSH** الزرقاء، ويصبح مربع الكتابة جاهزًا.
+
+بعد **Enable now** لا يوجد مفتاح ثانٍ: **DSH in Chrome** يبدأ مع كل تشغيل، والتحديثات تحفظ الاختيار. أبقِ هذا المجلد في مكانه — التثبيت المحلي يرتبط به، وكروم يحمّل الإضافة منه. التفاصيل الكاملة بالإنجليزية في الأقسام التالية، واللوحة نفسها تدعم العربية.
+
 ## Requirements
 
 | | |
@@ -15,28 +48,40 @@ Ask *"summarise this page"*, *"find the pricing table and read it out"*, or *"op
 | OS | Windows 10/11 (the bridge is tested there) |
 | Node.js | 20.3+ — only for the test suite |
 
-## Install
+## Install details
 
-### 1. Register the Host bundle
+The quick start above is the whole flow; these are the details that matter when a step differs.
+
+### Step 1: the DSH plugin
+
+**Desktop app:** use **Plugins → Add plugin**. The app owns its profile and refuses `dsh plugin --profile desktop …` with *profile "desktop" is managed exclusively by the Electron application*.
+
+**Terminal profile:** `dsh web` users can install from a shell; the CLI selects and enables the bundle in one step:
 
 ```sh
-dsh plugin --profile web add "<path to this repository>"
+dsh plugin --profile web add "<absolute path to this repository or its Git address>"
 ```
 
-Use the profile that serves your GUI (`web` or `desktop`), then **restart DSH**. On boot the Host registers the `browser_*` tools, listens on `127.0.0.1:45917` (walking up to `45926` if busy), and writes the pairing files:
+**Agent:** ask DSH in a conversation, *"Install and enable the DSH in Chrome plugin from &lt;path&gt;."* The agent's `plugin_manager` install enables the bundle in the same call.
+
+**What Enable now saves.** DSH installs third-party code switched off and asks for that one click; the click is stored in the profile, so the component starts with DSH on every launch and keeps starting after updates. Turning it off later is the same switch on the plugin's card in **Plugins**. If the installation reports that a restart is required, restart DSH.
+
+**Keep the folder in place.** Installing from a local path links DSH to that directory (`link:` in the profile), and Chrome loads the unpacked extension from it too. Moving or deleting it stops the plugin from loading — DSH logs `skipping profile bundle "@local/browser-control"` — so if you move it, add the plugin again from the new path and turn it on.
+
+On boot the Host registers the `browser_*` tools, listens on `127.0.0.1:45917` (walking up to `45926` if busy), and writes the pairing files:
 
 ```
 %USERPROFILE%\.dsh\browser-bridge.json
 %USERPROFILE%\.dsh\browser-bridge-token
 ```
 
-### 2. Load the extension
+### Step 2: the Chrome extension
 
 Open `chrome://extensions` → enable **Developer mode** → **Load unpacked** → pick this repository's `extension` folder (the one with `manifest.json`).
 
 When replacing an earlier unpacked copy, press **Reload** on its card and accept the `webNavigation`, `debugger`, and `management` permissions; Chrome may disable the old card until you do. `management` is what lets DSH list and toggle your extensions without the `chrome://extensions` page, which Chrome does not allow extensions to script.
 
-### 3. Pair and pick a tab
+### Steps 3–4: connection, target tab, conversation
 
 Open **DSH in Chrome** from Chrome's puzzle-piece menu. The first time, the panel walks you through three steps: connect, choose a tab, choose a conversation. Connecting is automatic: with DSH running, the extension finds the bridge and pairs by itself. If it cannot, paste the contents of `browser-bridge.json` into the box, or use **Manual setup** for the `origin` and `token` separately. To change the connection later, use **Settings → Connection → Change connection**.
 
@@ -149,7 +194,9 @@ npm run theme:css
 
 | Symptom | What to do |
 | --- | --- |
-| Panel shows **Not connected** | DSH isn't running, or the bridge moved ports. The extension re-pairs by itself within a few seconds; if it does not, reload the extension and re-paste the current `browser-bridge.json`. |
+| Panel shows **Not connected** | DSH isn't running, its **DSH in Chrome** component is switched off in **Plugins**, or the bridge moved ports. Turn the component on in **Plugins**; the extension re-pairs by itself within a few seconds. If it does not, reload the extension and paste the current `browser-bridge.json`. |
+| Nothing listens on `45917`, or **Plugins** shows **DSH in Chrome** switched off | DeepSeek Harness installs a third-party bundle switched off. Turn on the switch on its card in **Plugins**, or click **Enable now** right after installing. The component then starts with DSH on every launch. |
+| The folder moved or was deleted, or **Plugins** lost **DSH in Chrome** after a DSH update | A local install is a `link:` to this folder, so DSH cannot load it from a path that changed. Add the plugin again from its current path in **Plugins → Add plugin**, click **Enable now**, and leave the folder in place. The Chrome extension only needs **Reload** on its card. |
 | **Pairing was rejected** | The token belongs to an older run. Use the file the running Host wrote. |
 | *This model does not advertise image input* | Switch to a vision model, or toggle **Screenshot: Off** beside the composer — `browser_read` still works. |
 | *Snapshot ref is stale or missing* | The page changed after the snapshot. Take a fresh `browser_snapshot`. |
@@ -188,4 +235,3 @@ docs/                         acceptance checklist, implementation notes
 ## License
 
 [MIT](LICENSE). The bundled paper-plane cursor art (`extension/cursors/`) and the app icons are part of this repository and carry the same licence.
-
